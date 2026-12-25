@@ -78,7 +78,7 @@ class Crawler:
 
         frontier: list[tuple[str, int]] = [(url, 0) for url in adapter.seeds(ctx) if url]
         visited: set[str] = set()
-        root_host = html_page.site_host(site.get("url", ""))
+        root_host = html_page.canonical_host(site.get("url", ""))
         last_request = 0.0
 
         while frontier and not aborted():
@@ -150,7 +150,7 @@ class Crawler:
         for link in adapter.next_links(ctx, info):
             if link in visited or link in out:
                 continue
-            if same_host_only and html_page.site_host(link) != root_host:
+            if same_host_only and html_page.canonical_host(link) != root_host:
                 continue
             if html_page.extension(link) and not html_page.is_stream_url(link):
                 continue
@@ -174,7 +174,7 @@ class Crawler:
         ctx = sites.SiteContext(settings=self.settings, http=http, site=site)
         same_host_only = not bool(_cfg(ctx, "any_host", False))
         deny = _cfg(ctx, "deny") or r"(?:/(tag|tags|category|categories|author|page)/|\.(?:css|js|json|png|jpe?g|gif|webp|svg|zip|rar|txt)$)"
-        root_host = html_page.site_host(site.get("url", ""))
+        root_host = html_page.canonical_host(site.get("url", ""))
         frontier: list[tuple[str, int]] = [(url, 0) for url in adapter.seeds(ctx) if url]
         visited: set[str] = set()
         items: list[sites.FoundMedia] = []
@@ -236,7 +236,7 @@ class Crawler:
             found.page_url,
             site_id=int(site["id"]),
             title=found.title,
-            source=html_page.site_host(site.get("url", "")),
+            source=html_page.canonical_host(site.get("url", "")),
             thumb_url=found.thumb,
             tags=found.tags,
         )

@@ -181,7 +181,8 @@
     if (item.hd1_embed) badges.append(makeBadge('HD 1', 'ds'));
     if (item.hd2_embed || item.hd2_stream) badges.append(makeBadge('HD 2', 'st'));
     if (item.hd3_embed || item.hd3_stream) badges.append(makeBadge('HD 3', 'up'));
-    if (item.hd4_embed) badges.append(makeBadge('HD 4', 'vm'));
+    if (item.hd4_embed) badges.append(makeBadge('HD 4', 'by'));
+    if (item.hd5_embed || item.backup_embed) badges.append(makeBadge('Backup', 'bk'));
     thumb.append(badges);
 
     // Hover previews use the direct native Streamtape stream. The host's own
@@ -352,8 +353,13 @@
       type: 'video', native: true, open: mediaUrl(item.hd3_open),
     });
     if (item.hd4_embed) out.push({
-      key: 'hd4', label: 'Vidmoly', kind: 'embed',
+      key: 'hd4', label: 'Byse', kind: 'embed',
       embed: mediaUrl(item.hd4_embed), open: mediaUrl(item.hd4_open),
+    });
+    if (item.hd5_embed || item.backup_embed) out.push({
+      key: 'hd5', label: 'Byse backup', kind: 'embed',
+      embed: mediaUrl(item.hd5_embed || item.backup_embed),
+      open: mediaUrl(item.hd5_open || item.backup_open),
     });
     return out;
   }
@@ -369,6 +375,7 @@
       || sources.find((s) => s.key === 'hd2')
       || sources.find((s) => s.key === 'hd1')
       || sources.find((s) => s.key === 'hd4')
+      || sources.find((s) => s.key === 'hd5')
       || sources[0];
   }
 

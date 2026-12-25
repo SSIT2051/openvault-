@@ -210,10 +210,10 @@ class Adapter:
     ) -> tuple[list[str], float]:
         """Player pages hide the media behind one or two iframes; walk them."""
         seen: set[str] = set()
-        home = html_page.site_host(info.url)
+        home = html_page.canonical_host(info.url)
         queue = sorted(
             list(info.iframes) + list(info.embeds()),
-            key=lambda url: 0 if html_page.site_host(url) == home else 1,
+            key=lambda url: 0 if html_page.canonical_host(url) == home else 1,
         )
         streams: list[str] = []
         while queue and hops > 0:
@@ -235,7 +235,7 @@ class Adapter:
             queue.extend(
                 sorted(
                     (link for link in inner.iframes + inner.embeds() if link not in seen),
-                    key=lambda url: 0 if html_page.site_host(url) == home else 1,
+                    key=lambda url: 0 if html_page.canonical_host(url) == home else 1,
                 )
             )
         return _best(streams), duration
@@ -350,34 +350,45 @@ class HtmlListAdapter(Adapter):
         "title from anchor text."
     )
 
+    def listing_urls(self, ctx: SiteContext) -> list[str]:
+        """Every configured seed, so one site can be covered from several entry points."""
+        configured = ctx.cfg("list_urls")
+        if isinstance(configured, str):
+            configured = [configured]
+        if not configured:
+            configured = [ctx.cfg("list_url") or ctx.site.get("url", "")]
+        return [url for url in configured if url]
+
     def prefetch(self, ctx: SiteContext) -> Iterable[FoundMedia]:
-        list_url = ctx.cfg("list_url") or ctx.site.get("url", "")
         pages = int(ctx.cfg("pages", 1))
         item_re = ctx.cfg("item_re") or ""
         found: list[FoundMedia] = []
-        root_host = html_page.site_host(list_url)
         titles: dict[str, str] = {}
         order: list[str] = []
-        for number in range(1, pages + 1):
-            url = list_url.replace("{page}", str(number)) if "{page}" in list_url else list_url
-            try:
-                info = ctx.get(url)
-            except requests.RequestException:
-                break
-            new_items = 0
-            for href, text in info.anchors:
-                if html_page.site_host(href) != root_host:
-                    continue
-                if item_re and not re.search(item_re, href):
-                    continue
-                new_items += 1
-                if href not in titles:
-                    titles[href] = ""
-                    order.append(href)
-                if len(text.strip()) > len(titles[href]):
-                    titles[href] = text.strip()
-            if not new_items and number > 1:
-                break
+        for listing in self.listing_urls(ctx):
+            root_host = html_page.canonical_host(listing)
+            for number in range(1, pages + 1):
+                url = listing.replace("{page}", str(number)) if "{page}" in listing else listing
+                try:
+                    info = ctx.get(url)
+                except requests.RequestException:
+                    break
+                new_items = 0
+                for href, text in info.anchors:
+                    if html_page.canonical_host(href) != root_host:
+                        continue
+                    if item_re and not re.search(item_re, href):
+                        continue
+                    new_items += 1
+                    if href not in titles:
+                        titles[href] = ""
+                        order.append(href)
+                    if len(text.strip()) > len(titles[href]):
+                        titles[href] = text.strip()
+                if not new_items and number > 1:
+                    break
+                if "{page}" not in listing:
+                    break
         min_title = int(ctx.cfg("min_title", 4))
         keep_title = ctx.cfg("item_title_re") or ""
         for href in order:
@@ -461,6 +472,63 @@ class YtDlpAdapter(Adapter):
         return {"stream_url": "", "candidates": [], "title": "", "thumb": "", "referer": url}
 
 
+class InitialsAdapter(HtmlListAdapter):
+    """Sites that ship the player state as JSON on the page (``window.initials``).
+
+    xHamster's markup no longer advertises a stream: the video object inside its
+    initials blob carries ``downloadFile`` plus the real duration, which is far
+    better metadata than the scraped one. Anonymous visitors only get a 144p
+    download link that answers 403, so the account requirement is reported
+    instead of being mistaken for a broken stream.
+    """
+
+    key = "initials"
+    label = "Embedded player JSON (window.initials)"
+    description = "Reads window.initials: videoModel.downloadFile, duration, title, thumb."
+
+    @staticmethod
+    def _initials(html: str, key: str = "window.initials") -> dict[str, Any]:
+        index = html.find(key + "=")
+        if index < 0:
+            return {}
+        tail = html[index + len(key) + 1 :]
+        depth = 0
+        for position, char in enumerate(tail):
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(tail[: position + 1])
+                    except json.JSONDecodeError:
+                        return {}
+        return {}
+
+    def resolve(self, ctx: SiteContext, url: str, page: html_page.PageInfo | None = None) -> dict:
+        info = page or ctx.get(url)
+        data = self._initials(info.html)
+        model = data.get("videoModel") or {}
+        link = str(model.get("downloadFile") or "")
+        streams = [link] if link.startswith("http") else []
+        login_required = bool(
+            data.get("isAgeVerified") is False
+            or "verify your age and be logged" in (info.html or "").lower()
+        )
+        return {
+            "stream_url": streams[0] if streams else "",
+            "candidates": streams[:6],
+            "title": str(model.get("title") or info.title or ""),
+            "thumb": str(model.get("thumbURL") or info.meta("og:image") or ""),
+            "duration": _duration(str(model.get("duration") or "")),
+            "referer": url,
+            "headers": {},
+            "login_required": login_required,
+            "offsite": [],
+        }
+
+
+
 ADAPTERS: dict[str, Adapter] = {}
 
 
@@ -476,6 +544,7 @@ for _adapter in (
     HtmlListAdapter(),
     XFileAdapter(),
     YtDlpAdapter(),
+    InitialsAdapter(),
 ):
     register(_adapter)
 

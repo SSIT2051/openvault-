@@ -1,0 +1,737 @@
+var __defProp = Object.defineProperty;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+
+// src/index.js
+import dashboardHtml from "./02270f3fdd7f9faff4c824166f2a9f1e73994e47-index.html";
+import loginHtml from "./f4fd166ec6fa00ac86087c56b3657a4572b87684-login.html";
+import dashboardCss from "./e979f25b46b1829c79f41c410b0aedbcc373ca2c-style.css.txt";
+import dashboardJs from "./130b460b351c5027c132f27b85643b496848c33f-app.js.txt";
+var FALLBACK_ORIGIN = "https://origin.invalid";
+var DEFAULT_SUPABASE_URL = "https://juqofhvnnzhlewlhlkon.supabase.co";
+var DEFAULT_TABLE = "onionvault_media";
+var CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-headers": "*",
+  "access-control-allow-methods": "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS"
+};
+function json(data, status = 200, extra = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", ...CORS, ...extra }
+  });
+}
+__name(json, "json");
+function sbConfig(env) {
+  return {
+    url: String(env.SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/$/, ""),
+    key: env.SUPABASE_KEY || "",
+    table: String(env.SUPABASE_TABLE || DEFAULT_TABLE)
+  };
+}
+__name(sbConfig, "sbConfig");
+async function sb(env, params, extraHeaders = {}) {
+  const cfg = sbConfig(env);
+  if (!cfg.key) throw new Error("SUPABASE_KEY is not configured");
+  const qs = params instanceof URLSearchParams ? params.toString() : String(params || "");
+  const resp = await fetch(`${cfg.url}/rest/v1/${cfg.table}?${qs}`, {
+    headers: {
+      apikey: cfg.key,
+      authorization: `Bearer ${cfg.key}`,
+      accept: "application/json",
+      ...extraHeaders
+    }
+  });
+  if (!resp.ok) throw new Error(`Supabase HTTP ${resp.status}`);
+  return resp;
+}
+__name(sb, "sb");
+async function sbRows(env, params, extraHeaders = {}) {
+  const resp = await sb(env, params, extraHeaders);
+  return { rows: await resp.json(), total: countFrom(resp), response: resp };
+}
+__name(sbRows, "sbRows");
+function countFrom(resp) {
+  const range = resp.headers.get("content-range") || "";
+  const total = range.includes("/") ? Number(range.split("/").pop()) : NaN;
+  return Number.isFinite(total) ? total : null;
+}
+__name(countFrom, "countFrom");
+function tursoConfig(env) {
+  return {
+    url: String(env.TURSO_URL || "").replace(/\/$/, ""),
+    token: env.TURSO_TOKEN || ""
+  };
+}
+__name(tursoConfig, "tursoConfig");
+function tursoReady(env) {
+  const cfg = tursoConfig(env);
+  return Boolean(cfg.url && cfg.token);
+}
+__name(tursoReady, "tursoReady");
+function tArg(value) {
+  if (value == null) return { type: "null" };
+  if (typeof value === "boolean") return { type: "integer", value: value ? "1" : "0" };
+  if (Number.isInteger(value)) return { type: "integer", value: String(value) };
+  if (typeof value === "number") return { type: "float", value };
+  return { type: "text", value: String(value) };
+}
+__name(tArg, "tArg");
+function tCell(cell) {
+  if (!cell || cell.type === "null") return null;
+  if (cell.type === "integer") return Number(cell.value);
+  if (cell.type === "float") return Number(cell.value);
+  return cell.value;
+}
+__name(tCell, "tCell");
+async function tursoQuery(env, sql, args = []) {
+  const cfg = tursoConfig(env);
+  if (!cfg.url || !cfg.token) throw new Error("Turso is not configured");
+  const resp = await fetch(`${cfg.url}/v2/pipeline`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${cfg.token}`,
+      "content-type": "application/json"
+    },
+    body: JSON.stringify({
+      requests: [
+        { type: "execute", stmt: { sql, args: args.map(tArg) } },
+        { type: "close" }
+      ]
+    })
+  });
+  if (!resp.ok) throw new Error(`Turso HTTP ${resp.status}`);
+  const data = await resp.json();
+  const item = (data.results || [])[0] || {};
+  if (item.type === "error") throw new Error(String(item.error || "Turso query failed"));
+  const body = (item.response || {}).result || {};
+  const cols = (body.cols || []).map((c) => c.name);
+  return (body.rows || []).map((row) => Object.fromEntries(row.map((cell, i) => [cols[i], tCell(cell)])));
+}
+__name(tursoQuery, "tursoQuery");
+var TURSO_FIELDS = "id,title,tags,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at";
+var TURSO_MEDIA_FILTER = "(remote_code IS NOT NULL AND remote_code != '' OR streamtape_id IS NOT NULL AND streamtape_id != '' OR upvid_id IS NOT NULL AND upvid_id != '' OR vidmoly_id IS NOT NULL AND vidmoly_id != '' OR byse_id IS NOT NULL AND byse_id != '' OR byse_backup_id IS NOT NULL AND byse_backup_id != '')";
+function likeTerm(value) {
+  return `%${String(value || "").replace(/[%_]/g, " ").trim()}%`;
+}
+__name(likeTerm, "likeTerm");
+async function tursoRowById(env, id) {
+  const rows = await tursoQuery(
+    env,
+    `SELECT ${TURSO_FIELDS} FROM onionvault_media WHERE id = ? LIMIT 1`,
+    [Number(id)]
+  );
+  return rows[0] || null;
+}
+__name(tursoRowById, "tursoRowById");
+async function tursoCatalog(env, url) {
+  const page = Math.max(1, Number(url.searchParams.get("page") || 1));
+  const limit = Math.min(60, Math.max(12, Number(url.searchParams.get("limit") || 24)));
+  const sort = url.searchParams.get("sort") || "latest";
+  const q = String(url.searchParams.get("q") || "").trim().slice(0, 120);
+  const tag = String(url.searchParams.get("tag") || "").trim().slice(0, 60);
+  const where = [TURSO_MEDIA_FILTER];
+  const args = [];
+  if (q) {
+    where.push("(title LIKE ? OR tags LIKE ? OR filename LIKE ?)");
+    args.push(likeTerm(q), likeTerm(q), likeTerm(q));
+  }
+  if (tag) {
+    where.push("tags LIKE ?");
+    args.push(likeTerm(tag));
+  }
+  const clause = where.join(" AND ");
+  const order = sort === "old" ? "id ASC" : sort === "best" ? "remote_views DESC, id DESC" : "id DESC";
+  const offset = (page - 1) * limit;
+  const rows = await tursoQuery(
+    env,
+    `SELECT ${TURSO_FIELDS} FROM onionvault_media WHERE ${clause} ORDER BY ${order} LIMIT ${limit} OFFSET ${offset}`,
+    args
+  );
+  const countRows = await tursoQuery(
+    env,
+    `SELECT COUNT(*) AS n FROM onionvault_media WHERE ${clause}`,
+    args
+  );
+  const total = Number(countRows[0]?.n || 0);
+  return json({
+    items: rows.map(publicItem),
+    page,
+    limit,
+    total,
+    pages: Math.max(1, Math.ceil(total / limit)),
+    sort
+  });
+}
+__name(tursoCatalog, "tursoCatalog");
+async function tursoCatalogMeta(env) {
+  const [total, hd1, hd2, hd3, backup, both, tagRows] = await Promise.all([
+    tursoQuery(env, `SELECT COUNT(*) AS n FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER}`),
+    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE remote_code IS NOT NULL AND remote_code != ''"),
+    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE streamtape_id IS NOT NULL AND streamtape_id != ''"),
+    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE vidmoly_id IS NOT NULL AND vidmoly_id != ''"),
+    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE upvid_id IS NOT NULL AND upvid_id != ''"),
+    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE remote_code IS NOT NULL AND remote_code != '' AND streamtape_id IS NOT NULL AND streamtape_id != '' AND upvid_id IS NOT NULL AND upvid_id != '' AND vidmoly_id IS NOT NULL AND vidmoly_id != ''"),
+    tursoQuery(env, `SELECT tags FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER} ORDER BY id DESC LIMIT 800`)
+  ]);
+  const counts = /* @__PURE__ */ new Map();
+  for (const row of tagRows) {
+    for (const raw of String(row.tags || "").split(",")) {
+      const tag = raw.trim().toLowerCase();
+      if (!tag || tag.length > 32) continue;
+      counts.set(tag, (counts.get(tag) || 0) + 1);
+    }
+  }
+  const tags = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24).map(([tag, count]) => ({ tag, count }));
+  const coverage = {
+    hd1: Number(hd1[0]?.n || 0),
+    hd2: Number(hd2[0]?.n || 0),
+    hd3: Number(backup[0]?.n || 0),
+    hd4: Number(hd3[0]?.n || 0),
+    backup: Number(backup[0]?.n || 0),
+    both: Number(both[0]?.n || 0)
+  };
+  return json({ total: Number(total[0]?.n || 0), coverage: { ...coverage, all_hosts: coverage.both }, tags });
+}
+__name(tursoCatalogMeta, "tursoCatalogMeta");
+async function tursoPublicStatus(env) {
+  const [statusRows, remoteRows, totalRows] = await Promise.all([
+    tursoQuery(env, "SELECT status, COUNT(*) AS n FROM onionvault_media GROUP BY status"),
+    tursoQuery(env, "SELECT SUM(CASE WHEN remote_code IS NOT NULL AND remote_code != '' THEN 1 ELSE 0 END) AS hd1, SUM(CASE WHEN streamtape_id IS NOT NULL AND streamtape_id != '' THEN 1 ELSE 0 END) AS hd2, SUM(CASE WHEN upvid_id IS NOT NULL AND upvid_id != '' THEN 1 ELSE 0 END) AS hd3, SUM(CASE WHEN vidmoly_id IS NOT NULL AND vidmoly_id != '' THEN 1 ELSE 0 END) AS hd4, COUNT(*) AS total FROM onionvault_media"),
+    tursoQuery(env, `SELECT COUNT(*) AS n FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER}`)
+  ]);
+  const media = Object.fromEntries(statusRows.map((r) => [r.status, Number(r.n || 0)]));
+  for (const key of ["uploaded", "downloaded", "purged", "failed", "pending"]) media[key] ??= 0;
+  const remote = remoteRows[0] || {};
+  const total = Number(totalRows[0]?.n || 0);
+  const done = (media.downloaded || 0) + (media.uploaded || 0) + (media.purged || 0);
+  return json({
+    source: "turso",
+    updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+    version: "catalogue-2",
+    pipeline: {
+      running: false,
+      storage_ok: true,
+      upload_blocked: "",
+      tor: { enabled: false, socks_open: false, bootstrap: 0 },
+      storage: { local_human: "catalogue only", budget_human: "control offline", used_pct: 0, free_human: "n/a" },
+      queue: {},
+      workers: {},
+      mode: "catalogue"
+    },
+    media: { ...media, total },
+    remote: {
+      total,
+      hd1: Number(remote.hd1 || 0),
+      hd2: Number(remote.hd2 || 0),
+      hd3: Number(remote.hd3 || 0),
+      hd4: Number(remote.hd4 || 0),
+      backup: Number(remote.hd3 || 0)
+    },
+    views: { zero: 0, views: 0 },
+    queues: {
+      download: { queued: 0, pending: media.pending, running: media.downloading || 0, done, failed: media.failed },
+      upload: { queued: 0, running: media.uploading || 0, done: media.uploaded, failed: 0 },
+      crawl: { queued: 0, running: 0, done: 0, failed: 0 },
+      monitor: { queued: 0, running: 0, done: 0, failed: 0 }
+    },
+    nodes: [],
+    sites: { total: 0, running: 0, paused: 0 },
+    targets: {
+      hd1: { configured: Number(remote.hd1 || 0) > 0, enabled: true },
+      hd2: { configured: Number(remote.hd2 || 0) > 0, enabled: true },
+      hd3: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
+      hd4: { configured: Number(remote.hd4 || 0) > 0, enabled: true },
+      backup: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
+      catalog: { configured: true },
+      doodstream: { configured: Number(remote.hd1 || 0) > 0, enabled: true },
+      streamtape: { configured: Number(remote.hd2 || 0) > 0, enabled: true },
+      vidmoly: { configured: Number(remote.hd4 || 0) > 0, enabled: true },
+      upvid: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
+      supabase: { configured: true }
+    }
+  });
+}
+__name(tursoPublicStatus, "tursoPublicStatus");
+function mediaFilter() {
+  return "(remote_code.not.is.null,streamtape_id.not.is.null,upvid_id.not.is.null,vidmoly_id.not.is.null,byse_id.not.is.null)";
+}
+__name(mediaFilter, "mediaFilter");
+function sourceHost(value) {
+  try {
+    return new URL(value).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+__name(sourceHost, "sourceHost");
+function streamType(url) {
+  const clean = String(url || "").split("?")[0].toLowerCase();
+  if (clean.endsWith(".m3u8")) return "hls";
+  if (clean.endsWith(".mpd")) return "dash";
+  return "video";
+}
+__name(streamType, "streamType");
+function publicItem(row) {
+  const id = Number(row.id);
+  const code = row.remote_code || "";
+  const tape = row.streamtape_id || "";
+  const vm = row.vidmoly_id || "";
+  const up = row.upvid_id || "";
+  const by = row.byse_id || "";
+  const bb = row.byse_backup_id || "";
+  const item = {
+    id,
+    title: row.title || row.filename || "Untitled",
+    tags: String(row.tags || "").split(",").map((t) => t.trim()).filter(Boolean),
+    filename: row.filename || "",
+    source: sourceHost(row.source || row.page_url),
+    site: sourceHost(row.source || row.page_url),
+    page_url: row.page_url || "",
+    size: Number(row.size || 0),
+    duration: row.duration == null ? null : Number(row.duration),
+    views: Number(row.remote_views || 0),
+    created_at: row.created_at,
+    thumb: row.thumb_url || row.upvid_thumb ? `/api/public/thumb/${id}` : "",
+    thumb_splash: Boolean(row.thumb_splash) || String(row.thumb_url || "").includes("/splash/"),
+    hd1_embed: code ? `/api/public/embed/${id}/1` : "",
+    hd1_open: code ? `/api/public/embed/${id}/1` : "",
+    hd2_embed: tape ? `/api/public/embed/${id}/2` : "",
+    hd2_open: tape ? `/api/public/embed/${id}/2` : "",
+    hd2_stream: tape && row.url ? `/api/public/stream/${id}` : "",
+    hd2_type: tape && row.url ? streamType(row.url) : "",
+    hd3_embed: up ? `/api/public/embed/${id}/4` : "",
+    hd3_open: up ? `/api/public/embed/${id}/4` : "",
+    hd3_stream: up && row.upvid_url ? `/api/public/upvid/${id}` : "",
+    hd3_type: "video",
+    hd4_embed: by || vm ? `/api/public/embed/${id}/${by ? 6 : 3}` : "",
+    hd4_open: by || vm ? `/api/public/embed/${id}/${by ? 6 : 3}` : "",
+    hd5_embed: bb ? `/api/public/embed/${id}/7` : "",
+    hd5_open: bb ? `/api/public/embed/${id}/7` : "",
+    backup_embed: bb ? `/api/public/embed/${id}/7` : up ? `/api/public/embed/${id}/4` : "",
+    backup_open: bb ? `/api/public/embed/${id}/7` : up ? `/api/public/embed/${id}/4` : "",
+    backup_stream: bb ? "" : up && row.upvid_url ? `/api/public/upvid/${id}` : "",
+    backup_type: bb ? "iframe" : "video"
+  };
+  return item;
+}
+__name(publicItem, "publicItem");
+async function rowById(env, id) {
+  if (tursoReady(env)) return tursoRowById(env, id);
+  const params = new URLSearchParams({
+    select: "id,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,page_url,title,tags,filename,size,duration,remote_views,created_at,source",
+    id: `eq.${Number(id)}`,
+    limit: "1"
+  });
+  const { rows } = await sbRows(env, params);
+  return rows[0] || null;
+}
+__name(rowById, "rowById");
+async function catalog(env, url) {
+  if (tursoReady(env)) return tursoCatalog(env, url);
+  const page = Math.max(1, Number(url.searchParams.get("page") || 1));
+  const limit = Math.min(60, Math.max(12, Number(url.searchParams.get("limit") || 24)));
+  const sort = url.searchParams.get("sort") || "latest";
+  const q = String(url.searchParams.get("q") || "").replace(/[(),*]/g, " ").trim().slice(0, 120);
+  const tag = String(url.searchParams.get("tag") || "").replace(/[(),*]/g, " ").trim().slice(0, 60);
+  const params = new URLSearchParams({
+    select: "id,title,tags,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at",
+    or: mediaFilter(),
+    limit: String(limit),
+    offset: String((page - 1) * limit)
+  });
+  if (q || tag) {
+    const parts = ["or(remote_code.not.is.null,streamtape_id.not.is.null,upvid_id.not.is.null,vidmoly_id.not.is.null,byse_id.not.is.null)"];
+    if (q) parts.push(`or(title.ilike.*${q}*,tags.ilike.*${q}*,filename.ilike.*${q}*)`);
+    if (tag) parts.push(`tags.ilike.*${tag}*`);
+    params.delete("or");
+    params.set("and", `(${parts.join(",")})`);
+  }
+  if (sort === "best") params.set("order", "remote_views.desc.nullslast,id.desc");
+  else if (sort === "old") params.set("order", "id.asc");
+  else if (sort === "shuffle") params.set("order", "id.desc");
+  else params.set("order", "id.desc");
+  const { rows, total } = await sbRows(env, params, { prefer: "count=exact" });
+  const count = total == null ? rows.length : total;
+  return json({
+    items: rows.map(publicItem),
+    page,
+    limit,
+    total: count,
+    pages: Math.max(1, Math.ceil(count / limit)),
+    sort
+  });
+}
+__name(catalog, "catalog");
+async function catalogMeta(env) {
+  if (tursoReady(env)) return tursoCatalogMeta(env);
+  const count = /* @__PURE__ */ __name((filters) => {
+    const params = new URLSearchParams({ select: "id", ...filters, limit: "1" });
+    return sbRows(env, params, { prefer: "count=exact" }).then((r) => r.total ?? 0);
+  }, "count");
+  const tagsParams = new URLSearchParams({
+    select: "tags",
+    or: mediaFilter(),
+    order: "id.desc",
+    limit: "800"
+  });
+  const [total, hd1, hd2, hd3, backup, both, tagsResp] = await Promise.all([
+    count({ or: mediaFilter() }),
+    count({ remote_code: "not.is.null" }),
+    count({ streamtape_id: "not.is.null" }),
+    count({ vidmoly_id: "not.is.null" }),
+    count({ upvid_id: "not.is.null" }),
+    count({
+      remote_code: "not.is.null",
+      streamtape_id: "not.is.null",
+      upvid_id: "not.is.null",
+      vidmoly_id: "not.is.null"
+    }),
+    sbRows(env, tagsParams)
+  ]);
+  const counts = /* @__PURE__ */ new Map();
+  for (const row of tagsResp.rows) {
+    for (const raw of String(row.tags || "").split(",")) {
+      const tag = raw.trim().toLowerCase();
+      if (!tag || tag.length > 32) continue;
+      counts.set(tag, (counts.get(tag) || 0) + 1);
+    }
+  }
+  const tags = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24).map(([tag, count2]) => ({ tag, count: count2 }));
+  return json({
+    total,
+    coverage: { hd1, hd2, hd3: backup, hd4: hd3, backup, both, all_hosts: both },
+    tags
+  });
+}
+__name(catalogMeta, "catalogMeta");
+async function publicStatus(env) {
+  if (tursoReady(env)) return tursoPublicStatus(env);
+  const statuses = ["uploaded", "downloaded", "purged", "failed", "pending"];
+  const counts = await Promise.all(statuses.map(async (status) => {
+    const p = new URLSearchParams({ select: "id", status: `eq.${status}`, limit: "1" });
+    const { total: total2 } = await sbRows(env, p, { prefer: "count=exact" });
+    return [status, total2 ?? 0];
+  }));
+  const media = Object.fromEntries(counts);
+  const remote = await Promise.all(["remote_code", "streamtape_id", "vidmoly_id", "upvid_id"].map(async (col) => {
+    const p = new URLSearchParams({ select: "id", [col]: "not.is.null", limit: "1" });
+    const { total: total2 } = await sbRows(env, p, { prefer: "count=exact" });
+    return total2 ?? 0;
+  }));
+  const total = Object.values(media).reduce((a, b) => a + b, 0);
+  const done = media.downloaded + media.uploaded + media.purged;
+  const queues = {
+    download: {
+      queued: 0,
+      pending: media.pending,
+      running: media.downloading || 0,
+      done,
+      failed: media.failed
+    },
+    upload: { queued: 0, running: media.uploading || 0, done: media.uploaded, failed: 0 },
+    crawl: { queued: 0, running: 0, done: 0, failed: 0 },
+    monitor: { queued: 0, running: 0, done: 0, failed: 0 }
+  };
+  return json({
+    source: "supabase",
+    updated_at: (/* @__PURE__ */ new Date()).toISOString(),
+    version: "catalogue-1",
+    pipeline: {
+      running: false,
+      storage_ok: true,
+      upload_blocked: "",
+      tor: { enabled: false, socks_open: false, bootstrap: 0 },
+      storage: { local_human: "catalogue only", budget_human: "control offline", used_pct: 0, free_human: "n/a" },
+      queue: {},
+      workers: {},
+      mode: "catalogue"
+    },
+    media: { ...media, total },
+    remote: {
+      total: remote[0] + remote[1] + remote[2] + remote[3],
+      hd1: remote[0],
+      hd2: remote[1],
+      hd3: remote[3],
+      hd4: remote[2],
+      backup: remote[3]
+    },
+    views: { zero: 0, views: 0 },
+    queues,
+    nodes: [],
+    sites: { total: 0, running: 0, paused: 0 },
+    targets: {
+      hd1: { configured: remote[0] > 0, enabled: true },
+      hd2: { configured: remote[1] > 0, enabled: true },
+      hd3: { configured: remote[3] > 0, enabled: true },
+      hd4: { configured: remote[2] > 0, enabled: true },
+      backup: { configured: remote[3] > 0, enabled: true },
+      catalog: { configured: true },
+      doodstream: { configured: remote[0] > 0, enabled: true },
+      streamtape: { configured: remote[1] > 0, enabled: true },
+      vidmoly: { configured: remote[2] > 0, enabled: true },
+      upvid: { configured: remote[3] > 0, enabled: true },
+      supabase: { configured: true }
+    }
+  });
+}
+__name(publicStatus, "publicStatus");
+function cacheKey(request, version) {
+  const u = new URL(request.url);
+  u.searchParams.set("_v", String(version));
+  return new Request(u.toString(), { method: "GET" });
+}
+__name(cacheKey, "cacheKey");
+async function originBase(env) {
+  return await env.ONIONVAULT_ORIGIN?.get?.("origin") || FALLBACK_ORIGIN;
+}
+__name(originBase, "originBase");
+async function liveStatus(env) {
+  const primary = await originBase(env);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort("status timeout"), 15e3);
+  try {
+    const response = await fetch(`${primary}/api/public/status`, {
+      headers: { accept: "application/json", "x-onionvault-live": "1" },
+      signal: controller.signal
+    });
+    if (!response.ok) throw new Error(`origin status HTTP ${response.status}`);
+    return response;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+__name(liveStatus, "liveStatus");
+async function proxyToOrigin(request, env, url) {
+  const primary = await originBase(env);
+  if (!primary || primary === "https://origin.invalid") {
+    return json({ ok: false, error: "control VPS origin is not configured" }, 503);
+  }
+  const headers = new Headers(request.headers);
+  headers.set("Host", new URL(primary).host);
+  headers.set("x-onionvault-live", "1");
+  for (const h of ["cf-connecting-ip", "cf-ipcountry", "cf-ray", "cf-visitor", "x-forwarded-proto", "x-real-ip"]) headers.delete(h);
+  const init = { method: request.method, headers, redirect: "manual", signal: AbortSignal.timeout(3e4) };
+  if (!["GET", "HEAD"].includes(request.method)) {
+    const body = await request.arrayBuffer();
+    headers.set("content-length", String(body.byteLength));
+    init.body = body;
+  }
+  const resp = await fetch(primary + url.pathname + url.search, init);
+  const out = new Headers(resp.headers);
+  out.set("access-control-allow-origin", "*");
+  out.delete("content-security-policy");
+  return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: out });
+}
+__name(proxyToOrigin, "proxyToOrigin");
+var index_default = {
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(
+      catalog(env, new URL("https://warm.local/api/public/catalog?limit=1")).catch(() => null)
+    );
+    ctx.waitUntil((async () => {
+      const primary = await originBase(env).catch(() => "");
+      if (!primary || primary === "https://origin.invalid") return;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort("warm timeout"), 2e4);
+      try {
+        await fetch(`${primary}/api/health`, { signal: controller.signal, headers: { "x-onionvault-live": "1" } });
+      } catch {
+      } finally {
+        clearTimeout(timer);
+      }
+    })());
+  },
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    const dashboardPath = url.pathname === "/dashboard" || url.pathname === "/dashboard/" || url.pathname === "/login" || url.pathname === "/static/style.css" || url.pathname === "/static/app.js";
+    if (dashboardPath) {
+      if (url.pathname === "/login") {
+        return new Response(loginHtml, {
+          headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex, nofollow" }
+        });
+      }
+      if (url.pathname === "/static/style.css") {
+        return new Response(dashboardCss, {
+          headers: { "content-type": "text/css; charset=utf-8", "cache-control": "public, max-age=3600" }
+        });
+      }
+      if (url.pathname === "/static/app.js") {
+        return new Response(dashboardJs, {
+          headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=3600" }
+        });
+      }
+      return new Response(dashboardHtml, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex, nofollow" }
+      });
+    }
+    if (url.pathname === "/favicon.ico") return new Response(null, { status: 204 });
+    if (url.pathname === "/api/health") {
+      try {
+        const primary = await originBase(env);
+        if (!primary || primary === "https://origin.invalid") throw new Error("origin not configured");
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort("health timeout"), 15e3);
+        try {
+          const response = await fetch(`${primary}/api/health`, { signal: controller.signal, headers: { "x-onionvault-live": "1" } });
+          if (!response.ok) throw new Error(`origin health HTTP ${response.status}`);
+          return new Response(await response.text(), {
+            status: 200,
+            headers: { "content-type": "application/json; charset=utf-8", ...CORS, "x-onionvault-source": "live" }
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch {
+        return json({ ok: false, worker: true, origin: "offline" }, 200, { "x-onionvault-source": "worker" });
+      }
+    }
+    if (url.pathname === "/__origin") {
+      if (request.method !== "POST" || !env.ORIGIN_SECRET) return new Response("not found", { status: 404 });
+      if (request.headers.get("x-origin-secret") !== env.ORIGIN_SECRET) return new Response("forbidden", { status: 403 });
+      const body = await request.json().catch(() => ({}));
+      let origin = "";
+      try {
+        origin = new URL(body.origin).origin;
+      } catch {
+      }
+      if (!/^https?:\/\/[^/]+$/.test(origin)) return new Response("bad origin", { status: 400 });
+      await env.ONIONVAULT_ORIGIN.put("origin", origin);
+      return json({ ok: true, origin });
+    }
+    if (url.pathname === "/" || url.pathname === "/index.html") {
+      return new Response(`<!doctype html><html><head><meta charset="utf-8"><title>OnionVault API</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{background:#0b0d12;color:#e8ecf3;font:16px system-ui;margin:0;display:grid;place-items:center;min-height:100vh}a{color:#ff5470}main{max-width:34rem;padding:2rem}code{background:#171b24;padding:.15rem .3rem;border-radius:.3rem}</style></head><body><main><h1>OnionVault API</h1><p>The catalogue is served directly from Supabase and does not need the sandbox worker.</p><ul><li><a href="/api/public/catalog?limit=24">/api/public/catalog</a></li><li><a href="/api/public/catalog/meta">/api/public/catalog/meta</a></li><li><a href="/api/public/status">/api/public/status</a></li><li><code>/api/public/embed/&lt;id&gt;/1|2</code></li><li><code>/api/public/stream/&lt;id&gt;</code></li><li><code>/api/public/thumb/&lt;id&gt;</code></li><li><a href="/dashboard">Control dashboard</a> (password protected)</li></ul><p><a href="https://onionvault-web.pages.dev">Open the library</a></p></main></body></html>`, {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=300", ...CORS }
+      });
+    }
+    try {
+      if (url.pathname === "/api/public/catalog") {
+        const cache = caches.default;
+        const key = cacheKey(request, 4);
+        const hit = await cache.match(key);
+        if (hit) return hit;
+        const resp = await catalog(env, url);
+        const copy = new Response(resp.body, resp);
+        copy.headers.set("cache-control", "public, max-age=45, stale-while-revalidate=240");
+        if (ctx?.waitUntil) ctx.waitUntil(cache.put(key, copy.clone()));
+        return copy;
+      }
+      if (url.pathname === "/api/public/catalog/meta") {
+        const cache = caches.default;
+        const key = cacheKey(request, 4);
+        const hit = await cache.match(key);
+        if (hit) return hit;
+        const resp = await catalogMeta(env);
+        const copy = new Response(resp.body, resp);
+        copy.headers.set("cache-control", "public, max-age=120, stale-while-revalidate=600");
+        if (ctx?.waitUntil) ctx.waitUntil(cache.put(key, copy.clone()));
+        return copy;
+      }
+      if (url.pathname === "/api/public/status") {
+        try {
+          const live = await liveStatus(env);
+          const out = new Response(live.body, live);
+          out.headers.set("cache-control", "no-store");
+          out.headers.set("x-onionvault-source", "live");
+          for (const [key, value] of Object.entries(CORS)) out.headers.set(key, value);
+          return out;
+        } catch (err) {
+          const fallback = await publicStatus(env);
+          fallback.headers.set("x-onionvault-source", "catalogue");
+          fallback.headers.set("x-onionvault-live-error", String(err?.message || err).slice(0, 180));
+          return fallback;
+        }
+      }
+      const one = url.pathname.match(/^\/api\/public\/catalog\/(\d+)$/);
+      if (one) {
+        const row = await rowById(env, one[1]);
+        if (!row) return json({ ok: false, error: "not found" }, 404);
+        return json({ item: publicItem(row) });
+      }
+      const embed = url.pathname.match(/^\/api\/public\/embed\/(\d+)\/([1-7])$/);
+      if (embed) {
+        const row = await rowById(env, embed[1]);
+        if (!row) return json({ ok: false, error: "not found" }, 404);
+        const source = embed[2];
+        let target = "";
+        if (source === "1") target = row.remote_code ? `https://doodstream.com/e/${row.remote_code}` : row.remote_url || "";
+        else if (source === "2") target = row.streamtape_id ? `https://streamtape.com/e/${row.streamtape_id}` : row.streamtape_url || "";
+        else if (source === "3") target = row.vidmoly_embed || (row.vidmoly_id ? `https://vidmoly.biz/embed-${row.vidmoly_id}.html` : "");
+        else if (source === "6") target = row.byse_embed || row.byse_url || "";
+        else if (source === "7") target = row.byse_backup_embed || row.byse_backup_url || "";
+        else target = row.upvid_id ? `https://upvid.io/e/${row.upvid_id}` : row.upvid_page || "";
+        if (!target) return json({ ok: false, error: "mirror unavailable" }, 404);
+        return new Response(null, {
+          status: 302,
+          headers: { location: target, "cache-control": "no-store", "referrer-policy": "no-referrer", ...CORS }
+        });
+      }
+      const stream = url.pathname.match(/^\/api\/public\/stream\/(\d+)$/);
+      if (stream) {
+        const row = await rowById(env, stream[1]);
+        if (!row?.url) return json({ ok: false, error: "stream unavailable" }, 404);
+        return new Response(null, {
+          status: 302,
+          headers: { location: row.url, "cache-control": "no-store", ...CORS }
+        });
+      }
+      const upvidStream = url.pathname.match(/^\/api\/public\/upvid\/(\d+)$/);
+      if (upvidStream) {
+        const row = await rowById(env, upvidStream[1]);
+        if (!row?.upvid_url) return json({ ok: false, error: "backup stream unavailable" }, 404);
+        return new Response(null, {
+          status: 302,
+          headers: { location: row.upvid_url, "cache-control": "no-store", ...CORS }
+        });
+      }
+      const thumb = url.pathname.match(/^\/api\/public\/thumb\/(\d+)$/);
+      if (thumb) {
+        const cache = caches.default;
+        const key = cacheKey(request, 4);
+        const hit = await cache.match(key);
+        if (hit) return hit;
+        const row = await rowById(env, thumb[1]);
+        let resp = null;
+        const thumbUrl = row?.thumb_url || row?.upvid_thumb || "";
+        if (thumbUrl) {
+          for (const referer of [row.page_url, "https://doodstream.com/", ""]) {
+            try {
+              const headers = { "user-agent": "Mozilla/5.0", accept: "image/*" };
+              if (referer) headers.referer = referer;
+              const candidate = await fetch(thumbUrl, { headers });
+              if (candidate.ok && (candidate.headers.get("content-type") || "").startsWith("image/")) {
+                resp = candidate;
+                break;
+              }
+            } catch {
+            }
+          }
+        }
+        if (!resp) {
+          resp = new Response('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="100%" height="100%" fill="#111"/><text x="50%" y="50%" fill="#666" font-family="sans-serif" font-size="36" text-anchor="middle">ONIONVAULT</text></svg>', {
+            headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=3600" }
+          });
+        } else {
+          const out = new Headers(resp.headers);
+          out.set("cache-control", "public, max-age=86400, stale-while-revalidate=604800");
+          out.set("access-control-allow-origin", "*");
+          resp = new Response(resp.body, { status: resp.status, headers: out });
+        }
+        if (ctx?.waitUntil) ctx.waitUntil(cache.put(key, resp.clone()));
+        return resp;
+      }
+      if (url.pathname.startsWith("/api/public/")) return json({ ok: false, error: "not found" }, 404);
+    } catch (error) {
+    }
+    const proxied = await proxyToOrigin(request, env, url);
+    if (url.pathname.startsWith("/api/") && proxied.status >= 300 && proxied.status < 400) {
+      return json({ detail: "authentication required" }, 401);
+    }
+    return proxied;
+  }
+};
+export {
+  index_default as default
+};
+//# sourceMappingURL=index.js.map
+

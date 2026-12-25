@@ -243,12 +243,93 @@ def install_hosters(mock: MockHTTP, prefix: str = "") -> dict[str, str]:
 
         mock.route("POST", f"{prefix}/{slug}/upload", xf_upload)
 
+    # --- Byse (real REST API: parts, remote pulls, clones) ----------------
+    def byse_file(code: str, size: int = 4096) -> dict[str, Any]:
+        return {
+            "code": code,
+            "title": "clip",
+            "status": "ready",
+            "size_bytes": size,
+            "watch_url": f"https://byse.example/d/{code}",
+            "embed_url": f"https://byse.example/e/{code}",
+            "images": {"poster": f"https://img.example/{code}.jpg"},
+        }
+
+    mock.route(
+        "GET",
+        f"{prefix}/byse/account",
+        lambda req: (
+            200,
+            {"data": {"files": 1, "storage": {"used_bytes": 4096}, "limits": {"file_bytes": 10 ** 9}}},
+            {},
+        ),
+    )
+
+    def byse_upload_start(req: dict[str, Any]):
+        payload = json.loads(req["body"] or b"{}")
+        mock.state["byse_upload"] = payload
+        size = int(payload.get("size_bytes") or 0)
+        part_size = 4096
+        parts = max(1, -(-size // part_size))
+        return 200, {
+            "data": {
+                "id": "up1",
+                "part_url": f"{base}{prefix}/byse/part/{{n}}",
+                "part_size": part_size,
+                "parts": parts,
+                "state_url": f"{base}{prefix}/byse/uploads/up1",
+            }
+        }, {}
+
+    def byse_part(req: dict[str, Any]):
+        number = req["path"].rsplit("/", 1)[-1]
+        mock.state.setdefault("byse_parts", {})[number] = len(req["body"])
+        return 200, {"ok": True}, {}
+
+    mock.route("POST", f"{prefix}/byse/uploads", byse_upload_start)
+    mock.route("GET", f"{prefix}/byse/uploads/up1", lambda req: (200, {"state": "done", "code": "bysemulti"}, {}))
+    mock.route("PUT", f"{prefix}/byse/part/*", byse_part)
+    mock.route("GET", f"{prefix}/byse/files", lambda req: (200, {"data": [byse_file("bysemulti")]}, {}))
+    mock.route("GET", f"{prefix}/byse/files/*", lambda req: (
+        200,
+        {"data": byse_file(req["path"].rsplit("/", 1)[-1])},
+        {},
+    ))
+
+    def byse_remote(req: dict[str, Any]):
+        payload = json.loads(req["body"] or b"{}")
+        links = payload.get("links") or [{}]
+        url = str(links[0].get("url") or "")
+        mock.state.setdefault("byse_remote_calls", []).append(url)
+        if "refuse" in url:
+            return 200, {"data": [{"error": "not_found", "message": "source gone"}]}, {}
+        code = f"remotemock{len(mock.state['byse_remote_calls'])}"
+        mock.state.setdefault("byse_remote_state", {})[code] = (
+            {"state": "failed", "reason": "not_found", "message": "gone"} if "fail" in url
+            else {"state": "done", "done_bytes": 4096, "size_bytes": 4096}
+        )
+        return 200, {"data": [{"code": code}]}, {}
+
+    def byse_remote_state(req: dict[str, Any]):
+        code = req["path"].rsplit("/", 1)[-1]
+        return 200, {"data": byse_file(code) | mock.state["byse_remote_state"].get(code, {"state": "done"})}, {}
+
+    def byse_clone(req: dict[str, Any]):
+        payload = json.loads(req["body"] or b"{}")
+        mock.state.setdefault("byse_clones", []).append(payload)
+        return 200, {"data": [{"code": "byseclone"}]}, {}
+
+    mock.route("POST", f"{prefix}/byse/remote-uploads", byse_remote)
+    mock.route("GET", f"{prefix}/byse/remote-uploads/*", byse_remote_state)
+    mock.route("POST", f"{prefix}/byse/files/clone", byse_clone)
+
     # --- static media -----------------------------------------------------
     mock.route("GET", f"{prefix}/media/restored.mp4", lambda req: (200, MP4_BYTES, {"Content-Type": "video/mp4"}))
     return {
         "doodstream_api": f"{base}{prefix}/dood",
         "streamtape_api": f"{base}{prefix}/st",
         "upvid_api": f"{base}{prefix}/uv",
+        "byse_api": f"{base}{prefix}/byse",
         "base": base,
         "prefix": prefix,
     }
@@ -402,3 +483,22 @@ def _window(sql: str, total: int) -> slice:
     limit = int(limit_match.group(1)) if limit_match else total
     offset = int(offset_match.group(1)) if offset_match else 0
     return slice(offset, offset + limit)
+
+
+def byse_settings(mock: MockHTTP, prefix: str = "") -> dict[str, Any]:
+    """Keys for the Byse pair, on top of :func:`hoster_settings`.
+
+    Kept separate so tests about the original three hosters still see exactly
+    those three: enabling Byse adds two more upload targets.
+    """
+    endpoints = install_hosters(mock, prefix)
+    return hoster_settings(mock, prefix) | {
+        "byse_key": "byse-key",
+        "byse_api": endpoints["byse_api"],
+        "byse_domain": "byse.example",
+        "byse_wait_seconds": "20",
+        "byse_poll_seconds": "1",
+        "byse_backup_key": "byse-backup-key",
+        "byse_backup_api": endpoints["byse_api"],
+        "byse_backup_domain": "byse.example",
+    }

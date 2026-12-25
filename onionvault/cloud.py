@@ -33,12 +33,22 @@ HOST_COLUMNS = {
         "page": "upvid_page",
         "thumb": "upvid_thumb",
     },
-    # The third host lives in the retired vidmoly columns: the public worker
-    # already selects them and serves them as hd4, so no schema change is due.
+    # Retired rows only: the third host slot belongs to Byse now, but a link
+    # already published under these columns keeps playing.
     "hoster3": {
         "remote_id": "vidmoly_id",
         "url": "vidmoly_url",
         "embed": "vidmoly_embed",
+    },
+    "byse": {
+        "remote_id": "byse_id",
+        "url": "byse_url",
+        "embed": "byse_embed",
+    },
+    "byse_backup": {
+        "remote_id": "byse_backup_id",
+        "url": "byse_backup_url",
+        "embed": "byse_backup_embed",
     },
 }
 

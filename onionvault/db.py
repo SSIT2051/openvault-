@@ -372,6 +372,17 @@ class Db:
         args.extend([utcnow(), media_id])
         self.execute(f"UPDATE media SET {', '.join(sets)}, updated_at = ? WHERE id = ?", args)
 
+    def mark_uploading(self, media_id: int) -> None:
+        """Note work in progress without undoing a mirror set that just settled.
+
+        Two hosters finish the same row at once, so the slower one must not put
+        "uploading" back over the "uploaded" the faster one already wrote.
+        """
+        self.execute(
+            "UPDATE media SET status = 'uploading', updated_at = ? WHERE id = ? AND status != 'uploaded'",
+            (utcnow(), int(media_id)),
+        )
+
     def set_status(self, media_id: int, status: str, error: str | None = None) -> None:
         if error is None:
             self.update_media(media_id, status=status)
@@ -418,6 +429,19 @@ class Db:
     def pending_media(self, limit: int) -> list[dict[str, Any]]:
         return self.query(
             "SELECT * FROM media WHERE status = 'pending' ORDER BY id LIMIT ?", (int(limit),)
+        )
+
+    def orphaned_downloads(self, limit: int) -> list[dict[str, Any]]:
+        """Rows left at "downloading" with no live job behind them.
+
+        A worker killed mid-download (a restart, a crash) leaves the row in a
+        state the refill pass does not pick up, so it never moves again.
+        """
+        return self.query(
+            "SELECT m.* FROM media m WHERE m.status = 'downloading' "
+            "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.media_id = m.id AND j.kind = 'download' "
+            "   AND j.status IN ('queued','running')) ORDER BY m.id LIMIT ?",
+            (int(limit),),
         )
 
     def downloaded_without_upload_jobs(self, hosts: list[str], limit: int) -> list[dict[str, Any]]:

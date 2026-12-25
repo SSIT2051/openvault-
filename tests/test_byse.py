@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+
+from onionvault import hosts, links
+from onionvault.hosts.base import HostError
+
+from .helpers import MP4_BYTES, MockHTTP, byse_settings
+
+
+@pytest.fixture()
+def mock():
+    server = MockHTTP()
+    yield server
+    server.close()
+
+
+@pytest.fixture()
+def configured(state, mock):
+    state.settings.set_many(byse_settings(mock))
+    return state
+
+
+def _video(tmp_path) -> Path:
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(MP4_BYTES)
+    return path
+
+
+def test_byse_sends_the_file_in_parts(configured, mock, tmp_path):
+    client = hosts.clients(configured.settings)["byse"]
+    assert client.configured() is True
+    assert client.label == "Byse"
+
+    result = client.upload(_video(tmp_path), title="clip")
+
+    assert result.remote_id == "bysemulti"
+    assert result.url == "https://byse.example/d/bysemulti"
+    assert result.embed == "https://byse.example/e/bysemulti"
+    assert result.thumb == "https://img.example/bysemulti.jpg"
+    assert len(mock.state["byse_parts"]) >= 1
+    assert sum(mock.state["byse_parts"].values()) == len(MP4_BYTES)
+    assert mock.state["byse_upload"]["title"] == "clip"
+    assert mock.state["byse_upload"]["size_bytes"] == len(MP4_BYTES)
+
+
+def test_byse_remote_upload_is_used_when_the_node_refuses(configured, mock, monkeypatch, tmp_path):
+    """The upload node resetting the connection must not lose the file."""
+    client = hosts.clients(configured.settings)["byse"]
+
+    def refuse(*args, **kwargs):
+        raise ConnectionResetError("connection reset by peer")
+
+    monkeypatch.setattr("requests.put", refuse)
+
+    result = client.upload(_video(tmp_path), title="clip", remote_source="https://cdn.example/a.mp4")
+
+    assert result.remote_id == "remotemock1"
+    assert mock.state["byse_remote_calls"] == ["https://cdn.example/a.mp4"]
+
+
+def test_byse_tries_each_source_in_order(configured, mock):
+    client = hosts.clients(configured.settings)["byse"]
+
+    result = client.upload(
+        Path("/nonexistent/clip.mp4"),
+        title="clip",
+        remote_source=["https://cdn.example/refuse.mp4", "https://cdn.example/good.mp4"],
+    )
+
+    assert result.remote_id == "remotemock2"
+    assert mock.state["byse_remote_calls"] == [
+        "https://cdn.example/refuse.mp4",
+        "https://cdn.example/good.mp4",
+    ]
+
+
+def test_byse_reports_every_source_that_failed(configured):
+    client = hosts.clients(configured.settings)["byse"]
+
+    with pytest.raises(HostError) as caught:
+        client.upload(
+            Path("/nonexistent/clip.mp4"),
+            remote_source=["https://cdn.example/refuse.mp4", "https://cdn.example/fail.mp4"],
+        )
+
+    message = str(caught.value)
+    assert "source gone" in message or "not_found" in message
+    assert "refuse.mp4" in message and "fail.mp4" in message
+
+
+def test_byse_backup_clones_the_primary_copy(configured, mock, tmp_path):
+    state = configured
+    media_id = state.db.add_media("https://site.example/v/1", title="clip")
+    state.db.set_status(media_id, "downloaded")
+    state.db.set_host(media_id, "byse", remote_id="byseprimary", status="uploaded")
+
+    backup = hosts.clients(state.settings)["byse_backup"]
+    assert backup.label == "Byse backup"
+    backup.set_media(state.db.media(media_id), state.db)
+
+    result = backup.upload(_video(tmp_path), title="clip")
+
+    assert result.remote_id == "byseclone"
+    assert mock.state["byse_clones"] == [{"codes": ["byseprimary"], "title": "clip"}]
+    assert "byse_parts" not in mock.state
+
+
+def test_byse_backup_uploads_itself_without_a_primary_code(configured, mock, tmp_path):
+    state = configured
+    backup = hosts.clients(state.settings)["byse_backup"]
+    backup.set_media({"id": 1}, state.db)
+
+    result = backup.upload(_video(tmp_path), title="clip")
+
+    assert result.remote_id == "bysemulti"
+    assert "byse_clones" not in mock.state
+
+
+def test_pull_link_round_trip(state):
+    state.settings.set_many({"auth_secret": "s3cret", "public_base_url": "https://ov.example"})
+    url = links.pull_url(state.settings, 42)
+    assert url.startswith("https://ov.example/api/public/pull/42?e=")
+    expires = int(url.split("e=")[1].split("&")[0])
+    signature = url.split("s=")[1]
+    assert links.verify(state.settings, 42, expires, signature) is True
+    assert links.verify(state.settings, 43, expires, signature) is False
+    tampered = ("1" if signature[0] != "1" else "2") + signature[1:]
+    assert links.verify(state.settings, 42, expires, tampered) is False
+
+
+def test_expired_pull_link_is_refused(state):
+    state.settings.set_many({"auth_secret": "s3cret", "public_base_url": "https://ov.example"})
+    past = int(time.time()) - 10
+    signature = links.sign(state.settings, 42, past)
+    assert links.verify(state.settings, 42, past, signature) is False
+
+
+def test_pull_link_needs_a_public_address(state):
+    state.settings.set("public_base_url", "")
+    assert links.pull_url(state.settings, 42) == ""
+
+
+def test_local_file_ignores_purged_rows(state, tmp_path):
+    assert links.local_file({"local_path": ""}) is None
+    assert links.local_file({}) is None
+    assert links.local_file(None) is None
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"x")
+    assert links.local_file({"local_path": str(path)}) == path
+
+
+def test_pull_route_answers_head(admin, state, tmp_path, monkeypatch):
+    """Byse probes with HEAD before it pulls; a 405 reads as "source gone"."""
+    state.settings.set_many({"auth_secret": "s3cret", "public_base_url": "http://testserver"})
+    media_id = state.db.add_media("https://site.example/v/1", title="clip")
+    state.db.set_status(media_id, "uploading")
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(MP4_BYTES)
+    state.db.update_media(media_id, local_path=str(path))
+
+    url = links.pull_url(state.settings, media_id)
+    path_part = url.split("?", 1)[1]
+
+    head = admin.head(f"/api/public/pull/{media_id}?{path_part}")
+    assert head.status_code == 200
+    assert head.headers["content-length"] == str(len(MP4_BYTES))
+
+    get = admin.get(f"/api/public/pull/{media_id}?{path_part}")
+    assert get.status_code == 200
+    assert len(get.content) == len(MP4_BYTES)
+
+    assert admin.head(f"/api/public/pull/{media_id}?e=1&s=bad").status_code == 404
+
+
+def test_plain_hosters_do_not_get_the_remote_source_argument(configured, tmp_path):
+    """Doodstream and Streamtape take the bytes; only Byse takes a link."""
+    state = configured
+    media_id = state.db.add_media("https://site.example/v/1", title="clip")
+    state.db.set_status(media_id, "downloaded")
+    outcome = state.pipeline.upload_to_hosts(media_id, _video(tmp_path), only=["doodstream", "streamtape", "byse"])
+
+    assert outcome == {"doodstream": "ok", "streamtape": "ok", "byse": "ok"}
+    rows = state.db.hosts_for(media_id)
+    assert rows["doodstream"]["status"] == "uploaded"
+    assert rows["streamtape"]["status"] == "uploaded"
+    assert rows["byse"]["status"] == "uploaded"

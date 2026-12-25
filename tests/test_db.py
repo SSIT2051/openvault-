@@ -228,3 +228,28 @@ def test_downloaded_without_upload_jobs(tmp_path):
     assert [row["id"] for row in rows] == [media_id]
     db.enqueue("upload", media_id, {"host": "doodstream"})
     assert db.downloaded_without_upload_jobs(["doodstream"], 10) == []
+
+
+def test_mark_uploading_keeps_a_settled_row_settled(tmp_path):
+    """The slower of two hosters finishing a row must not demote it."""
+    db = Db(tmp_path / "ov.db")
+    settled = db.add_media("https://example.com/v/1")
+    db.set_status(settled, "uploaded")
+    db.mark_uploading(settled)
+    assert db.media(settled)["status"] == "uploaded"
+
+    busy = db.add_media("https://example.com/v/2")
+    db.set_status(busy, "downloaded")
+    db.mark_uploading(busy)
+    assert db.media(busy)["status"] == "uploading"
+
+
+def test_orphaned_downloads_skips_rows_with_a_live_job(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    stranded = db.add_media("https://example.com/v/1")
+    db.set_status(stranded, "downloading")
+    live = db.add_media("https://example.com/v/2")
+    db.set_status(live, "downloading")
+    db.enqueue("download", live, {"reason": "repair"})
+
+    assert [row["id"] for row in db.orphaned_downloads(10)] == [stranded]

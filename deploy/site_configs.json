@@ -59,14 +59,14 @@
   "adapter": "html-list",
   "config": {
    "assume_video": true,
-   "item_re": "/shorts/[a-z0-9_\\-]+-\\d+$",
-   "list_url": "https://flirtify.com/shorts",
+   "item_re": "/shorts/[a-z0-9_-]+-\\d+$",
+   "list_url": "https://flirtify.com/",
    "pages": 1
   },
   "depth": 1,
   "enabled": true,
   "max_pages": 20,
-  "note": "imported",
+  "note": "the /shorts listing page renders nothing server-side; the home page lists 30 shorts",
   "url": "https://flirtify.com/"
  },
  {
@@ -193,14 +193,18 @@
   "config": {
    "assume_video": true,
    "item_re": "/video-[a-z0-9]+/",
-   "list_url": "https://www.xnxx.com/",
-   "pages": 1,
+   "list_urls": [
+    "https://www.xnxx.com/best",
+    "https://www.xnxx.com/search/porn/{page}",
+    "https://www.xnxx.com/search/anal/{page}"
+   ],
+   "pages": 3,
    "prefer_ytdlp": true
   },
   "depth": 1,
   "enabled": true,
   "max_pages": 30,
-  "note": "imported",
+  "note": "home page is a JS promo with no /video- links; /best and /search/<term>/<page> do list them",
   "url": "https://www.xnxx.com/"
  },
  {
@@ -219,33 +223,39 @@
   "url": "https://www.xvideos.com/"
  },
  {
-  "adapter": "html-list",
+  "adapter": "initials",
   "config": {
    "assume_video": true,
-   "item_re": "/videos/[a-z0-9-]+-\\d+$",
-   "list_url": "https://xhamster.com/",
-   "pages": 1,
+   "item_re": "/videos/[A-Za-z0-9]{5,}$",
+   "list_urls": [
+    "https://xhamster.com/newest/{page}",
+    "https://xhamster.com/best/weekly"
+   ],
+   "pages": 2,
    "prefer_ytdlp": true
   },
   "depth": 1,
   "enabled": true,
   "max_pages": 30,
-  "note": "imported",
+  "note": "video pages are /videos/<short id>; the stream and duration live in window.initials, and anonymous visitors get no playable copy",
   "url": "https://xhamster.com/"
  },
  {
-  "adapter": "html-list",
+  "adapter": "initials",
   "config": {
    "assume_video": true,
-   "item_re": "/videos/[a-z0-9-]+-\\d+$",
-   "list_url": "https://xhamster.desi/",
-   "pages": 1,
+   "item_re": "/videos/[A-Za-z0-9]{5,}$",
+   "list_urls": [
+    "https://xhamster.desi/newest/{page}",
+    "https://xhamster.desi/best/weekly"
+   ],
+   "pages": 2,
    "prefer_ytdlp": true
   },
   "depth": 1,
   "enabled": true,
   "max_pages": 30,
-  "note": "imported",
+  "note": "video pages are /videos/<short id>; the stream and duration live in window.initials, and anonymous visitors get no playable copy",
   "url": "https://xhamster.desi/"
  }
 ]

@@ -137,3 +137,18 @@ def test_tick_runs_full_pass(wired):
     for key in ("stale_jobs", "queued_downloads", "purged", "trimmed", "storage", "repair"):
         assert key in report
     assert wired.db.job_counts()["download"]["queued"] == 2
+
+
+def test_a_restart_does_not_strand_a_downloading_row(state):
+    """The worker that owned the row is gone, so nothing would move it again."""
+    stuck = state.db.add_media("https://site.example/v/1", title="stuck")
+    state.db.set_status(stuck, "downloading")
+    working = state.db.add_media("https://site.example/v/2", title="working")
+    state.db.set_status(working, "downloading")
+    state.db.enqueue("download", working, {"host": "byse", "reason": "repair"})
+
+    assert state.db.orphaned_downloads(10) == [state.db.media(stuck)][:1]
+    state.maintenance.rescue_stale_downloads()
+
+    assert state.db.media(stuck)["status"] == "pending"
+    assert state.db.media(working)["status"] == "downloading"

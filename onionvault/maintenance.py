@@ -121,6 +121,7 @@ class Maintenance:
     def tick(self, *, force: bool = False) -> dict[str, Any]:
         out: dict[str, Any] = {"at": utcnow()}
         out["stale_jobs"] = self.db.reset_stale_jobs(self.settings.int("job_lease_seconds"))
+        out["rescued_downloads"] = self.rescue_stale_downloads()
         out["queued_downloads"] = self.refill_downloads()
         out["queued_uploads"] = self.refill_uploads()
         out["settled"] = self.settle_files()
@@ -173,6 +174,20 @@ class Maintenance:
         return result
 
     # ---------------------------------------------------------------- refill
+
+    def rescue_stale_downloads(self) -> int:
+        """Return rows whose download worker vanished to the pending pool."""
+        rows = self.db.orphaned_downloads(max(20, self.settings.int("max_download_queue") * 4))
+        for media in rows:
+            self.db.set_status(int(media["id"]), "pending", "")
+        if rows:
+            self.db.event(
+                "maintenance",
+                f"Released {len(rows)} stuck downloads",
+                level="warn",
+                meta={"media_ids": [int(media["id"]) for media in rows][:50]},
+            )
+        return len(rows)
 
     def refill_downloads(self) -> int:
         limit = self.settings.int("max_download_queue")

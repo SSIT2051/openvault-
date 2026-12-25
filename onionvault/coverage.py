@@ -28,10 +28,10 @@ def _challenged(status: int, body: str, title: str = "") -> bool:
 
 def site_for(db, url: str) -> dict[str, Any]:
     """The configured site row for a URL, so the audit uses the real adapter."""
-    host = html_page.site_host(url)
+    host = html_page.canonical_host(url)
     if db is not None:
         for row in db.sites():
-            if html_page.site_host(row.get("url") or "") == host:
+            if html_page.canonical_host(row.get("url") or "") == host:
                 return row
     return {"id": 0, "url": url, "adapter": sites.pick(url), "config": "{}"}
 
@@ -166,7 +166,7 @@ def audit_one(settings, url: str, *, db=None, pages: int = 3, depth: int = 1) ->
     redirect = ""
     try:
         landing = sites.SiteContext(settings=settings, http=session(settings), site=site).get(url)
-        if landing.url and html_page.site_host(landing.url) != html_page.site_host(url):
+        if landing.url and html_page.canonical_host(landing.url) != html_page.canonical_host(url):
             site = dict(site_for(db, landing.url))
             site["url"] = landing.url
             url = landing.url

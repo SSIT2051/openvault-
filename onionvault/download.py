@@ -70,6 +70,10 @@ class DownloadCancelled(DownloadError):
     pass
 
 
+class LoginRequired(DownloadError):
+    """The site will not serve a stream to a visitor without an account."""
+
+
 class OffsiteOnly(DownloadError):
     """The page points at a file host instead of playing the video itself."""
 
@@ -77,6 +81,10 @@ class OffsiteOnly(DownloadError):
         kinds = sorted({str(link.get("kind") or "?") for link in links})
         super().__init__("offsite host only: " + ", ".join(kinds))
         self.links = links
+
+
+# Below this share of the expected length a file is a preview, not a short cut.
+PREVIEW_FLOOR = 0.5
 
 
 @dataclass
@@ -180,6 +188,13 @@ class Downloader:
             errors.append(str(exc))
             resolution = {"stream_url": "", "candidates": []}
 
+        if resolution.get("login_required") and not self.settings.str("ytdlp_cookies").strip():
+            # The page itself says anonymous visitors get nothing; fetching the
+            # link anyway only burns bandwidth on a 403.
+            raise LoginRequired(
+                "account needed: the site hides its stream from anonymous visitors"
+            )
+
         referer = resolution.get("referer") or media["page_url"]
         extra = dict(resolution.get("headers") or {})
         candidates = [url for url in [resolution.get("stream_url"), *resolution.get("candidates", [])] if url]
@@ -214,6 +229,11 @@ class Downloader:
                 return self._decorate(result, resolution, media)
             except DownloadError as exc:
                 errors.append(f"direct {url}: {exc}")
+
+        if resolution.get("login_required") and not candidates:
+            raise LoginRequired(
+                "account needed: the site hides its stream from anonymous visitors"
+            )
 
         if resolution.get("offsite") and not candidates:
             raise OffsiteOnly(list(resolution["offsite"]))
@@ -269,7 +289,7 @@ class Downloader:
 
     def _prefer_ytdlp(self, media: dict[str, Any], candidates: list[str]) -> bool:
         """Tube sites serve a 360p file inline; yt-dlp negotiates the real ladder."""
-        host = (html_page.site_host(media.get("page_url") or "") or "").lower()
+        host = html_page.canonical_host(media.get("page_url") or "")
         if any(host == name or host.endswith("." + name) for name in self.TUBE_HOSTS):
             return True
         site = self._site(media)
@@ -290,7 +310,7 @@ class Downloader:
     ) -> None:
         """Tube pages embed a 9-second preview; that is not the video."""
         expected = float(resolution.get("duration") or 0)
-        if expected and result.duration and result.duration < expected * 0.5:
+        if expected and result.duration and result.duration < expected * PREVIEW_FLOOR:
             raise DownloadError(
                 f"preview only ({result.duration:.1f}s of {expected:.1f}s)"
             )
@@ -305,9 +325,9 @@ class Downloader:
         """Fill page metadata that the downloader itself does not know."""
         result.title = result.title or resolution.get("title") or media.get("title") or ""
         result.thumb = result.thumb or resolution.get("thumb") or media.get("thumb_url") or ""
-        # Site metadata is the reference duration: ffprobe rounds short clips and
-        # reports nothing at all for many streamed containers.
-        result.duration = float(resolution.get("duration") or 0) or result.duration
+        # The file knows how long it is; a scraped duration on a tube page often
+        # belongs to a related video, so it only fills a gap.
+        result.duration = result.duration or float(resolution.get("duration") or 0)
         result.referer = result.referer or resolution.get("referer") or media.get("page_url") or ""
         return result
 
@@ -641,13 +661,17 @@ class Downloader:
     ) -> None:
         probe = result if isinstance(result, dict) else {"duration": result.duration}
         got = float(probe.get("duration") or 0)
-        # yt-dlp already compared the file with the player's own metadata; the
-        # scraped duration can belong to a related video, so it is not evidence.
+        ratio = self.settings.float("min_duration_ratio") or 0.95
+        # yt-dlp compares the file with the player's own metadata, so its
+        # duration is a trustworthy reference. A scraped duration can belong to a
+        # related video, so it only rules out an obvious preview, never a
+        # slightly short file.
         if isinstance(result, DownloadResult) and result.source_duration:
             expected = result.source_duration
+        else:
+            ratio = min(ratio, PREVIEW_FLOOR)
         if not expected or not got:
             return
-        ratio = self.settings.float("min_duration_ratio") or 0.95
         if got < expected * ratio:
             target = path or (result.path if isinstance(result, DownloadResult) else None)
             if target:

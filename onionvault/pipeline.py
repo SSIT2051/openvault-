@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import threading
 import time
@@ -9,11 +10,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import hosts
+from . import hosts, links
 from .config import Settings
 from .crawler import Crawler, CrawlResult
 from .db import Db, utcnow
-from .download import DownloadCancelled, DownloadError, Downloader, OffsiteOnly, probe_video
+from .download import (
+    DownloadCancelled,
+    DownloadError,
+    Downloader,
+    LoginRequired,
+    OffsiteOnly,
+    probe_video,
+)
 from .storage import human
 
 NODE_LOCAL = "sandbox"
@@ -39,7 +47,7 @@ class Pipeline:
         self.crawler = Crawler(db, settings, stop_event=self.stop_event)
         self._threads: list[threading.Thread] = []
         self._crawl_lock = threading.Lock()
-        self._upload_lock = threading.Lock()
+        self._upload_locks: dict[str, threading.Lock] = {}
         self._host_probe_lock = threading.Lock()
         self._last_probe: dict[str, Any] = {}
         self._last_probe_at = 0.0
@@ -231,6 +239,16 @@ class Pipeline:
             self.db.job_defer(job_id, str(exc))
             self.db.set_status(media_id, "pending", str(exc))
             return "cancelled"
+        except LoginRequired as exc:
+            self.db.job_done(job_id)
+            self.db.set_status(media_id, "account", str(exc)[:300])
+            self.db.event(
+                "download",
+                f"#{media_id} needs an account on the source site",
+                level="warn",
+                meta={"media_id": media_id},
+            )
+            return "account"
         except OffsiteOnly as exc:
             self.db.job_done(job_id)
             self.db.set_status(media_id, "external", str(exc)[:300])
@@ -300,8 +318,14 @@ class Pipeline:
         return "done"
 
     def run_upload_job(self, job: dict[str, Any]) -> str:
-        """Upload one file to one hoster. Only one runs at a time, by design."""
-        with self._upload_lock:
+        """Upload one file to one hoster, one at a time per hoster.
+
+        A hoster that is fetching the file itself holds its slot for minutes,
+        so the lock is per hoster: a Byse pull must not stall the Doodstream
+        and Streamtape uploads queued behind it.
+        """
+        host = str(_payload(job).get("host") or "")
+        with self._upload_locks.setdefault(host, threading.Lock()):
             return self._run_upload_job(job)
 
     def _run_upload_job(self, job: dict[str, Any]) -> str:
@@ -365,13 +389,17 @@ class Pipeline:
                 return "skipped"
 
         self.db.heartbeat(job_id, job.get("lease_id", ""), "upload")
+        extra: dict[str, Any] = {}
+        if "remote_source" in inspect.signature(client.upload).parameters:
+            extra["remote_source"] = self._pull_url(media_id, media, host)
         try:
             result = client.upload(
                 path,
-                title=media.get("title") or "",
+                title=_upload_title(media, path),
                 progress=lambda sent, total: self.db.heartbeat(
                     job_id, job.get("lease_id", ""), "upload"
                 ),
+                **extra,
             )
         except Exception as exc:
             if _content_rejected(str(exc)):
@@ -417,6 +445,34 @@ class Pipeline:
         self._maybe_purge(media_id)
         return "done"
 
+    def _pull_url(self, media_id: int, media: dict[str, Any], host: str) -> list[str]:
+        """Links this host can pull the file from when it cannot take the bytes.
+
+        Byse's upload node refuses connections from some addresses; its remote
+        upload accepts any link, so the copy already made on another hoster (or
+        the page the video came from) stands in for the local file.
+        """
+        client = self.clients().get(host)
+        if client is not None and hasattr(client, "set_media"):
+            client.set_media(media, self.db)
+        if client is None or "remote_source" not in inspect.signature(client.upload).parameters:
+            return []
+        urls: list[str] = []
+        # Our own copy first: a signed link on this origin is the one address
+        # the hoster can always fetch, at the quality the pipeline downloaded.
+        if links.local_file(media):
+            signed = links.pull_url(self.settings, media_id)
+            if signed:
+                urls.append(signed)
+        urls.extend(url for url in hosts.mirror_sources(
+            self.db, self.settings, media, self.clients()) if url)
+        # The hoster links are often bound to the requesting address, and the
+        # hoster pulling the file has a different one, so the page follows them.
+        for candidate in (media.get("url"), media.get("page_url")):
+            if candidate and candidate not in urls:
+                urls.append(str(candidate))
+        return urls
+
     def queue_uploads(self, media_id: int, *, only: list[str] | None = None) -> list[str]:
         targets = self.targets(only=only)
         existing = self.db.hosts_for(media_id)
@@ -436,13 +492,17 @@ class Pipeline:
     def upload_to_hosts(self, media_id: int, path: str | Path, *, only: list[str] | None = None) -> dict[str, str]:
         """Upload one local file now (used by the remote-worker completion path)."""
         out: dict[str, str] = {}
+        media = self.db.media(media_id) or {"id": media_id}
         for host in self.targets(only=only):
             client = self.clients()[host]
             if hosts.is_paused(self.settings, host):
                 out[host] = "paused"
                 continue
+            extra: dict[str, Any] = {}
+            if "remote_source" in inspect.signature(client.upload).parameters:
+                extra["remote_source"] = self._pull_url(media_id, media, host)
             try:
-                result = client.upload(path, title="")
+                result = client.upload(path, title=_upload_title(media, path), **extra)
             except Exception as exc:
                 hosts.note_failure(self.settings, host, exc)
                 self.db.set_host(media_id, host, status="failed", error=str(exc))
@@ -519,7 +579,7 @@ class Pipeline:
                     meta={"media_id": media_id, "bytes": freed},
                 )
         else:
-            self.db.update_media(media_id, status="uploading")
+            self.db.mark_uploading(media_id)
 
     # ----------------------------------------------------------------- crawl
 
@@ -644,6 +704,15 @@ def _quality(result: Any) -> dict[str, Any]:
         }.items()
         if value
     }
+
+
+def _upload_title(media: dict[str, Any], path: str | Path) -> str:
+    """A title every hoster accepts: Byse rejects anything under two characters."""
+    title = str(media.get("title") or "").strip()
+    if len(title) >= 2:
+        return title
+    stem = Path(str(path)).stem.strip()
+    return stem if len(stem) >= 2 else "video"
 
 
 CONTENT_REJECTIONS = (

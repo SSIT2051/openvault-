@@ -1,0 +1,19 @@
+name = "onionvault-api"
+main = "index.js"
+compatibility_date = "2026-12-23"
+
+# The dashboard, its styles and the catalogue app are Text modules the entry
+# imports directly, so every deploy ships the whole interface.
+[[rules]]
+type = "Text"
+globs = ["**/*.html", "**/*.txt"]
+fallthrough = true
+
+[vars]
+SUPABASE_URL = "https://juqofhvnnzhlewlhlkon.supabase.co"
+SUPABASE_TABLE = "onionvault_media"
+TURSO_URL = "https://onionvault-ssit.aws-us-east-1.turso.io"
+
+[[kv_namespaces]]
+binding = "ONIONVAULT_ORIGIN"
+id = "d3efa51833c24924be65dea1a84e4dbb"

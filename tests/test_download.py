@@ -122,3 +122,37 @@ def test_ytdlp_metadata_outranks_the_scraped_duration(state, mock):
     with pytest.raises(DownloadError):
         downloader._check_duration(stale, 34.0)
     assert not stale_file.exists()
+
+
+def test_the_file_keeps_its_own_duration_over_a_scraped_one(state):
+    """A tube page's duration can belong to a related video; the file cannot lie."""
+    from pathlib import Path
+
+    from onionvault.download import DownloadResult
+
+    downloader = Downloader(state.db, state.settings, state.home / "media")
+    result = DownloadResult(path=Path("/dev/null"), size=1, duration=366.5, method="yt-dlp")
+    decorated = downloader._decorate(result, {"duration": 727.0}, {"title": "clip"})
+    assert decorated.duration == 366.5
+
+    silent = DownloadResult(path=Path("/dev/null"), size=1, duration=0.0, method="direct")
+    assert downloader._decorate(silent, {"duration": 727.0}, {}).duration == 727.0
+
+
+def test_a_scraped_duration_only_rules_out_previews(state):
+    from pathlib import Path
+
+    from onionvault.download import DownloadError, DownloadResult
+
+    downloader = Downloader(state.db, state.settings, state.home / "media")
+    # 60% of the scraped length: a short listing, not a preview, so it stands.
+    short = DownloadResult(path=Path("/dev/null"), size=1, duration=180.0)
+    downloader._check_duration(short, 300.0)
+
+    preview_file = state.home / "media" / "preview.mp4"
+    preview_file.parent.mkdir(parents=True, exist_ok=True)
+    preview_file.write_bytes(b"x")
+    preview = DownloadResult(path=preview_file, size=1, duration=9.0)
+    with pytest.raises(DownloadError):
+        downloader._check_duration(preview, 300.0)
+    assert not preview_file.exists()

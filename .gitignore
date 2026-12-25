@@ -17,3 +17,6 @@ worker_token
 backups/
 backup_passphrase
 worker/ovworker
+
+# wrangler build cache
+.wrangler/

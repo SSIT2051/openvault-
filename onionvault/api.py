@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth as auth_mod, backup, hosts, sites, vps
+from . import __version__, auth as auth_mod, backup, hosts, links, sites, vps
 from .cloud import CloudSync
 from .config import (
     SECRET_KEYS,
@@ -227,6 +227,27 @@ def create_app(state: AppState | None = None) -> FastAPI:
         except requests.RequestException:
             raise HTTPException(status_code=502, detail="thumb fetch failed")
 
+    @app.api_route("/api/public/pull/{media_id}", methods=["GET", "HEAD"])
+    def public_pull(media_id: int, e: int = 0, s: str = ""):
+        """Offer a local file to a hoster that has to fetch it itself."""
+        if not links.verify(state.settings, media_id, e, s):
+            raise HTTPException(status_code=404, detail="expired link")
+        row = state.db.media(media_id)
+        path = links.local_file(row)
+        if path is None:
+            raise HTTPException(status_code=404, detail="no local file")
+        return FileResponse(
+            path,
+            media_type="video/mp4",
+            filename=path.name,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Robots-Tag": "noindex",
+                # The hoster fetches once; keep it honest about the length.
+                "Content-Length": str(path.stat().st_size),
+            },
+        )
+
     @app.get("/api/public/stream/{media_id}")
     def public_stream(media_id: int):
         row = state.db.media(media_id)
@@ -254,7 +275,15 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/public/embed/{media_id}/{slot}")
     def public_embed(media_id: int, slot: int):
-        mapping = {1: "doodstream", 2: "streamtape", 3: "upvid", 4: "upvid", 5: "hoster3"}
+        mapping = {
+            1: "doodstream",
+            2: "streamtape",
+            3: "upvid",
+            4: "upvid",
+            5: "hoster3",
+            6: "byse",
+            7: "byse_backup",
+        }
         host = mapping.get(int(slot))
         if not host:
             raise HTTPException(status_code=404, detail="bad slot")
@@ -784,6 +813,8 @@ def _public_item(
         "hd3_type": "",
         "hd4_embed": "",
         "hd4_open": "",
+        "hd5_embed": "",
+        "hd5_open": "",
         "backup_embed": "",
         "backup_open": "",
         "backup_stream": "",
@@ -808,7 +839,21 @@ def _public_item(
         item["hd3_type"] = "video"
         item["backup_stream"] = item["hd3_stream"]
         item["backup_type"] = "video"
-    third = host_rows.get("hoster3") or {}
+    byse = host_rows.get("byse") or {}
+    if byse.get("embed") or byse.get("url"):
+        # Byse owns a player, so the copy is frameable instead of a download page.
+        item["hd4_open"] = str(byse.get("embed") or byse.get("url"))
+        item["hd4_embed"] = f"/api/public/embed/{media_id}/6"
+        item["hd4_type"] = "iframe"
+    spare = host_rows.get("byse_backup") or {}
+    if spare.get("embed") or spare.get("url"):
+        item["hd5_open"] = str(spare.get("embed") or spare.get("url"))
+        item["hd5_embed"] = f"/api/public/embed/{media_id}/7"
+        item["backup_embed"] = item["hd5_embed"]
+        item["backup_open"] = item["hd5_open"]
+        item["backup_type"] = "iframe"
+        item["backup_stream"] = ""
+    third = {} if byse.get("url") else (host_rows.get("hoster3") or {})
     if third.get("url"):
         # A keyless mirror (GoFile) answers with a download page, not a player,
         # so it is only exposed as an open-in-a-tab source.

@@ -285,6 +285,22 @@ def site_host(url: str) -> str:
     return (urlparse(url).hostname or "").lower()
 
 
+MOBILE_PREFIXES = ("www.", "m.", "mobile.", "touch.")
+
+
+def canonical_host(url: str) -> str:
+    """The host without a www/mobile prefix, so one site has one identity.
+
+    Tube sites hand out the same video as ``www.``, ``m.`` and bare domains, and
+    a player page reachable at three names is still one site to the crawler.
+    """
+    host = site_host(url)
+    for prefix in MOBILE_PREFIXES:
+        if host.startswith(prefix):
+            return host[len(prefix):]
+    return host
+
+
 def base_root(url: str) -> str:
     parsed = urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}"

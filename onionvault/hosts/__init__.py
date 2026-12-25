@@ -19,6 +19,7 @@ import requests
 from ..config import Settings
 from ..db import Db
 from .base import HostClient, HostError, UploadResult
+from .byse import ByseBackupClient, ByseClient
 from .doodstream import DoodstreamClient
 from .streamtape import StreamtapeClient
 from .thirdhost import ThirdHostClient
@@ -29,11 +30,19 @@ HOST_CLASSES: dict[str, type[HostClient]] = {
     "streamtape": StreamtapeClient,
     "upvid": UpVidClient,
     "hoster3": ThirdHostClient,
+    "byse": ByseClient,
+    "byse_backup": ByseBackupClient,
 }
 
 # Public labels; hd3 keeps pointing at UpVid so old rows still resolve, hd4 is
 # the replacement host and becomes the third live mirror for new uploads.
-PUBLIC_SLOTS = {"hd1": "doodstream", "hd2": "streamtape", "hd3": "upvid", "hd4": "hoster3"}
+PUBLIC_SLOTS = {
+    "hd1": "doodstream",
+    "hd2": "streamtape",
+    "hd3": "upvid",
+    "hd4": "byse",
+    "hd5": "byse_backup",
+}
 
 
 @dataclass
@@ -55,7 +64,9 @@ HOSTS: dict[str, HostSpec] = {
             else "backup"
             if key == "upvid"
             else "third"
-            if key == "hoster3"
+            if key in ("hoster3", "byse")
+            else "backup"
+            if key == "byse_backup"
             else "mirror"
         ),
     )
@@ -64,7 +75,11 @@ HOSTS: dict[str, HostSpec] = {
 
 
 def clients(settings: Settings) -> dict[str, HostClient]:
-    return {key: cls(settings) for key, cls in HOST_CLASSES.items()}
+    built = {key: cls(settings) for key, cls in HOST_CLASSES.items()}
+    backup = built.get("byse_backup")
+    if backup is not None:
+        backup.primary = built.get("byse")
+    return built
 
 
 def configured_hosts(settings: Settings, host_clients: dict[str, HostClient] | None = None) -> list[str]:
@@ -184,7 +199,7 @@ def mirror_sources(
     """
     host_clients = host_clients or clients(settings)
     rows = db.hosts_for(int(media["id"]))
-    order = ["streamtape", "doodstream", "hoster3", "upvid"]
+    order = ["streamtape", "doodstream", "byse", "byse_backup", "hoster3", "upvid"]
     urls: list[str] = []
     for key in sorted(rows, key=lambda h: order.index(h) if h in order else 99):
         client = host_clients.get(key)
