@@ -209,7 +209,7 @@ class Pipeline:
 
         mirrors: list[str] = []
         if payload.get("reason") == "repair":
-            mirrors = hosts.mirror_sources(self.db, self.settings, media)
+            mirrors = hosts.mirror_sources(self.db, self.settings, media, self.clients())
         try:
             result = self.downloader.download(
                 media,
@@ -329,6 +329,20 @@ class Pipeline:
 
         path = media.get("local_path") or ""
         if not path or not Path(path).exists():
+            # The file was purged once enough mirrors existed, so this hoster
+            # never got its turn: fetch the bytes back from a mirror instead of
+            # writing the row off.
+            if hosts.mirror_sources(self.db, self.settings, media, self.clients()):
+                self.db.set_host(media_id, host, status="deferred", error="file purged, re-downloading")
+                self.db.job_defer(job_id, "local file purged, repair queued", backoff_seconds=600)
+                self.db.enqueue("download", media_id, {"host": host, "reason": "repair"})
+                self.db.event(
+                    "upload",
+                    f"#{media_id}: {host} waits for a re-download, the file was purged",
+                    level="warn",
+                    meta={"media_id": media_id, "host": host},
+                )
+                return "deferred"
             self.db.job_fail(job_id, "local file missing", retry=False)
             self.db.event("upload", f"#{media_id}: local file missing for {host}", level="warn")
             self.db.set_host(media_id, host, status="failed", error="local file missing")

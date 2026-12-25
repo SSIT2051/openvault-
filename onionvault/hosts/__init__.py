@@ -171,13 +171,18 @@ def live_hosts(settings: Settings, host_clients: dict[str, HostClient] | None = 
     return [host for host in HOSTS if playback_ok(settings, host, host_clients)]
 
 
-def mirror_sources(db: Db, settings: Settings, media: dict[str, Any]) -> list[str]:
+def mirror_sources(
+    db: Db,
+    settings: Settings,
+    media: dict[str, Any],
+    host_clients: dict[str, "HostClient"] | None = None,
+) -> list[str]:
     """Direct URLs this row already has on other hosters.
 
     Used to restore a copy whose page is gone, or to seed a new hoster: the
     hoster holding the file can hand out a link that is still playable.
     """
-    host_clients = clients(settings)
+    host_clients = host_clients or clients(settings)
     rows = db.hosts_for(int(media["id"]))
     order = ["streamtape", "doodstream", "hoster3", "upvid"]
     urls: list[str] = []

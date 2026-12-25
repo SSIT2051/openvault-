@@ -55,6 +55,15 @@ def test_third_slot_falls_back_to_gofile(state, monkeypatch):
     assert captured["bytes"] == 4096
 
 
+def test_third_slot_reports_the_fallbacks_size_ceiling(state):
+    """GoFile drops big writes, so the slot must skip them before trying."""
+    from onionvault import hosts as hosts_mod
+
+    state.settings.set_many({"hoster3_key": "", "hoster3_gofile": "1", "hoster3_max_mb": "1500"})
+    client = hosts_mod.clients(state.settings)["hoster3"]
+    assert client.max_upload_bytes() == 1500 * 1024 * 1024
+
+
 def test_third_slot_uses_a_configured_xfilesharing_host(state):
     from onionvault import hosts as hosts_mod
 

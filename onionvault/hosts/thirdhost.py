@@ -60,6 +60,12 @@ class ThirdHostClient(XFileSharingClient):
         template = self.settings.str("hoster3_embed") or "{domain}/e/{code}"
         return template.format(domain=domain, code=code)
 
+    def max_upload_bytes(self) -> int:
+        fallback = self.delegate()
+        if fallback is not None:
+            return fallback.max_upload_bytes()
+        return super().max_upload_bytes()
+
     def upload(self, path, *, title: str = "", progress=None) -> UploadResult:
         fallback = self.delegate()
         if fallback is not None:

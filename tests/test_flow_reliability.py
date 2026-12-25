@@ -65,6 +65,10 @@ class StandingHost(HostClient):
             with self._lock:
                 self.active -= 1
 
+    def source_url(self, media, host_row, db=None):
+        remote_id = (host_row or {}).get("remote_id") or ""
+        return f"https://{self.host}.example/dl/{remote_id}" if remote_id else None
+
     def verify(self, result, *, timeout: int = 30):
         code = result.remote_id
         if not self.reachable:
@@ -468,3 +472,41 @@ def test_browse_pages_are_not_stored_as_videos():
 
     assert [url for url in junk if not _listing_url(url)] == []
     assert [url for url in videos if _listing_url(url)] == []
+
+
+def test_a_purged_file_sends_the_late_hoster_back_for_the_bytes(state):
+    """The purge happens once enough mirrors exist, so a slow hoster gets a repair."""
+    clients = _clients(state)
+    pipe = _pipeline(state, clients)
+    media_id = state.db.add_media(page_url="https://site.example/v/9", title="clip")
+    path = _media_with_file(state, media_id)
+    state.db.set_host(media_id, "doodstream", status="uploaded", remote_id="doodstream-1",
+                      url="https://doodstream.example/e/doodstream-1")
+    path.unlink()
+
+    state.db.enqueue("upload", media_id, {"host": "streamtape"})
+    job = state.db.claim_job("upload", "sandbox")
+    assert pipe.run_upload_job(job) == "deferred"
+
+    assert state.db.hosts_for(media_id)["streamtape"]["status"] == "deferred"
+    repair = state.db.query(
+        "SELECT payload FROM jobs WHERE kind = 'download' AND media_id = ? AND status = 'queued'",
+        (media_id,),
+    )
+    assert repair and '"reason": "repair"' in repair[0]["payload"]
+    assert '"streamtape"' in repair[0]["payload"]
+
+
+def test_a_file_no_hoster_can_repeat_is_a_plain_failure(state):
+    clients = _clients(state)
+    pipe = _pipeline(state, clients)
+    media_id = state.db.add_media(page_url="https://site.example/v/10", title="clip")
+    path = _media_with_file(state, media_id)
+    path.unlink()
+
+    state.db.enqueue("upload", media_id, {"host": "streamtape"})
+    job = state.db.claim_job("upload", "sandbox")
+    assert pipe.run_upload_job(job) == "failed"
+
+    row = state.db.hosts_for(media_id)["streamtape"]
+    assert row["status"] == "failed" and "local file missing" in row["error"]
