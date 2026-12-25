@@ -19,6 +19,10 @@ class DoodstreamClient(HostClient):
     def api(self) -> str:
         return self.settings.str("doodstream_api").rstrip("/")
 
+    def max_upload_bytes(self) -> int:
+        """Dood answers "not a video file" for files past its gateway limit."""
+        return self.settings.int("doodstream_max_mb") * 1024 * 1024
+
     def domain(self) -> str:
         return self.settings.str("doodstream_domain").rstrip("/")
 

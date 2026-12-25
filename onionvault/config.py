@@ -54,6 +54,7 @@ DEFAULTS: dict[str, Any] = {
     "doodstream_api": "https://doodstream.com/api",
     "doodstream_folder_id": "",
     "doodstream_domain": "dood.watch",
+    "doodstream_max_mb": "2000",
     "streamtape_login": "",
     "streamtape_key": "",
     "streamtape_api": "https://api.streamtape.com",

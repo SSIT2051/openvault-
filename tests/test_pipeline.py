@@ -309,3 +309,20 @@ def test_a_file_larger_than_the_budget_fails_instead_of_waiting_forever(state, m
     assert row["status"] == "failed"
     assert "budget" in row["error"]
     assert state.db.job(job_id)["status"] == "failed"
+
+
+def test_a_file_over_the_dood_limit_skips_only_doodstream(wired, mock):
+    wired.settings.set("doodstream_max_mb", "1")
+    media_id = wired.db.add_media(page_url=f"{mock.url}/site/media/1", title="Big clip")
+    path = wired.home / "big.mp4"
+    path.write_bytes(b"0" * (2 * 1024 * 1024))
+    wired.db.update_media(media_id, local_path=str(path), status="downloaded")
+    wired.pipeline.queue_uploads(media_id)
+
+    drain(wired.pipeline)
+
+    rows = wired.db.hosts_for(media_id)
+    assert rows["doodstream"]["status"] == "skipped"
+    assert "limit" in rows["doodstream"]["error"]
+    assert rows["streamtape"]["status"] == "uploaded"
+    assert wired.db.media(media_id)["status"] in ("uploaded", "purged")
