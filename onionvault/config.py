@@ -131,6 +131,7 @@ SECRET_KEYS = frozenset(
         "supabase_key",
         "supabase_mgmt_token",
         "turso_token",
+        "ytdlp_cookies",
         "auth_password_hash",
         "auth_secret",
     }

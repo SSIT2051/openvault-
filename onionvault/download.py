@@ -93,6 +93,7 @@ class DownloadResult:
     vcodec: str = ""
     acodec: str = ""
     tags: str = ""
+    source_duration: float = 0.0
 
 
 def slugify(value: str, fallback: str = "video") -> str:
@@ -388,6 +389,9 @@ class Downloader:
         proxy = self.settings.proxy_url()
         if proxy:
             opts["proxy"] = proxy
+        cookies = self._cookie_file()
+        if cookies:
+            opts["cookiefile"] = str(cookies)
 
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -423,7 +427,23 @@ class Downloader:
             vcodec=str(probe.get("vcodec") or ""),
             acodec=str(probe.get("acodec") or ""),
             tags=str(tags or ""),
+            source_duration=expected,
         )
+
+    def _cookie_file(self) -> Path | None:
+        """Tube sites hand anonymous visitors a trailer; an account ends that.
+
+        The operator pastes a Netscape cookie file in Settings, so it lands in
+        the home directory with owner-only permissions, never in the repo.
+        """
+        text = self.settings.str("ytdlp_cookies").strip()
+        if not text:
+            return None
+        path = Path(self.media_dir).parent / "cookies.txt"
+        if not path.exists() or path.read_text(errors="replace") != text:
+            path.write_text(text)
+            path.chmod(0o600)
+        return path
 
     def _open(self, url: str, headers: dict[str, str], proxies: dict[str, str] | None):
         """GET ``url``, passing the host's Cloudflare challenge once when needed.
@@ -621,6 +641,10 @@ class Downloader:
     ) -> None:
         probe = result if isinstance(result, dict) else {"duration": result.duration}
         got = float(probe.get("duration") or 0)
+        # yt-dlp already compared the file with the player's own metadata; the
+        # scraped duration can belong to a related video, so it is not evidence.
+        if isinstance(result, DownloadResult) and result.source_duration:
+            expected = result.source_duration
         if not expected or not got:
             return
         ratio = self.settings.float("min_duration_ratio") or 0.95

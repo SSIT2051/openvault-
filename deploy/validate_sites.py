@@ -45,6 +45,13 @@ def probe(state: AppState, site: dict, item: dict) -> dict:
         found = downloader.resolve(state.db.media(item["id"]))
     except Exception as exc:  # a site can serve a page the adapter cannot read
         return {"id": item["id"], "status": f"resolve failed: {type(exc).__name__}: {exc}"}
+    if not found.get("stream_url") and found.get("offsite"):
+        return {
+            "id": item["id"],
+            "status": "external",
+            "offsite": found["offsite"],
+            "reason": "page links out to " + ", ".join(o["kind"] for o in found["offsite"]),
+        }
     return {
         "id": item["id"],
         "status": "resolved" if found.get("stream_url") else "no stream",
@@ -100,7 +107,7 @@ def main() -> int:
     try:
         for site in sites:
             items = pending_items(state, site["url"], args.limit)
-            print(f"\n=== {site['url']}  ({len(items)} pending item(s) sampled)")
+            print(f"\n=== {site['url']}  ({len(items)} pending item(s) sampled)", flush=True)
             if not items:
                 report.append({"site": site["url"], "status": "no pending media"})
                 continue
@@ -122,9 +129,9 @@ def main() -> int:
                           f" {moved.get('bytes', 0) / 1e6:.1f} MB"
                           f" method={moved.get('method', '?')}"
                           f" in {moved.get('seconds', '?')}s")
-                if entry["status"] != "resolved" or (
+                if entry["status"] not in {"resolved", "external"} or (
                     entry.get("download", {}).get("status") == "downloaded"
-                ) is False and not args.resolve_only:
+                ) is False and entry["status"] == "resolved" and not args.resolve_only:
                     failures += 1
                 report.append(entry)
     finally:

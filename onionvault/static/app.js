@@ -2,6 +2,7 @@
   'use strict';
 
   const state = { status: null, settings: null, adapters: [] };
+  const MULTILINE = new Set(['ytdlp_cookies']);
   const el = (id) => document.getElementById(id);
 
   async function api(path, options = {}) {
@@ -227,6 +228,11 @@
       .map(([key, value]) => {
         const isSecret = secrets.has(key);
         const type = typeof value === 'boolean' ? 'checkbox' : (typeof value === 'number' ? 'number' : 'text');
+        if (MULTILINE.has(key)) {
+          // A cookie file is one row per site; a single-line input would eat the newlines.
+          return `<label class="${isSecret ? 'secret' : ''}">${key}
+            <textarea name="${key}" rows="3" placeholder="${isSecret ? 'paste the Netscape cookie file' : ''}"></textarea></label>`;
+        }
         if (type === 'checkbox') {
           return `<label>${key}<input type="checkbox" name="${key}" ${value ? 'checked' : ''}></label>`;
         }
@@ -241,6 +247,9 @@
   async function saveSettings() {
     const form = el('settings-form');
     const payload = {};
+    form.querySelectorAll('textarea').forEach((area) => {
+      if (area.value.trim() !== '') payload[area.name] = area.value;
+    });
     form.querySelectorAll('input').forEach((input) => {
       if (input.type === 'checkbox') { payload[input.name] = input.checked; return; }
       if (input.value === '') return;

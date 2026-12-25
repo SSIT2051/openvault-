@@ -88,3 +88,37 @@ def test_ytdlp_path_downloads_direct_url(state, mock):
         state.settings.max_file_bytes(),
     )
     assert result.path.exists() and result.size == len(MP4_BYTES)
+
+
+def test_cookies_are_handed_to_ytdlp_from_settings(state, mock):
+    """Tube sites serve a trailer unless the operator's account is present."""
+    state.settings.set("ytdlp_cookies", "# Netscape HTTP Cookie File\n.pornhub.com\tTRUE\t/\tTRUE\t0\tkey\tvalue\n")
+    downloader = Downloader(state.db, state.settings, state.home / "media")
+    cookie_file = downloader._cookie_file()
+
+    assert cookie_file and cookie_file.exists()
+    assert cookie_file.stat().st_mode & 0o777 == 0o600
+    assert "key\tvalue" in cookie_file.read_text()
+    assert cookie_file.parent == state.home
+
+    state.settings.set("ytdlp_cookies", "")
+    assert downloader._cookie_file() is None
+
+
+def test_ytdlp_metadata_outranks_the_scraped_duration(state, mock):
+    """A tube page carries related videos' durations, so the player's word wins."""
+    from onionvault.download import DownloadResult
+    from pathlib import Path
+
+    downloader = Downloader(state.db, state.settings, state.home / "media")
+    result = DownloadResult(
+        path=Path("/dev/null"), size=1, duration=34.8, method="yt-dlp", source_duration=34.0
+    )
+    downloader._check_duration(result, 736.0)  # a related video's length: not evidence
+
+    stale_file = state.home / "media" / "stale.mp4"
+    stale_file.write_bytes(b"x")
+    stale = DownloadResult(path=stale_file, size=1, duration=9.2, method="yt-dlp", source_duration=34.0)
+    with pytest.raises(DownloadError):
+        downloader._check_duration(stale, 34.0)
+    assert not stale_file.exists()
