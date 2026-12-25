@@ -131,15 +131,20 @@ class Storage:
         for path in self.media_dir.rglob("*"):
             if not path.is_file() or str(path) in known:
                 continue
-            # yt-dlp leaves .temp/.part residues behind a merged or killed run
-            if ".temp." in path.name or path.suffix in (".part", ".ytdl"):
-                out.append(path)
-                continue
+            residue = ".temp." in path.name or path.suffix in (".part", ".ytdl")
             try:
-                if now - path.stat().st_mtime >= older_than_seconds:
-                    out.append(path)
+                age = now - path.stat().st_mtime
             except OSError:
                 continue
+            # A .part file that was written a moment ago is a download in
+            # progress, not litter; only settle-residues past the ghost window
+            # may be dropped, and never anything touched in the last 10 min.
+            if residue:
+                limit = max(600, self.settings.int("ghost_part_hours") * 3600)
+            else:
+                limit = max(600, older_than_seconds) if older_than_seconds < 600 else older_than_seconds
+            if age >= limit:
+                out.append(path)
         return out
 
     def overview(self) -> dict[str, Any]:

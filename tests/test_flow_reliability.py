@@ -8,6 +8,7 @@ without any network traffic.
 from __future__ import annotations
 
 import threading
+import os
 import time
 
 import pytest
@@ -387,3 +388,18 @@ def test_a_hoster_outage_window_grows_but_stays_bounded(state):
     assert host_mod.is_down(state.settings, "doodstream")
     host_mod.clear_down(state.settings, "doodstream")
     assert not host_mod.is_down(state.settings, "doodstream")
+
+
+def test_orphan_cleanup_leaves_a_fresh_part_file_alone(state):
+    media_dir = state.storage.media_dir
+    media_dir.mkdir(parents=True, exist_ok=True)
+    live = media_dir / "000123__in-progress.mp4.part"
+    live.write_bytes(b"x" * 32)
+    stale = media_dir / "000124__abandoned.mp4.part"
+    stale.write_bytes(b"x" * 32)
+    old = time.time() - 7 * 3600
+    os.utime(stale, (old, old))
+
+    found = {p.name for p in state.storage.orphans()}
+    assert live.name not in found, "a part file being written must survive cleanup"
+    assert stale.name in found

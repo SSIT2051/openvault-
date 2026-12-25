@@ -855,6 +855,7 @@ def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:
             "storage": storage,
             "queue": jobs,
             "workers": pipeline["workers"],
+            "hls": {"ffmpeg": shutil.which("ffmpeg") is not None},
             "mode": "control",
         },
         "media": media,
