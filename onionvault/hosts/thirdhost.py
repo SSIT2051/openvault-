@@ -30,6 +30,12 @@ class ThirdHostClient(XFileSharingClient):
     def configured(self) -> bool:
         return bool(self.delegate()) or super().configured()
 
+    def probe(self) -> dict[str, Any]:
+        fallback = self.delegate()
+        if fallback is not None:
+            return fallback.probe()
+        return super().probe()
+
     def name(self) -> str:
         if self.delegate():
             return "GoFile"

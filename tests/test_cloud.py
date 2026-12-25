@@ -149,3 +149,12 @@ def test_bootstrap_requires_backend(state):
     with pytest.raises(Exception) as excinfo:
         _sync(state).bootstrap(source="turso")
     assert "turso" in str(excinfo.value).lower()
+
+
+def test_boolean_cells_are_written_as_sql_booleans():
+    from onionvault.cloud import _sql_value
+
+    # Postgres rejects 1 for a boolean column, so the literal must be true/false.
+    assert _sql_value(True) == "true"
+    assert _sql_value(False) == "false"
+    assert _sql_value(3) == "3"

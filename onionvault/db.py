@@ -444,6 +444,12 @@ class Db:
     def clear_host(self, media_id: int, host: str) -> None:
         self.execute("DELETE FROM media_hosts WHERE media_id = ? AND host = ?", (media_id, host))
 
+    def clear_hosts(self, media_id: int) -> int:
+        """Forget every remote copy: a freshly downloaded file must be re-uploaded."""
+        rows = int(self.scalar("SELECT COUNT(*) FROM media_hosts WHERE media_id = ?", (media_id,), default=0))
+        self.execute("DELETE FROM media_hosts WHERE media_id = ?", (media_id,))
+        return rows
+
     def media_with_host(self, host: str, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         return self.query(
             "SELECT m.*, h.remote_id AS host_remote_id, h.url AS host_url "

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Any
 
 import requests
 
@@ -31,6 +32,15 @@ class GofileClient(HostClient):
 
     def configured(self) -> bool:
         return True
+
+    def probe(self) -> dict[str, Any]:
+        try:
+            resp = self.http.get(SERVERS_URL.format(), timeout=20)
+        except requests.RequestException as exc:
+            return {"configured": True, "ok": False, "detail": str(exc)[:160]}
+        if resp.status_code >= 400:
+            return {"configured": True, "ok": False, "detail": f"HTTP {resp.status_code}"}
+        return {"configured": True, "ok": True, "detail": "reachable"}
 
     def max_upload_bytes(self) -> int:
         """Anonymous GoFile drops multi-gigabyte writes, so the slot bows out.

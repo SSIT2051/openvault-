@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import html
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -176,7 +177,8 @@ class PageInfo:
         seen: set[str] = set()
         ordered: list[str] = []
         for url in out:
-            full = absolute(self.url, url)
+            # Markup escapes & as &amp;; sending that on breaks signed URLs.
+            full = absolute(self.url, html.unescape(url))
             if full and full not in seen:
                 seen.add(full)
                 ordered.append(full)

@@ -431,7 +431,9 @@ def _sql_value(value: Any) -> str:
     if value is None:
         return "null"
     if isinstance(value, bool):
-        return "1" if value else "0"
+        # Postgres has a real boolean column; 1 there is an integer literal
+        # and fails the insert, while SQLite accepts true/false since 3.23.
+        return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
     return "'" + str(value).replace("'", "''") + "'"

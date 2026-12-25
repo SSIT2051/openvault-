@@ -242,6 +242,16 @@ class Pipeline:
             )
             return "deferred"
 
+        # A fresh file invalidates whatever the previous copy of this row
+        # produced; keeping those rows would let _maybe_purge drop the new file
+        # before a single byte was uploaded.
+        dropped = self.db.clear_hosts(media_id)
+        if dropped:
+            self.db.event(
+                "download",
+                f"#{media_id} re-downloaded, {dropped} stale mirror row(s) forgotten",
+                meta={"media_id": media_id, "rows": dropped},
+            )
         filename = Path(result.path).name
         self.db.update_media(
             media_id,

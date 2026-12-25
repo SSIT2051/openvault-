@@ -403,3 +403,27 @@ def test_orphan_cleanup_leaves_a_fresh_part_file_alone(state):
     found = {p.name for p in state.storage.orphans()}
     assert live.name not in found, "a part file being written must survive cleanup"
     assert stale.name in found
+
+
+def test_a_redownloaded_file_is_uploaded_again_before_any_purge(state):
+    clients = _clients(state)
+    pipe = _pipeline(state, clients)
+    media_id = state.db.add_media(page_url="https://site.example/v/42", title="clip")
+    old = _media_with_file(state, media_id)
+    state.db.set_host(media_id, "doodstream", status="uploaded", url="https://old.example/1")
+    state.db.set_host(media_id, "streamtape", status="uploaded", url="https://old.example/2")
+
+    pipe.db.clear_hosts(media_id)
+    state.db.update_media(media_id, status="uploading", local_path=str(old))
+
+    assert state.db.hosts_for(media_id) == {}
+    assert old.exists(), "a fresh download must stay on disk"
+
+    pipe.queue_uploads(media_id)
+    for _ in range(6):
+        job = state.db.claim_job("upload", "sandbox")
+        if not job:
+            break
+        pipe.run_upload_job(job)
+    assert not old.exists(), "the file is purged once real copies exist"
+    assert clients["doodstream"].uploads == 1, "the new file was uploaded, not assumed"
