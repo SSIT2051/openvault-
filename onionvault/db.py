@@ -120,6 +120,13 @@ CREATE TABLE IF NOT EXISTS nodes (
     detail TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS clearance (
+    host TEXT PRIMARY KEY,
+    cookies TEXT NOT NULL DEFAULT '{}',
+    user_agent TEXT NOT NULL DEFAULT '',
+    obtained_at REAL NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_jobs_kind_status ON jobs(kind, status);
 CREATE INDEX IF NOT EXISTS idx_jobs_media ON jobs(media_id);
 CREATE INDEX IF NOT EXISTS idx_media_status ON media(status);
@@ -172,6 +179,20 @@ class Db:
 
     def execute(self, sql: str, args: Iterable[Any] = ()) -> sqlite3.Cursor:
         return self.conn().execute(sql, tuple(args))
+
+    def save_clearance(self, host: str, cookies: dict[str, str], user_agent: str, obtained_at: float) -> None:
+        import json as _json
+
+        self.execute(
+            "INSERT INTO clearance (host, cookies, user_agent, obtained_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(host) DO UPDATE SET cookies=excluded.cookies, "
+            "user_agent=excluded.user_agent, obtained_at=excluded.obtained_at",
+            (host, _json.dumps(cookies), user_agent, obtained_at),
+        )
+
+    def clearance(self, host: str) -> dict[str, Any] | None:
+        rows = self.query("SELECT * FROM clearance WHERE host=?", (host,))
+        return rows[0] if rows else None
 
     def query(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:
         return [dict(row) for row in self.conn().execute(sql, tuple(args)).fetchall()]

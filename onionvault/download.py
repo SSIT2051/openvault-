@@ -20,6 +20,7 @@ from . import page as html_page
 from . import sites
 from .config import Settings
 from .db import Db
+from . import clearance
 from .http import session
 from .storage import human
 
@@ -424,6 +425,49 @@ class Downloader:
             tags=str(tags or ""),
         )
 
+    def _open(self, url: str, headers: dict[str, str], proxies: dict[str, str] | None):
+        """GET ``url``, passing the host's Cloudflare challenge once when needed.
+
+        A managed challenge answers 403 with a JavaScript page; the browser run
+        earns the clearance cookie and the request is retried with it.
+        """
+        resp = requests.get(
+            url,
+            headers=headers,
+            stream=True,
+            timeout=self.settings.int("http_timeout"),
+            allow_redirects=True,
+            proxies=proxies,
+        )
+        if resp.status_code < 400 or not self.settings.bool("clearance_enabled"):
+            return resp
+        status = resp.status_code
+        try:
+            body = resp.text[:4000]
+        except requests.RequestException:
+            body = ""
+        resp.close()
+        if not clearance.is_challenge(status, body) and status not in (403, 503):
+            raise DownloadError(f"HTTP {status}")
+        try:
+            earned = clearance.ensure(self.db, self.settings, url)
+        except Exception as exc:
+            raise DownloadError(f"cleared challenge failed: {exc}"[:220]) from exc
+        session = requests.Session()
+        clearance.apply(session, earned)
+        retry = session.get(
+            url,
+            headers=headers,
+            stream=True,
+            timeout=self.settings.int("http_timeout"),
+            allow_redirects=True,
+            proxies=proxies,
+        )
+        if retry.status_code >= 400:
+            retry.close()
+            raise DownloadError(f"HTTP {retry.status_code} after clearance")
+        return retry
+
     # ------------------------------------------------------------------ direct
 
     def _direct(
@@ -447,15 +491,10 @@ class Downloader:
         }
         proxy = self.settings.proxy_url()
         proxies = {"http": proxy, "https": proxy} if proxy else None
+        resp = None
         try:
-            with requests.get(
-                url,
-                headers=headers,
-                stream=True,
-                timeout=self.settings.int("http_timeout"),
-                allow_redirects=True,
-                proxies=proxies,
-            ) as resp:
+            resp = self._open(url, headers, proxies)
+            with resp:
                 if resp.status_code >= 400:
                     raise DownloadError(f"HTTP {resp.status_code}")
                 total = int(resp.headers.get("content-length") or 0)

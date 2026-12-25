@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from .base import HostClient, UploadResult, with_scheme
+from .buzzheavier import BuzzheavierClient
 from .gofile import GofileClient
 from .xfilesharing import XFileSharingClient
 
@@ -22,10 +23,19 @@ class ThirdHostClient(XFileSharingClient):
     domain_setting = "hoster3_domain"
 
     def delegate(self) -> HostClient | None:
-        """GoFile covers the slot while ``hoster3_gofile`` is on and no key is set."""
-        if self.settings.str("hoster3_key") or not self.settings.bool("hoster3_gofile"):
+        """A keyless host covers the slot until ``hoster3_key`` is set.
+
+        ``hoster3_provider`` picks it: ``buzzheavier`` (readable again after the
+        host's challenge, so the mirror can be verified) or ``gofile``.
+        """
+        if self.settings.str("hoster3_key"):
             return None
-        return GofileClient(self.settings)
+        provider = self.settings.str("hoster3_provider").strip().lower()
+        if provider == "buzzheavier":
+            return BuzzheavierClient(self.settings)
+        if provider == "gofile" or self.settings.bool("hoster3_gofile"):
+            return GofileClient(self.settings)
+        return None
 
     def configured(self) -> bool:
         return bool(self.delegate()) or super().configured()

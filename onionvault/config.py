@@ -71,7 +71,10 @@ DEFAULTS: dict[str, Any] = {
     "hoster3_domain": "",
     "hoster3_embed": "",
     "hoster3_gofile": "0",
+    "hoster3_provider": "",
     "hoster3_max_mb": "1500",
+    "buzzheavier_api": "https://w.buzzheavier.com",
+    "buzzheavier_domain": "buzzheavier.com",
     "host_down_minutes": 60,
     "host_backfill_limit": 20,
     "host_repair_limit": 50,
@@ -99,6 +102,14 @@ DEFAULTS: dict[str, Any] = {
     # remote workers / VPS
     "vps_novnc_url": "",
     "vps_label": "",
+    "vps_status_url": "",
+    "vps_worker_url": "",
+    "vps_token": "",
+    "vps_check_seconds": 300,
+    # Cloudflare clearance earned by a real browser
+    "clearance_minutes": 25,
+    "chromium_path": "",
+    "clearance_enabled": True,
     "sync_batch": 200,
     # auth
     "auth_username": "admin",
@@ -112,6 +123,7 @@ SECRET_KEYS = frozenset(
         "doodstream_key",
         "streamtape_key",
         "streamtape_login",
+        "vps_token",
         "upvid_key",
         "upvid_pass",
         "hoster3_key",

@@ -16,3 +16,4 @@ worker_token
 # encrypted backups and their key never enter the source tree
 backups/
 backup_passphrase
+worker/ovworker
