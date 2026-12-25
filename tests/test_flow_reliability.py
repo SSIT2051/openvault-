@@ -427,3 +427,20 @@ def test_a_redownloaded_file_is_uploaded_again_before_any_purge(state):
         pipe.run_upload_job(job)
     assert not old.exists(), "the file is purged once real copies exist"
     assert clients["doodstream"].uploads == 1, "the new file was uploaded, not assumed"
+
+
+def test_part_fragments_of_idle_rows_are_reaped_after_a_short_grace(state):
+    import os
+    import time
+
+    media_dir = state.storage.media_dir
+    media_dir.mkdir(parents=True, exist_ok=True)
+    orphan = media_dir / "009999__gone.mp4.part-Frag3.part"
+    orphan.write_bytes(b"x" * 512)
+    stale = time.time() - 3600
+    os.utime(orphan, (stale, stale))
+
+    freed = state.maintenance.reap_ghosts()["bytes"]
+
+    assert freed >= 512
+    assert not orphan.exists()

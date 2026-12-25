@@ -181,6 +181,16 @@ class Pipeline:
         if self.storage.settings.budget_bytes() < 4 * 1024 ** 3:
             reserve = 0  # a small budget cannot spare headroom
         need = size_hint + reserve
+        if size_hint and need > self.storage.settings.budget_bytes():
+            # No amount of waiting makes this file fit in the budget.
+            self.db.set_status(media_id, "failed", "file is larger than the storage budget")
+            self.db.job_fail(job_id, "file is larger than the storage budget", retry=False)
+            self.db.event(
+                "download",
+                f"#{media_id} skipped: {human(size_hint)} does not fit the budget",
+                level="warn", meta={"media_id": media_id, "bytes": size_hint},
+            )
+            return "failed"
         admitted, reason = self.storage.can_admit(need, pending=self._inflight_bytes(job_id))
         if not admitted:
             freed = self.storage.evict_to_fit(need or self.settings.max_file_bytes())

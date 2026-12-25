@@ -248,15 +248,22 @@ class Maintenance:
             except OSError:
                 pass
         freed = 0
-        cutoff = time.time() - self.settings.int("ghost_part_hours") * 3600
+        long_cutoff = time.time() - self.settings.int("ghost_part_hours") * 3600
+        # Nobody is writing a part file whose row has no file and no running
+        # job, so a short grace is enough; otherwise fragments of failed
+        # downloads hold the storage budget for hours.
+        idle_cutoff = time.time() - 900
         for path in self.storage.media_dir.glob("*.part"):
             try:
-                if path.stat().st_mtime > cutoff:
-                    continue
                 media_id = int(path.name.split("__")[0].split(".")[0] or 0)
+                mtime = path.stat().st_mtime
             except (OSError, ValueError):
                 continue
             if media_id in running:
+                continue
+            row = self.db.one("SELECT local_path FROM media WHERE id = ?", (media_id,))
+            idle = not (row and row.get("local_path"))
+            if mtime > (idle_cutoff if idle else long_cutoff):
                 continue
             freed += self.storage.purge(path)
         if killed or freed:

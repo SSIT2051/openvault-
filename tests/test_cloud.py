@@ -158,3 +158,17 @@ def test_boolean_cells_are_written_as_sql_booleans():
     assert _sql_value(True) == "true"
     assert _sql_value(False) == "false"
     assert _sql_value(3) == "3"
+
+
+def test_the_third_host_publishes_into_the_columns_the_worker_reads(state):
+    media_id = state.db.add_media("https://cosplaytele.com/v/5", title="Third copy")
+    state.db.set_host(
+        media_id, "hoster3", status="uploaded",
+        remote_id="go123", url="https://gofile.io/d/go123",
+    )
+    media = state.db.media(media_id)
+    row = state.cloud.cloud_row(media, state.db.hosts_for(media_id))
+
+    assert row["vidmoly_id"] == "go123"
+    assert row["vidmoly_url"] == "https://gofile.io/d/go123"
+    assert row["vidmoly_embed"] == "https://gofile.io/d/go123"

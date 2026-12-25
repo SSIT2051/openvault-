@@ -296,3 +296,16 @@ def test_a_repair_download_keeps_the_mirrors_it_downloaded_from(state, monkeypat
 
     assert state.pipeline.run_download_job(state.db.job(job_id)) == "done"
     assert state.db.hosts_for(media_id)["streamtape"]["status"] == "uploaded"
+
+
+def test_a_file_larger_than_the_budget_fails_instead_of_waiting_forever(state, monkeypatch):
+    state.settings.set("storage_budget_gb", 1)
+    media_id = state.db.add_media("https://www.xvideos.com/video.abc/big", title="Huge")
+    state.db.update_media(media_id, size=5 * 1024 ** 3)
+    job_id = state.db.enqueue("download", media_id, {})
+
+    assert state.pipeline.run_download_job(state.db.job(job_id)) == "failed"
+    row = state.db.media(media_id)
+    assert row["status"] == "failed"
+    assert "budget" in row["error"]
+    assert state.db.job(job_id)["status"] == "failed"

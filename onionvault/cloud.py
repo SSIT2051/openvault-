@@ -33,6 +33,13 @@ HOST_COLUMNS = {
         "page": "upvid_page",
         "thumb": "upvid_thumb",
     },
+    # The third host lives in the retired vidmoly columns: the public worker
+    # already selects them and serves them as hd4, so no schema change is due.
+    "hoster3": {
+        "remote_id": "vidmoly_id",
+        "url": "vidmoly_url",
+        "embed": "vidmoly_embed",
+    },
 }
 
 PUBLIC_STATUSES = ("uploaded", "purged", "downloaded", "uploading")
@@ -258,6 +265,9 @@ class CloudSync:
                 value = host_row.get(field) or ""
                 if host == "streamtape" and field == "page":
                     value = host_row.get("remote_id") or ""
+                if host == "hoster3" and field == "embed" and not value:
+                    # A keyless upload page doubles as its open target.
+                    value = host_row.get("url") or ""
                 row[column] = value
         return row
 
