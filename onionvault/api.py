@@ -159,20 +159,34 @@ def create_app(state: AppState | None = None) -> FastAPI:
     # ----------------------------------------------------------- public api
 
     @app.get("/api/health")
-    def health():
+    def health(request: Request):
+        """Liveness, plus evidence that the Cloudflare cron keepalive arrived.
+
+        The Worker cron sends ``x-onionvault-live``; recording it means the
+        keepalive can be verified from the database instead of trusted.
+        """
+        stamp = utcnow()
+        if request.headers.get("x-onionvault-live"):
+            state.settings.set_many({"keepalive_at": stamp})
+            last = state.settings.str("keepalive_event_at")
+            if not _fresh(last, 1800):
+                state.settings.set_many({"keepalive_event_at": stamp})
+                state.db.event("keepalive", "cloudflare cron reached the origin", meta={"at": stamp})
         return {
             "ok": True,
             "version": __version__,
-            "time": utcnow(),
+            "time": stamp,
             "media": state.db.media_total(),
             "pipeline": state.pipeline.running,
+            "keepalive_at": state.settings.str("keepalive_at"),
         }
 
     @app.get("/api/public/catalog")
     def public_catalog(page: int = 1, limit: int = 24, sort: str = "latest", q: str = "", tag: str = ""):
         rows, total = state.db.public_media(page=page, limit=limit, q=q or None, sort=sort, tag=tag or None)
         host_map = _hosts_map(state.db, [int(row["id"]) for row in rows])
-        items = [_public_item(row, host_map.get(int(row["id"]), {})) for row in rows]
+        live = set(hosts.live_hosts(state.settings))
+        items = [_public_item(row, host_map.get(int(row["id"]), {}), live) for row in rows]
         pages = max(1, (total + limit - 1) // limit)
         return {"items": items, "page": page, "limit": limit, "total": total, "pages": pages, "sort": sort}
 
@@ -186,7 +200,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         row = state.db.public_item(media_id)
         if not row:
             raise HTTPException(status_code=404, detail="not found")
-        item = _public_item(row, state.db.hosts_for(media_id))
+        item = _public_item(row, state.db.hosts_for(media_id), set(hosts.live_hosts(state.settings)))
         return {"item": item}
 
     @app.get("/api/public/status")
@@ -240,7 +254,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/public/embed/{media_id}/{slot}")
     def public_embed(media_id: int, slot: int):
-        mapping = {1: "doodstream", 2: "streamtape", 3: "upvid", 4: "upvid"}
+        mapping = {1: "doodstream", 2: "streamtape", 3: "upvid", 4: "upvid", 5: "hoster3"}
         host = mapping.get(int(slot))
         if not host:
             raise HTTPException(status_code=404, detail="bad slot")
@@ -469,6 +483,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
             "active": hosts.active_hosts(state.settings, host_clients),
             "paused": {h: hosts.pause_until(state.settings, h) for h in hosts.HOSTS},
             "down": {h: hosts.down_until(state.settings, h) for h in hosts.HOSTS},
+            "playback": {h: hosts.playback_ok(state.settings, h, host_clients) for h in hosts.HOSTS},
         }
 
     @app.post("/api/hosts/audit")
@@ -705,7 +720,19 @@ def _hosts_map(db: Db, ids: list[int]) -> dict[int, dict[str, dict[str, Any]]]:
     return out
 
 
-def _public_item(media: dict[str, Any], host_rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _public_item(
+    media: dict[str, Any],
+    host_rows: dict[str, dict[str, Any]],
+    live: set[str] | None = None,
+) -> dict[str, Any]:
+    """Catalogue item for the website.
+
+    ``live`` is the set of hosters whose playback domain still resolves; a host
+    that is missing from it gets no links, so a dead service (UpVid) can never
+    be advertised as a working mirror.
+    """
+    if live is not None:
+        host_rows = {host: row for host, row in host_rows.items() if host in live}
     page_host = urlparse(str(media.get("page_url") or "")).hostname or str(media.get("source") or "")
     media_id = int(media["id"])
     tags = [tag.strip() for tag in str(media.get("tags") or "").split(",") if tag.strip()]
@@ -759,6 +786,14 @@ def _public_item(media: dict[str, Any], host_rows: dict[str, dict[str, Any]]) ->
         item["hd3_type"] = "video"
         item["backup_stream"] = item["hd3_stream"]
         item["backup_type"] = "video"
+    third = host_rows.get("hoster3") or {}
+    if third.get("url"):
+        # A keyless mirror (GoFile) answers with a download page, not a player,
+        # so it is only exposed as an open-in-a-tab source.
+        item["hd4_open"] = str(third.get("embed") or third.get("url"))
+        item["hd4_type"] = "iframe" if third.get("embed") else "page"
+        if third.get("embed"):
+            item["hd4_embed"] = f"/api/public/embed/{media_id}/5"
     return item
 
 
@@ -830,6 +865,12 @@ def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:
             "hd3": coverage["hd3"],
             "hd4": coverage["hd4"],
             "backup": coverage["backup"],
+        },
+        "keepalive_at": state.settings.str("keepalive_at"),
+        "hosts": {
+            "configured": hosts.configured_hosts(state.settings),
+            "active": hosts.active_hosts(state.settings),
+            "playback": {h: hosts.playback_ok(state.settings, h) for h in hosts.HOSTS},
         },
         "views": {"zero": 0, "views": 0},
         "queues": {

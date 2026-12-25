@@ -22,7 +22,7 @@ import logging
 
 import requests
 
-from . import browser
+from . import browser, embed as embed_mod
 from . import offsite as offsite_mod
 from . import page as html_page
 from .config import Settings
@@ -135,6 +135,13 @@ class Adapter:
             streams = api["streams"] + [url for url in streams if url not in api["streams"]]
             headers = api.get("headers") or {}
             duration = duration or api.get("duration") or 0.0
+        if not streams:
+            locked = embed_mod.resolve(info.html, ctx.http, referer=url)
+            if locked.get("urls"):
+                streams = locked["urls"]
+                headers = {**headers, **(locked.get("headers") or {})}
+                logger.info("embedded player %s -> %s", url, streams[0][:80])
+
         offsite = offsite_mod.find(info.html, url)
         if not streams and ctx.cfg("browser") and browser.available():
             streams = browser.resolve(url)
@@ -319,7 +326,8 @@ class HtmlListAdapter(Adapter):
     label = "HTML list pages"
     description = (
         "Crawls a paginated list page. Config: list_url with {page}, pages, item_re, "
-        "video_re (optional), title from anchor text."
+        "item_title_re (keep only posts whose title matches), video_re (optional), "
+        "title from anchor text."
     )
 
     def prefetch(self, ctx: SiteContext) -> Iterable[FoundMedia]:
@@ -351,8 +359,11 @@ class HtmlListAdapter(Adapter):
             if not new_items and number > 1:
                 break
         min_title = int(ctx.cfg("min_title", 4))
+        keep_title = ctx.cfg("item_title_re") or ""
         for href in order:
             title = titles[href]
+            if keep_title and not re.search(keep_title, title, re.I):
+                continue
             if len(title) < min_title and not ctx.cfg("allow_short_titles"):
                 title = ""
             found.append(FoundMedia(page_url=href, title=title[:300]))

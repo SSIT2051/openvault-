@@ -9,6 +9,7 @@ down so uploads stop hammering it, and any host can be paused by hand.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -98,6 +99,74 @@ def upload_targets(
     if only:
         return [host for host in order if host in only]
     return order
+
+
+_DOMAINS: dict[str, tuple[float, bool | None]] = {}
+
+
+def domain_live(domain: str, *, ttl: int = 900, timeout: int = 6) -> bool | None:
+    """Whether a hoster's playback domain still serves a matching certificate.
+
+    An API can fail while the CDN keeps playing, so this checks the thing the
+    viewer's browser will hit. Only a certificate that names a different site is
+    proof the hoster is gone (UpVid now belongs to 13-atmosphere.com); a timeout
+    or a DNS hiccup is not, so it answers ``None`` and the caller fails open.
+    Cached per process: probing every catalogue page would be absurd.
+    """
+    domain = (domain or "").strip().strip("/")
+    if not domain:
+        return None
+    host = domain.split("//")[-1].split("/")[0]
+    now = time.time()
+    cached = _DOMAINS.get(host)
+    if cached and now - cached[0] < ttl:
+        return cached[1]
+    import socket
+    import ssl
+
+    live: bool | None = True
+    try:
+        context = ssl.create_default_context()
+        with socket.create_connection((host, 443), timeout=timeout) as sock:
+            with context.wrap_socket(sock, server_hostname=host):
+                live = True
+    except ssl.SSLCertVerificationError:
+        live = False
+    except (socket.gaierror, socket.timeout, TimeoutError):
+        live = None
+    except OSError:
+        live = None
+    _DOMAINS[host] = (now, live)
+    return live
+
+
+def playback_ok(settings: Settings, host: str, host_clients: dict[str, HostClient] | None = None) -> bool:
+    """The embed domain a viewer needs, not the upload API.
+
+    An unset domain means nobody told us where the hoster lives, which is not
+    evidence that its links are broken, so only a definite ``False`` hides it.
+    """
+    client = (host_clients or clients(settings)).get(host)
+    if client is None:
+        return False
+    live = domain_live(getattr(client, "domain", lambda: "")())
+    return True if live is None else live
+
+
+def playback_hosts(settings: Settings, host_clients: dict[str, HostClient] | None = None) -> list[str]:
+    """Configured hosts whose links a viewer can still open."""
+    host_clients = host_clients or clients(settings)
+    return [host for host in configured_hosts(settings, host_clients) if playback_ok(settings, host, host_clients)]
+
+
+def live_hosts(settings: Settings, host_clients: dict[str, HostClient] | None = None) -> list[str]:
+    """Hosts whose links a viewer can still open, key or no key.
+
+    The catalogue must not drop a mirror just because nobody pasted a key for
+    it: an existing row keeps playing long after credentials are removed.
+    """
+    host_clients = host_clients or clients(settings)
+    return [host for host in HOSTS if playback_ok(settings, host, host_clients)]
 
 
 def mirror_sources(db: Db, settings: Settings, media: dict[str, Any]) -> list[str]:

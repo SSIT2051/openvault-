@@ -67,6 +67,7 @@ DEFAULTS: dict[str, Any] = {
     "hoster3_api": "",
     "hoster3_domain": "",
     "hoster3_embed": "",
+    "hoster3_gofile": "0",
     "host_down_minutes": 60,
     "host_backfill_limit": 20,
     "host_repair_limit": 50,

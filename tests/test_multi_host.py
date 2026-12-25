@@ -1,0 +1,88 @@
+
+
+# ------------------------------------------------- the third slot without a key
+
+def test_third_slot_stays_silent_unless_enabled(state):
+    from onionvault import hosts as hosts_mod
+
+    state.settings.set_many({"hoster3_key": "", "hoster3_domain": "", "hoster3_gofile": "0"})
+    client = hosts_mod.clients(state.settings)["hoster3"]
+    assert client.delegate() is None
+    assert client.configured() is False
+    assert "hoster3" not in hosts_mod.configured_hosts(state.settings)
+
+
+def test_third_slot_falls_back_to_gofile(state, monkeypatch):
+    from onionvault import hosts as hosts_mod
+
+    state.settings.set_many({"hoster3_key": "", "hoster3_domain": "", "hoster3_gofile": "1"})
+    client = hosts_mod.clients(state.settings)["hoster3"]
+    assert client.configured() is True
+    assert client.name() == "GoFile"
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, payload):
+            self._payload = payload
+            self.text = ""
+
+        def json(self):
+            return self._payload
+
+    def fake_get(url, **kwargs):
+        captured["servers"] = url
+        return FakeResponse({"data": {"servers": [{"name": "store-test"}]}})
+
+    def fake_post(url, data=None, files=None, timeout=None):
+        captured["upload"] = (url, data, sorted((files or {}).keys()))
+        handle = (files or {})["file"][1]
+        captured["bytes"] = len(handle.read())
+        return FakeResponse({"data": {"id": "abc-123", "downloadPage": "https://gofile.io/d/abc123"}})
+
+    monkeypatch.setattr("requests.get", fake_get)
+    monkeypatch.setattr("requests.post", fake_post)
+    path = state.db.path and __import__("pathlib").Path(state.db.path).parent / "clip.mp4"
+    path.write_bytes(b"z" * 4096)
+
+    result = client.upload(path)
+    assert result.host == "hoster3"
+    assert result.remote_id == "abc-123"
+    assert result.page == "https://gofile.io/d/abc123"
+    assert captured["upload"][0] == "https://store-test.gofile.io/contents/uploadfile"
+    assert captured["bytes"] == 4096
+
+
+def test_third_slot_uses_a_configured_xfilesharing_host(state):
+    from onionvault import hosts as hosts_mod
+
+    state.settings.set_many({
+        "hoster3_key": "key123", "hoster3_domain": "vidhide.example",
+        "hoster3_name": "VidHide", "hoster3_api": "vidhide.example/api",
+    })
+    client = hosts_mod.clients(state.settings)["hoster3"]
+    assert client.delegate() is None
+    assert client.name() == "VidHide"
+    assert "hoster3" in hosts_mod.active_hosts(state.settings)
+
+
+def test_catalogue_advertises_the_third_mirror(state):
+    from onionvault import api as api_mod
+
+    row = {"id": 7, "title": "t", "page_url": "https://x.example/v/1"}
+    rows = {
+        "doodstream": {"url": "https://dood.example/e/1", "status": "uploaded"},
+        "hoster3": {"url": "https://gofile.io/d/abc", "status": "uploaded"},
+    }
+    item = api_mod._public_item(row, rows, live={"doodstream", "hoster3"})
+    assert item["hd1_embed"]
+    assert item["hd4_open"] == "https://gofile.io/d/abc"
+    assert item["hd4_type"] == "page"
+    assert item["hd4_embed"] == ""
+
+    rows["hoster3"] = {"url": "https://vidhide.example/e/1", "embed": "https://vidhide.example/e/1"}
+    item = api_mod._public_item(row, rows, live={"doodstream", "hoster3"})
+    assert item["hd4_embed"] == "/api/public/embed/7/5"
+    assert item["hd4_type"] == "iframe"

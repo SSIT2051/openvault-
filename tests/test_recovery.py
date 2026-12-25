@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import sqlite3
 import subprocess
 import tarfile
@@ -18,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from onionvault import backup, hosts, offsite
+from onionvault import api, backup, hosts, offsite
 from onionvault.download import DownloadError, DownloadResult, Downloader
 from onionvault.hosts.base import HostError
 
@@ -308,3 +309,171 @@ def test_nodes_report_local_activity(admin, state):
     assert node["running"] == 1
     assert node["last_seen"], "a node without heartbeats still shows its last job time"
     assert node["online"] is True
+
+
+# ------------------------------------------------------- playback domain gate
+
+
+@pytest.mark.real_liveness
+def test_domain_live_flags_a_reused_domain(monkeypatch):
+    from onionvault import hosts as host_mod
+
+    host_mod._DOMAINS.clear()
+
+    class GoodSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class GoodContext:
+        def wrap_socket(self, sock, server_hostname=None):
+            return sock
+
+    monkeypatch.setattr("socket.create_connection", lambda *a, **k: GoodSocket())
+    monkeypatch.setattr("ssl.create_default_context", lambda: GoodContext())
+    assert host_mod.domain_live("dood.example") is True
+
+    def bad_handshake(*args, **kwargs):
+        raise ssl.SSLCertVerificationError("no alternative certificate subject name matches")
+
+    monkeypatch.setattr("ssl.create_default_context", lambda: GoodContext())
+    monkeypatch.setattr(GoodContext, "wrap_socket", bad_handshake)
+    host_mod._DOMAINS.clear()
+    assert host_mod.domain_live("upvid.example") is False
+
+
+def test_catalogue_hides_dead_host_links(state, monkeypatch):
+    from onionvault import hosts as host_mod
+
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "", "upvid_key": "k"})
+    state.settings.set_many({"doodstream_domain": "dood.example", "upvid_domain": "dead.example"})
+    monkeypatch.setattr(host_mod, "domain_live", lambda domain, **kw: domain == "dood.example")
+
+    media = {
+        "id": 7, "title": "clip", "page_url": "https://site.example/v/7", "size": 10,
+        "duration": 5, "tags": "", "filename": "clip", "created_at": "",
+    }
+    rows = {
+        "doodstream": {"host": "doodstream", "url": "https://dood.example/e/abc", "status": "uploaded"},
+        "upvid": {"host": "upvid", "url": "https://upvidcdn.example/m/x.mp4", "status": "uploaded"},
+    }
+    item = api._public_item(media, rows, set(host_mod.playback_hosts(state.settings)))
+    assert item["hd1_embed"], "live host still advertised"
+    assert item["hd3_embed"] == "" and item["backup_stream"] == "", "dead host must not be advertised"
+
+
+# ------------------------------------------------------------- cron keepalive
+
+
+def test_health_records_cron_keepalive(client, state):
+    before = state.settings.str("keepalive_at")
+    client.get("/api/health")  # a plain probe must not claim the cron ran
+    assert state.settings.str("keepalive_at") == before
+
+    client.get("/api/health", headers={"x-onionvault-live": "1"})
+    stamp = state.settings.str("keepalive_at")
+    assert stamp and stamp != before
+    assert state.db.query("SELECT * FROM events WHERE kind = 'keepalive'")
+
+
+def test_public_status_exposes_keepalive(state):
+    state.settings.set_many({"keepalive_at": "2026-12-25T10:00:00Z"})
+    payload = api._status_payload(state, public=True)
+    assert payload["keepalive_at"] == "2026-12-25T10:00:00Z"
+    assert "playback" in payload["hosts"]
+
+
+# ------------------------------------------------------- stranded local files
+
+
+def _pipeline(state):
+    from onionvault import pipeline as pipeline_mod
+    from onionvault import storage as storage_mod
+
+    from pathlib import Path
+
+    storage = storage_mod.Storage(state.db, state.settings, Path(state.db.path).parent / "media")
+    return pipeline_mod.Pipeline(state.db, state.settings, storage, storage.media_dir)
+
+
+def test_settle_purges_rows_left_behind_by_a_dead_host(state, tmp_path, monkeypatch):
+    """A row whose live mirrors are done must not keep its file forever."""
+    from onionvault import pipeline as pipeline_mod
+
+    state.settings.set_many({
+        "doodstream_key": "k", "streamtape_key": "k", "upvid_key": "k",
+        "delete_after_upload": "true",
+    })
+    monkeypatch.setattr(hosts, "upload_targets", lambda settings, **kw: ["doodstream", "streamtape"])
+
+    site_id = state.db.add_site("https://site.example/", adapter="generic", config={})
+    media_id = state.db.add_media("https://site.example/v/1", site_id=site_id, title="clip")
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"x" * 1024)
+    state.db.update_media(media_id, local_path=str(path), status="downloaded")
+    state.db.set_host(media_id, "doodstream", url="https://dood.example/e/1", status="uploaded")
+    state.db.set_host(media_id, "streamtape", url="https://st.example/v/1", status="uploaded")
+    state.db.set_host(media_id, "upvid", status="failed", error="host gone")
+
+    pipe = _pipeline(state)
+    result = pipe.settle_local_files()
+
+    assert result["settled"] == 1
+    assert not path.exists(), "file removed once the live mirrors hold the bytes"
+    assert state.db.media(media_id)["status"] == "uploaded"
+    assert state.db.media(media_id)["local_path"] == ""
+
+
+def test_settle_requeues_media_whose_file_vanished(state, tmp_path):
+    from onionvault import pipeline as pipeline_mod
+
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    site_id = state.db.add_site("https://site.example/", adapter="generic", config={})
+    media_id = state.db.add_media("https://site.example/v/2", site_id=site_id, title="gone")
+    state.db.update_media(media_id, local_path=str(tmp_path / "missing.mp4"), status="downloaded")
+
+    result = _pipeline(state).settle_local_files()
+    assert result["requeued"] == 1
+    assert state.db.media(media_id)["status"] == "pending"
+
+
+@pytest.mark.real_liveness
+def test_domain_live_fails_open_when_the_probe_cannot_decide(monkeypatch):
+    import socket as socket_mod
+
+    from onionvault import hosts as host_mod
+
+    host_mod._DOMAINS.clear()
+
+    def no_dns(*args, **kwargs):
+        raise socket_mod.gaierror(-2, "Name or service not known")
+
+    monkeypatch.setattr("socket.create_connection", no_dns)
+    assert host_mod.domain_live("unknown.example") is None, "a DNS hiccup is not a dead hoster"
+
+    host_mod._DOMAINS.clear()
+    assert host_mod.domain_live("") is None
+
+
+def test_playback_ok_keeps_hosts_whose_domain_is_unset(state, monkeypatch):
+    from onionvault import hosts as host_mod
+
+    state.settings.set_many({"doodstream_key": "k", "doodstream_domain": ""})
+    monkeypatch.setattr(host_mod, "_DOMAINS", {})
+    assert host_mod.playback_ok(state.settings, "doodstream") is True
+
+
+@pytest.mark.real_liveness
+def test_catalogue_keeps_rows_for_hosts_without_credentials(state, monkeypatch):
+    from onionvault import hosts as host_mod
+
+    state.settings.set_many({"doodstream_key": "", "upvid_key": ""})
+    monkeypatch.setattr(
+        host_mod, "_DOMAINS",
+        {"dood.watch": (9e9, True), "upvid.pro": (9e9, False)},
+    )
+    live = set(host_mod.live_hosts(state.settings))
+    assert "doodstream" in live, "an unconfigured hoster can still have playing rows"
+    assert "upvid" not in live, "a domain now owned by someone else stays out"

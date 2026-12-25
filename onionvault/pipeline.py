@@ -378,6 +378,33 @@ class Pipeline:
 
     # ----------------------------------------------------------------- crawl
 
+    def settle_local_files(self) -> dict[str, int]:
+        """Finish rows whose live mirrors are complete but were left behind.
+
+        A row is only settled by the upload that completes it, so a host that
+        dies between two uploads (UpVid) used to strand its file on disk
+        forever. Re-checking is what keeps the disk from filling up.
+        """
+        settled = 0
+        dropped = 0
+        rows = self.db.query(
+            "SELECT id, local_path FROM media WHERE local_path != '' "
+            "AND status IN ('downloaded', 'uploading') ORDER BY id"
+        )
+        for row in rows:
+            media_id = int(row["id"])
+            path = Path(row["local_path"])
+            if not path.exists():
+                self.db.update_media(media_id, local_path="", filename="", status="pending",
+                                    error="local file lost")
+                dropped += 1
+                continue
+            complete, _ = self.media_mirror_state(media_id)
+            if complete:
+                self._maybe_purge(media_id)
+                settled += 1
+        return {"settled": settled, "requeued": dropped}
+
     def crawl_once(self) -> CrawlResult | None:
         if not self._crawl_lock.acquire(blocking=False):
             return None

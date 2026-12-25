@@ -22,6 +22,25 @@ def isolated_env(monkeypatch, tmp_path):
     return tmp_path
 
 
+@pytest.fixture(autouse=True)
+def no_network_liveness(request, monkeypatch):
+    """Hosters count as alive unless a test says otherwise.
+
+    The catalogue asks the hoster domains whether they still serve a matching
+    certificate; a test that answered that with real DNS would fail offline and
+    whenever a hoster has a bad day. Tests about liveness patch this on purpose.
+    """
+    from onionvault import hosts as hosts_mod
+
+    hosts_mod._DOMAINS.clear()
+    if request.node.get_closest_marker("real_liveness"):
+        yield
+    else:
+        monkeypatch.setattr(hosts_mod, "domain_live", lambda domain, **kw: True)
+        yield
+    hosts_mod._DOMAINS.clear()
+
+
 @pytest.fixture()
 def state(tmp_path) -> AppState:
     ov_state = AppState(home=tmp_path / "ov")
@@ -53,3 +72,9 @@ def admin(client):
     response = client.post("/api/login", json={"username": "admin", "password": "secret123"})
     assert response.status_code == 200, response.text
     return client
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "real_liveness: exercise the real hoster certificate probe"
+    )

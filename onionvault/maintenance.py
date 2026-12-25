@@ -55,6 +55,7 @@ class Maintenance:
         out["stale_jobs"] = self.db.reset_stale_jobs(self.settings.int("job_lease_seconds"))
         out["queued_downloads"] = self.refill_downloads()
         out["queued_uploads"] = self.refill_uploads()
+        out["settled"] = self.settle_files()
         out["purged"] = self.purge_uploads()
         out["trimmed"] = self.db.trim_jobs("download", self.settings.int("max_download_queue"))
         out["orphans"] = self.clean_orphans()
@@ -92,6 +93,11 @@ class Maintenance:
         if queued:
             self.db.event("maintenance", f"Queued {queued} downloads", meta={"queued": queued})
         return queued
+
+    def settle_files(self) -> dict[str, int]:
+        if self.pipeline is None:
+            return {"settled": 0, "requeued": 0}
+        return self.pipeline.settle_local_files()
 
     def refill_uploads(self) -> int:
         """Recreate upload jobs lost across restarts for fully downloaded media."""
