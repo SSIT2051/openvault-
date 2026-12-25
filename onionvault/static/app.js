@@ -173,6 +173,35 @@
     }
   }
 
+  function checkRow(label, probe) {
+    if (!probe) return `<tr><td>${label}</td><td><span class="badge warn">not set</span></td><td class="muted">—</td></tr>`;
+    const detail = probe.ok
+      ? `${probe.status || ''} ${probe.ms != null ? `${probe.ms} ms` : ''}`.trim()
+      : (probe.error || 'failed');
+    return `<tr><td>${label}</td><td><span class="badge ${probe.ok ? 'ok' : 'bad'}">${probe.ok ? 'up' : 'down'}</span></td>
+      <td>${detail}</td></tr>`;
+  }
+
+  async function loadVps() {
+    let data;
+    try {
+      data = await api('/api/vps/status');
+    } catch (err) {
+      el('vps-summary').textContent = `probe failed: ${err.message}`;
+      return;
+    }
+    const alive = (data.remote || []).filter((node) => node.alive).length;
+    el('vps-summary').textContent = data.configured
+      ? `${data.label}: ${data.ok ? 'answering' : 'not answering'}; ${alive}/${(data.remote || []).length} remote worker(s) reporting`
+      : 'no VPS endpoint configured yet';
+    el('vps-table').querySelector('tbody').innerHTML = [
+      checkRow('control API', data.control),
+      checkRow('console page', data.page),
+      checkRow('noVNC websocket', data.websocket),
+      checkRow('worker heartbeat', data.worker),
+    ].join('');
+  }
+
   async function loadBackupStatus() {
     const data = await api('/api/backup/status');
     const last = data.last_at ? data.last_at.replace('T', ' ').replace('Z', '') : 'never';
@@ -232,12 +261,13 @@
       if (button.dataset.tab === 'media') loadMedia();
       if (button.dataset.tab === 'sites') loadSites();
       if (button.dataset.tab === 'hosts') loadHosts();
-      if (button.dataset.tab === 'nodes') loadNodes();
+      if (button.dataset.tab === 'nodes') { loadNodes(); loadVps(); }
       if (button.dataset.tab === 'settings') loadSettings();
     }));
 
     el('backup-run').addEventListener('click', runBackup);
-    el('nodes-refresh').addEventListener('click', loadNodes);
+    el('nodes-refresh').addEventListener('click', () => { loadNodes(); loadVps(); });
+    el('vps-refresh').addEventListener('click', loadVps);
 
     el('logout').addEventListener('click', async () => {
       await api('/api/logout', { method: 'POST', body: '{}' });

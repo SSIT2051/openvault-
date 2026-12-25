@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth as auth_mod, backup, hosts, sites
+from . import __version__, auth as auth_mod, backup, hosts, sites, vps
 from .cloud import CloudSync
 from .config import (
     SECRET_KEYS,
@@ -478,6 +478,11 @@ def create_app(state: AppState | None = None) -> FastAPI:
             },
             "control_url": state.settings.str("public_base_url"),
         }
+
+    @app.get("/api/vps/status")
+    def vps_status():
+        """Probe the VPS console and the worker nodes instead of trusting a link."""
+        return vps.status(state.db, state.settings)
 
     # --------------------------------------------------------------- backup
 
