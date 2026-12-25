@@ -1,0 +1,284 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// VideoExts are the containers a direct link may hand back.
+var VideoExts = map[string]bool{
+	".mp4": true, ".m4v": true, ".webm": true, ".mkv": true, ".mov": true, ".avi": true, ".flv": true,
+}
+
+// directURL decides whether a URL can be fetched as-is or needs yt-dlp.
+func directURL(media *Media) bool {
+	if strings.TrimSpace(media.URL) == "" {
+		return false
+	}
+	parsed, err := url.Parse(media.URL)
+	if err != nil {
+		return false
+	}
+	ext := strings.ToLower(filepath.Ext(parsed.Path))
+	if VideoExts[ext] {
+		return true
+	}
+	// Platform pages that only yt-dlp understands.
+	for _, host := range []string{"pornhub.com", "xvideos.com", "youporn.com", "redtube.com"} {
+		if strings.Contains(parsed.Host, host) && (strings.Contains(parsed.Path, "view_video") || strings.Contains(parsed.Path, "/video")) {
+			return false
+		}
+	}
+	return ext == "" && !strings.Contains(parsed.Path, "/")
+}
+
+// Download fetches the media to dir and returns the written file.
+func Download(ctx context.Context, media *Media, dir string, maxBytes int64) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	target := filepath.Join(dir, fmt.Sprintf("%06d__%s.mp4", media.ID, safeName(media.Title)))
+	if directURL(media) {
+		if err := fetchFile(ctx, media.URL, target, maxBytes); err != nil {
+			return "", err
+		}
+		return target, nil
+	}
+	if err := ytdlp(ctx, media.PageURL, target, maxBytes); err != nil {
+		return "", err
+	}
+	found, err := producedFile(target)
+	if err != nil {
+		return "", err
+	}
+	return found, nil
+}
+
+var unsafeChars = regexp.MustCompile(`[^\p{L}\p{N} ._-]+`)
+
+func safeName(title string) string {
+	cleaned := strings.TrimSpace(unsafeChars.ReplaceAllString(title, " "))
+	cleaned = strings.Join(strings.Fields(cleaned), " ")
+	if cleaned == "" {
+		cleaned = "video"
+	}
+	if len(cleaned) > 90 {
+		cleaned = cleaned[:90]
+	}
+	return cleaned
+}
+
+func fetchFile(ctx context.Context, source, target string, maxBytes int64) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "onionvault-worker/1.0")
+	resp, err := (&http.Client{Timeout: 0}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("download: HTTP %d", resp.StatusCode)
+	}
+	if maxBytes > 0 && resp.ContentLength > maxBytes {
+		return fmt.Errorf("download: %d bytes over the %d limit", resp.ContentLength, maxBytes)
+	}
+	out, err := os.Create(target)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	written, err := io.Copy(out, resp.Body)
+	if err != nil {
+		return err
+	}
+	if written == 0 {
+		return fmt.Errorf("download: empty body")
+	}
+	return nil
+}
+
+func ytdlp(ctx context.Context, page, target string, maxBytes int64) error {
+	limit := ""
+	if maxBytes > 0 {
+		limit = strconv.FormatInt(maxBytes, 10)
+	}
+	args := []string{
+		"--no-playlist", "--no-progress", "--newline",
+		"-f", "bv*+ba/b",
+		"--format-sort", "res,br",
+		"--merge-output-format", "mp4",
+		"--retries", "3",
+		"-o", target,
+	}
+	if limit != "" {
+		args = append(args, "--max-filesize", limit)
+	}
+	args = append(args, page)
+	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		tail := string(output)
+		if len(tail) > 300 {
+			tail = tail[len(tail)-300:]
+		}
+		return fmt.Errorf("yt-dlp: %w: %s", err, strings.TrimSpace(tail))
+	}
+	return nil
+}
+
+func producedFile(target string) (string, error) {
+	if info, err := os.Stat(target); err == nil && info.Size() > 0 {
+		return target, nil
+	}
+	stem := strings.TrimSuffix(target, filepath.Ext(target))
+	matches, _ := filepath.Glob(stem + ".*")
+	for _, match := range matches {
+		if strings.Contains(match, ".part") {
+			continue
+		}
+		if info, err := os.Stat(match); err == nil && info.Size() > 0 {
+			return match, nil
+		}
+	}
+	return "", fmt.Errorf("download produced no file")
+}
+
+// Probe describes the file: ffprobe must see a video stream with a duration.
+type Probe struct {
+	Duration float64
+	Height   int
+	Size     int64
+	Format   string
+}
+
+func ProbeFile(ctx context.Context, path string) (Probe, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return Probe{}, err
+	}
+	out := Probe{Size: info.Size()}
+	cmd := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error", "-print_format", "json", "-show_format", "-show_streams", path)
+	body, err := cmd.Output()
+	if err != nil {
+		return out, fmt.Errorf("ffprobe: %w", err)
+	}
+	var data struct {
+		Streams []struct {
+			CodecType string `json:"codec_type"`
+			Height    int    `json:"height"`
+		} `json:"streams"`
+		Format struct {
+			Duration   string `json:"duration"`
+			FormatName string `json:"format_name"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		return out, err
+	}
+	hasVideo := false
+	for _, stream := range data.Streams {
+		if stream.CodecType == "video" {
+			hasVideo = true
+			if stream.Height > out.Height {
+				out.Height = stream.Height
+			}
+		}
+	}
+	if !hasVideo {
+		return out, fmt.Errorf("ffprobe: no video stream")
+	}
+	out.Duration, _ = strconv.ParseFloat(data.Format.Duration, 64)
+	out.Format = data.Format.FormatName
+	if out.Duration <= 0 {
+		return out, fmt.Errorf("ffprobe: no duration")
+	}
+	return out, nil
+}
+
+// RunJob handles one claimed download job from end to end.
+func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) error {
+	media, job := claim.Media, claim.Job
+	if media == nil || job == nil {
+		return fmt.Errorf("claim without media")
+	}
+	if err := control.Heartbeat(ctx, job.ID, job.LeaseID, "download"); err != nil {
+		return err
+	}
+	path, err := Download(ctx, media, dir, claim.Limits.MaxFileBytes)
+	if err != nil {
+		_ = control.Fail(ctx, job.ID, media.ID, err.Error(), true)
+		return err
+	}
+	defer os.Remove(path)
+
+	probe, err := ProbeFile(ctx, path)
+	if err != nil {
+		_ = control.Fail(ctx, job.ID, media.ID, err.Error(), false)
+		return err
+	}
+	if err := control.Heartbeat(ctx, job.ID, job.LeaseID, "upload"); err != nil {
+		return err
+	}
+
+	hosts := map[string]Uploaded{}
+	for host, cfg := range claim.Upload {
+		if claim.Limits.MaxFileBytes > 0 && probe.Size > claim.Limits.MaxFileBytes {
+			hosts[host] = Uploaded{Error: "file is larger than the worker limit"}
+			continue
+		}
+		mirror, err := UploadTo(ctx, host, cfg, path, media.Title)
+		if err != nil {
+			mirror = Uploaded{Error: err.Error()}
+		}
+		hosts[host] = mirror
+	}
+	return control.RemoteComplete(ctx, RemoteResult{
+		JobID:    job.ID,
+		Size:     probe.Size,
+		Duration: probe.Duration,
+		Hosts:    hosts,
+	})
+}
+
+// RunLoop keeps claiming jobs until ctx is cancelled.
+func RunLoop(ctx context.Context, control *Control, dir, kind string, idle time.Duration, once bool) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil
+		}
+		claim, err := control.Claim(ctx, kind)
+		if err != nil {
+			return err
+		}
+		if claim.Job == nil {
+			if once {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(idle):
+				continue
+			}
+		}
+		_ = RunJob(ctx, control, claim, dir)
+		if once {
+			return nil
+		}
+	}
+}
