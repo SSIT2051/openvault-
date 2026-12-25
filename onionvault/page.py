@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import html
 import re
 from dataclasses import dataclass, field
@@ -247,6 +248,40 @@ def absolute(base: str, href: str) -> str:
     return full if full.startswith(("http://", "https://")) else ""
 
 
+TITLE_META = ("og:title", "twitter:title")
+PLAYER_TITLE_KEYS = ("video_title", "videoTitle")
+
+
+def _site_label(url: str) -> str:
+    host = site_host(url)
+    for prefix in MOBILE_PREFIXES:
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+            break
+    return host.split(".")[0] if host else ""
+
+
+def _is_site_name(title: str, url: str) -> bool:
+    """True when a page title is only the site's own name ("Pornhub")."""
+    flat = re.sub(r"[^a-z0-9]", "", title.lower())
+    if not flat:
+        return True
+    label = _site_label(url)
+    return flat in {label, f"{label}com", site_host(url).replace(".", "")}
+
+
+def _player_title(html: str) -> str:
+    """Read the title a tube site keeps in its player JSON, not in <title>."""
+    for key in PLAYER_TITLE_KEYS:
+        match = re.search(rf'"{key}"\s*:\s*"((?:[^"\\]|\\.){{2,200}})"', html or "")
+        if match:
+            try:
+                return json.loads(f'"{match.group(1)}"').strip()
+            except json.JSONDecodeError:
+                return match.group(1).strip()
+    return ""
+
+
 def parse(html: str, url: str) -> PageInfo:
     parser = _Parser()
     try:
@@ -255,11 +290,13 @@ def parse(html: str, url: str) -> PageInfo:
     except Exception:  # malformed markup must never break a crawl
         pass
     title = (parser.title or "").strip()
-    if not title:
-        for key in ("og:title", "twitter:title"):
-            if parser.metas.get(key):
-                title = parser.metas[key]
-                break
+    meta_title = next((parser.metas[key] for key in TITLE_META if parser.metas.get(key)), "")
+    if not title or _is_site_name(title, url):
+        # A tube page often titles itself after the brand and keeps the real
+        # name in a meta tag or the player JSON.
+        title = meta_title or title
+    if _is_site_name(title, url):
+        title = _player_title(html) or title
     links = [absolute(url, href) for href in parser.links]
     anchors = []
     for href, text in parser.anchors:

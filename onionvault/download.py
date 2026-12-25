@@ -110,6 +110,22 @@ def slugify(value: str, fallback: str = "video") -> str:
     return (text[:120] or fallback)
 
 
+STREAM_TITLES = frozenset({"master", "index", "playlist", "video", "untitled", "hls", "stream"})
+
+
+def clean_title(title: str, stream_url: str = "") -> str:
+    """Drop a title that only repeats the stream's file name.
+
+    yt-dlp's generic extractor names a bare HLS stream after its URL ("master"),
+    which would replace the page's real title in the catalogue.
+    """
+    text = (title or "").strip()
+    stem = Path(stream_url.split("?")[0]).stem.lower()
+    if text and Path(text).stem.lower() in STREAM_TITLES | {stem}:
+        return ""
+    return text
+
+
 def _looks_like_a_page(path: Path) -> bool:
     """A CDN that answers with HTML has rotated, expired or blocked the link."""
     try:
@@ -437,7 +453,7 @@ class Downloader:
         return DownloadResult(
             path=path,
             size=size,
-            title=info.get("title") or "",
+            title=clean_title(str(info.get("title") or ""), url),
             duration=probe.get("duration") or expected,
             thumb=info.get("thumbnail") or "",
             method="yt-dlp",

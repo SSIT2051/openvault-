@@ -69,3 +69,20 @@ def test_sitemap_detection_and_parsing():
 def test_base_root_and_host():
     assert page.base_root("https://a.example/deep/page") == "https://a.example"
     assert page.site_host("https://a.example/deep/page") == "a.example"
+
+
+def test_a_brand_title_yields_to_the_player_json():
+    html = '<title>Pornhub</title><script>{"video_title":"Impossible Job Interview"}</script>'
+    assert page.parse(html, "https://www.pornhub.com/view_video.php?viewkey=x").title == (
+        "Impossible Job Interview"
+    )
+
+
+def test_a_brand_title_yields_to_a_meta_title():
+    html = '<title>Pornhub</title><meta property="og:title" content="Real Clip">'
+    assert page.parse(html, "https://www.pornhub.com/view_video.php?viewkey=x").title == "Real Clip"
+
+
+def test_a_listing_page_keeps_its_brand_title():
+    html = '<title>Pornhub</title><a href="/v/1">clip</a>'
+    assert page.parse(html, "https://www.pornhub.com/").title == "Pornhub"

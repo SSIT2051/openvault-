@@ -156,3 +156,12 @@ def test_a_scraped_duration_only_rules_out_previews(state):
     with pytest.raises(DownloadError):
         downloader._check_duration(preview, 300.0)
     assert not preview_file.exists()
+
+
+def test_clean_title_drops_a_stream_file_name():
+    from onionvault.download import clean_title
+
+    assert clean_title("master") == ""
+    assert clean_title("Index", "https://cdn.example/a/index.m3u8") == ""
+    assert clean_title("index.m3u8", "https://cdn.example/a/index.m3u8") == ""
+    assert clean_title("[C-3006] Dimly lit sex", "https://cdn.example/master.m3u8") == "[C-3006] Dimly lit sex"
