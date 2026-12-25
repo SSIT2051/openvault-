@@ -57,8 +57,14 @@ class AppState:
         self.maintenance = Maintenance(
             self.db, self.settings, self.storage, pipeline=self.pipeline, cloud=self.cloud
         )
-        self.auth = auth_mod.Auth(self.db, self.settings)
-        self.auth.bootstrap_from_env()
+        self.auth = auth_mod.Auth(self.db, self.settings, str(self.home))
+        if not self.auth.bootstrap_from_env():
+            if self.auth.ensure_password():
+                self.db.event(
+                    "auth",
+                    "generated first admin password, see admin_password.txt",
+                    level="warn",
+                )
         self.worker_token = auth_mod.worker_token(str(self.home))
         self.db.event("app", f"OnionVault {__version__} started")
 

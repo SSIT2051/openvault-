@@ -49,7 +49,7 @@ the dashboard shows `upload_blocked` when that is the case.
 
 ## Settings
 
-Every setting lives in the `kvs` table and can be overridden by `OV_<KEY>` in the
+Every setting lives in the `settings` table and can be overridden by `OV_<KEY>` in the
 environment (`OV_DOODSTREAM_KEY=...` wins over the stored value). Secrets are
 masked as `***` by `GET /api/settings`; posting `***` back keeps the stored
 value.
@@ -133,3 +133,21 @@ budget, auth, maintenance, cloud sync and the HTTP API.
 - `deploy/run.sh` starts the process from any checkout.
 - `deploy/onionvault.service` is a systemd unit for a VPS.
 - `deploy/bootstrap_turso.py --token-file <file>` re-imports the catalogue.
+- `deploy/apply_site_configs.py` restores the per-site crawl config from
+  `deploy/site_configs.json` (adapter, listing URL, `item_re`, page limits).
+
+## Per-site compatibility
+
+`html-list` carries the site-specific knowledge once a tube site hides its
+player behind JS:
+
+```json
+{"list_url": "https://www.xvideos.com/",
+ "item_re": "/video\.[a-z0-9]+/",
+ "assume_video": true, "pages": 1}
+```
+
+`item_re` marks the detail pages (so listing pages are never stored as media and
+anchors outside it are ignored), `assume_video` stores a row for a matching page
+even when the markup has no stream, and the download step then lets yt-dlp
+resolve the player. `pages` follows `{page}` in `list_url` for paginated lists.

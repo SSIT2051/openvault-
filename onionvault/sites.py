@@ -80,6 +80,16 @@ class Adapter:
         return page.links
 
     def discover(self, ctx: SiteContext, page: html_page.PageInfo) -> list[FoundMedia]:
+        if self._assumed_video(ctx, page.url):
+            return [
+                FoundMedia(
+                    page_url=page.url,
+                    title=page.meta("og:title") or page.title,
+                    thumb=page.meta("og:image", "twitter:image"),
+                )
+            ]
+        if ctx.cfg("item_re") and not re.search(ctx.cfg("item_re"), page.url):
+            return []
         if page.streams() or page.videos or page.meta("og:video"):
             return [
                 FoundMedia(
@@ -89,6 +99,13 @@ class Adapter:
                 )
             ]
         return []
+
+    def _assumed_video(self, ctx: SiteContext, url: str) -> bool:
+        """Sites behind JS players declare their detail pattern instead of markup."""
+        if not ctx.cfg("assume_video"):
+            return False
+        pattern = ctx.cfg("item_re")
+        return bool(pattern and re.search(pattern, url))
 
     # -- stream resolution --------------------------------------------------
 
@@ -176,6 +193,9 @@ class HtmlListAdapter(Adapter):
         pages = int(ctx.cfg("pages", 1))
         item_re = ctx.cfg("item_re") or ""
         found: list[FoundMedia] = []
+        root_host = html_page.site_host(list_url)
+        titles: dict[str, str] = {}
+        order: list[str] = []
         for number in range(1, pages + 1):
             url = list_url.replace("{page}", str(number)) if "{page}" in list_url else list_url
             try:
@@ -184,12 +204,24 @@ class HtmlListAdapter(Adapter):
                 break
             new_items = 0
             for href, text in info.anchors:
+                if html_page.site_host(href) != root_host:
+                    continue
                 if item_re and not re.search(item_re, href):
                     continue
-                found.append(FoundMedia(page_url=href, title=text.strip()[:300]))
                 new_items += 1
+                if href not in titles:
+                    titles[href] = ""
+                    order.append(href)
+                if len(text.strip()) > len(titles[href]):
+                    titles[href] = text.strip()
             if not new_items and number > 1:
                 break
+        min_title = int(ctx.cfg("min_title", 4))
+        for href in order:
+            title = titles[href]
+            if len(title) < min_title and not ctx.cfg("allow_short_titles"):
+                title = ""
+            found.append(FoundMedia(page_url=href, title=title[:300]))
         return found
 
     def next_links(self, ctx: SiteContext, page: html_page.PageInfo) -> list[str]:

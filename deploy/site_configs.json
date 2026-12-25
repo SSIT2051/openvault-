@@ -1,0 +1,232 @@
+[
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "comic/index/detail\\?video_key=\\d+",
+      "list_url": "https://91porna.com/comic/index/video?category=now_month_hot",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 20,
+    "note": "imported",
+    "url": "https://91porna.com/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "/video/[a-z0-9-]+",
+      "list_url": "https://bananafever.com/",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 20,
+    "note": "imported",
+    "url": "https://bananafever.com/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "cosplaytele\\.com/[a-z0-9-]+-\\d+/$",
+      "list_url": "https://cosplaytele.com/",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 20,
+    "note": "imported",
+    "url": "https://cosplaytele.com/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "/shorts/[a-z0-9_\\-]+-\\d+$",
+      "list_url": "https://flirtify.com/shorts",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 20,
+    "note": "imported",
+    "url": "https://flirtify.com/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "jav\\.guru/\\d+/[a-z0-9-]+/$",
+      "list_url": "https://jav.guru/",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 10,
+    "note": "imported",
+    "url": "https://jav.guru/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://landing.agirlknows.com/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://landing.faketaxi.com/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://landing.hornyhostel.com/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://landing.latinamilf.com/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://landing.publicagent.com/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://landing.thewhiteboxxx.com/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://models.flirtify.com/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://www.bang.com/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://www.groobygirls.com/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "view_video\\.php\\?viewkey=",
+      "list_url": "https://www.pornhub.com/",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 30,
+    "note": "imported",
+    "url": "https://www.pornhub.com/"
+  },
+  {
+    "adapter": "generic",
+    "config": {},
+    "depth": -1,
+    "enabled": false,
+    "max_pages": 0,
+    "note": "imported",
+    "url": "https://www.tgirls.xxx/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "/video-[a-z0-9]+/",
+      "list_url": "https://www.xnxx.com/",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 30,
+    "note": "imported",
+    "url": "https://www.xnxx.com/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "/video\\.[a-z0-9]+/",
+      "list_url": "https://www.xvideos.com/",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 30,
+    "note": "imported",
+    "url": "https://www.xvideos.com/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "/videos/[a-z0-9-]+-\\d+$",
+      "list_url": "https://xhamster.com/",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 30,
+    "note": "imported",
+    "url": "https://xhamster.com/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "/videos/[a-z0-9-]+-\\d+$",
+      "list_url": "https://xhamster.desi/",
+      "pages": 1
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 30,
+    "note": "imported",
+    "url": "https://xhamster.desi/"
+  }
+]

@@ -8,6 +8,7 @@ import hmac
 import os
 import secrets
 import time
+from pathlib import Path
 from typing import Any
 
 ITERATIONS = 260_000
@@ -34,9 +35,10 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 class Auth:
-    def __init__(self, db, settings):
+    def __init__(self, db, settings, home: str | Path | None = None):
         self.db = db
         self.settings = settings
+        self.home = Path(home) if home else None
 
     # ------------------------------------------------------------------ setup
 
@@ -65,6 +67,18 @@ class Auth:
             return False
         self.set_password(password)
         return True
+
+    def ensure_password(self) -> str:
+        """Generate a first password when none exists and nothing came from the env."""
+        if self.password_set():
+            return ""
+        password = secrets.token_urlsafe(12)
+        self.set_password(password)
+        if self.home:
+            target = self.home / "admin_password.txt"
+            target.write_text(f"{self.username()}: {password}\n")
+            target.chmod(0o600)
+        return password
 
     def username(self) -> str:
         return self.settings.str("auth_username") or "admin"
