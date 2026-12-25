@@ -244,15 +244,26 @@ def is_down(settings: Settings, host: str) -> bool:
 
 
 def mark_down(settings: Settings, host: str, detail: str = "") -> str:
-    minutes = max(15, settings.int("host_down_minutes"))
+    """Close a hoster for a while: short at first, longer if it keeps failing."""
+    hits = settings.int(f"{host}_down_hits") + 1
+    ceiling = max(15, settings.int("host_down_minutes"))
+    minutes = min(ceiling, 5 * 2 ** (hits - 1))
     until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
     stamp = until.isoformat(timespec="seconds")
-    settings.set_many({f"{host}_down_until": stamp, f"{host}_down_detail": detail[:200]})
+    settings.set_many({
+        f"{host}_down_until": stamp,
+        f"{host}_down_detail": detail[:200],
+        f"{host}_down_hits": str(hits),
+    })
     return stamp
 
 
 def clear_down(settings: Settings, host: str) -> None:
-    settings.set_many({f"{host}_down_until": "", f"{host}_down_detail": ""})
+    settings.set_many({
+        f"{host}_down_until": "",
+        f"{host}_down_detail": "",
+        f"{host}_down_hits": "0",
+    })
 
 
 def note_failure(settings: Settings, host: str, exc: Exception) -> None:

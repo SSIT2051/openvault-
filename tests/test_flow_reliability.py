@@ -365,3 +365,25 @@ def test_a_long_burst_stays_bounded_and_clean(state):
     assert all(state.db.media(mid)["status"] == "uploaded" for mid in media)
     assert max(client.peak for client in clients.values()) == 1
     assert not list(state.home.glob("*__clip.mp4"))
+
+
+def test_a_hoster_outage_window_grows_but_stays_bounded(state):
+    from onionvault import hosts as host_mod
+
+    state.settings.set("host_down_minutes", "15")
+    first = host_mod.mark_down(state.settings, "doodstream", "boom")
+    second = host_mod.mark_down(state.settings, "doodstream", "boom")
+    for _ in range(4):
+        last = host_mod.mark_down(state.settings, "doodstream", "boom")
+
+    def minutes(stamp: str) -> float:
+        from datetime import datetime, timezone
+
+        return (datetime.fromisoformat(stamp) - datetime.now(timezone.utc)).total_seconds() / 60
+
+    assert minutes(first) <= 6, "the first hit must not lock the hoster for long"
+    assert minutes(second) > 6
+    assert minutes(last) <= 16, "the window is capped"
+    assert host_mod.is_down(state.settings, "doodstream")
+    host_mod.clear_down(state.settings, "doodstream")
+    assert not host_mod.is_down(state.settings, "doodstream")
