@@ -132,6 +132,12 @@ def test_pull_link_round_trip(state):
     assert links.verify(state.settings, 42, expires, tampered) is False
 
 
+def test_pull_signature_matches_the_go_api(state):
+    """worker/ovapi/pull.go signs the same message; either side may mint a link."""
+    state.settings.set_many({"auth_secret": "s3cret"})
+    assert links.sign(state.settings, 22254, 1800000000) == "f55cb4b2d811fe54561c1a1f0da5ca5b26c47020"
+
+
 def test_expired_pull_link_is_refused(state):
     state.settings.set_many({"auth_secret": "s3cret", "public_base_url": "https://ov.example"})
     past = int(time.time()) - 10

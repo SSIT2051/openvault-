@@ -102,6 +102,7 @@ def websocket_probe(url: str, *, timeout: float = 8.0) -> dict[str, Any]:
         if secure:
             context = ssl.create_default_context()
             raw = context.wrap_socket(raw, server_hostname=host)
+        after = b""
         with raw:
             raw.sendall(request.encode())
             head = b""
@@ -110,15 +111,27 @@ def websocket_probe(url: str, *, timeout: float = 8.0) -> dict[str, Any]:
                 if not chunk:
                     break
                 head += chunk
+            if b"\r\n\r\n" in head:
+                _headers, after = head.split(b"\r\n\r\n", 1)
+            if " 101 " in head.split(b"\r\n", 1)[0].decode("latin-1", "replace") + " ":
+                # A VNC server speaks first, so a real bridge hands back the
+                # "RFB 003.008" banner; an upgrade with nothing behind it does not.
+                raw.settimeout(min(timeout, 5.0))
+                try:
+                    after += raw.recv(2048)
+                except OSError:
+                    pass
     except OSError as exc:
         return {"ok": False, "error": str(exc)[:160], "ms": int((time.monotonic() - started) * 1000)}
     text = head.decode("latin-1", "replace")
     status_line = text.split("\r\n", 1)[0]
     upgraded = " 101 " in status_line or status_line.endswith("101")
+    banner = b"RFB " in after
     return {
         "ok": upgraded,
         "status": status_line.strip(),
         "upgrade": upgraded,
+        "rfb": banner,
         "ms": int((time.monotonic() - started) * 1000),
         "error": "" if upgraded else f"no upgrade: {status_line.strip()[:80]}",
     }
@@ -155,6 +168,9 @@ def nodes_report(db) -> dict[str, Any]:
 def status(db, settings) -> dict[str, Any]:
     """Everything the dashboard shows about the VPS, measured now."""
     novnc = settings.str("vps_novnc_url").strip()
+    # The public link is what a viewer opens; the probe reads the same console on
+    # loopback so the answer is about the bridge here, not about the CDN in front.
+    probe_url = settings.str("vps_probe_url").strip() or novnc
     status_url = settings.str("vps_status_url").strip()
     worker_url = settings.str("vps_worker_url").strip()
     token = settings.str("vps_token")
@@ -167,16 +183,17 @@ def status(db, settings) -> dict[str, Any]:
     }
     if status_url:
         report["control"] = http_probe(status_url, token=token)
-    if novnc:
-        host, port = _parts(novnc)[1], _parts(novnc)[2]
+    report["probe_url"] = probe_url
+    if probe_url:
+        host, port = _parts(probe_url)[1], _parts(probe_url)[2]
         report["tcp"] = tcp_probe(host, port)
-        page = http_probe(novnc, timeout=8.0)
-        report["page"] = page
-        bridge = novnc.replace("/vnc.html", "/websockify").replace("/vnc_lite.html", "/websockify")
+        report["page"] = http_probe(probe_url, timeout=8.0)
+        bridge = probe_url.replace("/vnc.html", "/websockify").replace("/vnc_lite.html", "/websockify")
         report["websocket"] = websocket_probe(bridge)
     if worker_url:
         report["worker"] = http_probe(worker_url, token=token)
     report.update(nodes_report(db))
+    report["console_live"] = bool(report.get("websocket", {}).get("rfb"))
     report["ok"] = bool(
         report.get("websocket", {}).get("ok")
         or report.get("control", {}).get("ok")

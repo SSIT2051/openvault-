@@ -152,3 +152,80 @@ def test_a_restart_does_not_strand_a_downloading_row(state):
 
     assert state.db.media(stuck)["status"] == "pending"
     assert state.db.media(working)["status"] == "downloading"
+
+
+def _stuck_upload(state, *, attempts: int, minutes_ago: int = 120) -> tuple[int, "Path"]:
+    """A media row holding a local file that an upload stopped working on."""
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+
+    media_id = state.db.add_media("https://site/v/stuck", title="Stuck upload")
+    path = Path(state.storage.path_for({"id": media_id, "title": "stuck"}))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * 1024)
+    state.db.update_media(media_id, status="uploading", local_path=str(path), size=1024)
+    state.db.enqueue("upload", media_id, {"host": "doodstream"})
+    with state.db.conn() as conn:
+        conn.execute(
+            "UPDATE jobs SET attempts = ? WHERE kind = 'upload' AND media_id = ?",
+            (attempts, media_id),
+        )
+    stamp = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat(timespec="seconds")
+    with state.db.conn() as conn:
+        conn.execute("UPDATE media SET updated_at = ? WHERE id = ?", (stamp, media_id))
+    return media_id, path
+
+
+def test_a_stalled_upload_is_requeued_before_it_is_given_up_on(wired):
+    media_id, path = _stuck_upload(wired, attempts=1)
+
+    report = wired.maintenance.reclaim_stale_uploads()
+
+    assert report == {"requeued": 1, "failed": 0}
+    assert wired.db.media(media_id)["status"] == "downloaded"
+    assert path.exists()
+
+
+def test_a_hopeless_upload_is_failed_and_its_bytes_are_reclaimed(wired):
+    media_id, path = _stuck_upload(wired, attempts=3)
+
+    report = wired.maintenance.reclaim_stale_uploads()
+
+    assert report == {"requeued": 0, "failed": 1}
+    media = wired.db.media(media_id)
+    assert media["status"] == "failed"
+    assert "stalled after 3 attempts" in media["error"]
+
+    wired.maintenance.purge_uploads()
+    assert not path.exists()
+    assert wired.db.media(media_id)["local_path"] == ""
+
+
+def test_an_upload_that_is_still_moving_is_left_alone(wired):
+    media_id, _path = _stuck_upload(wired, attempts=5, minutes_ago=1)
+
+    assert wired.maintenance.reclaim_stale_uploads() == {"requeued": 0, "failed": 0}
+    assert wired.db.media(media_id)["status"] == "uploading"
+
+
+def test_a_deferred_download_does_not_hold_the_whole_queue(wired):
+    from datetime import datetime, timedelta, timezone
+
+    _seed(wired, 10)
+    wired.settings.set("max_download_queue", 2)
+    assert wired.maintenance.refill_downloads() == 2
+
+    def defer_everything() -> None:
+        # What a storage or hoster deferral looks like: queued, not runnable yet.
+        later = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds")
+        with wired.db.conn() as conn:
+            conn.execute("UPDATE jobs SET run_after = ? WHERE kind = 'download'", (later,))
+
+    # Every waiting job frees its slot, so fresh work keeps arriving...
+    for _ in range(3):
+        defer_everything()
+        assert wired.maintenance.refill_downloads() == 2
+    # ...up to the larger allowance for waiting work.
+    defer_everything()
+    assert wired.maintenance.refill_downloads() == 0
+    assert wired.db.job_counts()["download"]["queued"] == 8

@@ -40,6 +40,9 @@ DEFAULTS: dict[str, Any] = {
     "max_download_queue": 1000,
     "max_download_attempts": 3,
     "job_lease_seconds": 300,
+    # An upload that has not moved in this long is stuck, not slow.
+    "upload_stale_minutes": 90,
+    "upload_max_attempts": 3,
     "remote_download_limit": 4,
     "maintenance_interval_seconds": 60,
     # crawl defaults for new sites
@@ -89,6 +92,9 @@ DEFAULTS: dict[str, Any] = {
     # the address another hoster can fetch a local file from
     "public_base_url": "",
     "pull_ttl_minutes": "180",
+    # Web Bot Auth: sign every outbound fetch and publish the key on our domain
+    "bot_auth_enabled": True,
+    "bot_key_dir": "",
     "host_down_minutes": 60,
     "host_backfill_limit": 20,
     "host_repair_limit": 50,

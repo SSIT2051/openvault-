@@ -427,8 +427,17 @@ class Db:
         return int(self.scalar("SELECT COUNT(*) FROM media", default=0))
 
     def pending_media(self, limit: int) -> list[dict[str, Any]]:
+        """Pending rows that have no download job yet.
+
+        A row keeps its status until a worker claims it, so filtering on status
+        alone returned rows that were already queued and the refill pass filled
+        the queue with nothing.
+        """
         return self.query(
-            "SELECT * FROM media WHERE status = 'pending' ORDER BY id LIMIT ?", (int(limit),)
+            "SELECT * FROM media m WHERE m.status = 'pending' AND NOT EXISTS ("
+            "SELECT 1 FROM jobs j WHERE j.media_id = m.id AND j.kind = 'download' "
+            "AND j.status IN ('queued', 'running')) ORDER BY m.id LIMIT ?",
+            (int(limit),),
         )
 
     def orphaned_downloads(self, limit: int) -> list[dict[str, Any]]:
@@ -891,13 +900,19 @@ class Db:
         playable = len(rows)
         both = sum(1 for row in rows if int(row["hosts"]) >= 2)
         all_hosts = sum(1 for row in rows if int(row["hosts"]) >= 3)
+        # A slot is only reported for a hoster that actually holds copies: Byse
+        # now carries the fourth slot and its clone the backup, while the retired
+        # UpVid and GoFile hosts must not look like working mirrors.
+        fourth = per_host.get("byse") or per_host.get("hoster3", 0)
+        fifth = per_host.get("byse_backup", 0)
         out = {
             "total": playable,
             "hd1": per_host.get("doodstream", 0),
             "hd2": per_host.get("streamtape", 0),
             "hd3": per_host.get("upvid", 0),
-            "hd4": 0,
-            "backup": per_host.get("upvid", 0),
+            "hd4": fourth,
+            "hd5": fifth,
+            "backup": fifth or per_host.get("upvid", 0),
             "both": both,
             "all_hosts": all_hosts,
         }

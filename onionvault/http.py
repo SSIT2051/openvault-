@@ -54,7 +54,11 @@ def session(settings, *, retries: int = 2, pool: int = 16):
     if proxy:
         sess.proxies.update({"http": proxy, "https": proxy})
     sess.request_timeout = settings.int("http_timeout")
-    return sess
+    # A crawl that announces itself can be let through; one that does not gets
+    # the challenge page. Signing is skipped until a public https base exists.
+    from . import botauth
+
+    return botauth.wrap(sess, settings)
 
 
 def get_text(sess, url: str, *, timeout: int | None = None) -> tuple[int, str, str]:

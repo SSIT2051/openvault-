@@ -16,9 +16,11 @@ onionvault/
   api.py          FastAPI app: public API, dashboard API, worker protocol
   auth.py         password login, session cookies, worker token
   backup.py       hourly AES-256 snapshot of DB + settings, pushed to a branch
+  botauth.py      Web Bot Auth: signs crawls, publishes the key on our domain
   browser.py      headless Chromium resolver for pages that build the player in JS
   cloud.py        Supabase + Turso catalogue mirror (push and import)
   config.py       settings store (SQLite + OV_* env overrides), paths
+  console.py      noVNC at /console, WebSocket bridge to the local VNC server
   crawler.py      sitemap / paginated / HTML-list crawls, per-site config
   db.py           SQLite schema: sites, media, media_hosts, jobs, events, kvs
   download.py     yt-dlp first, then direct/m3u8 candidates, ffmpeg remux
@@ -31,7 +33,8 @@ onionvault/
   sites.py        adapter registry (generic, sitemap, wordpress, html-list, xfile, ytdlp)
   static/         login page, dashboard SPA
 cloudflare/web/   static public catalogue site (deployed separately, e.g. Pages)
-deploy/           systemd unit, run script, cloud bootstrap helper
+worker/           Go control-plane reader (ovapi) and Go download/upload worker
+deploy/           systemd unit, run/restart scripts, console, worker launcher
 tests/            pytest suite; no network, all hosts mocked
 ```
 
@@ -93,6 +96,13 @@ read, so the row lands in `external` with the links stored instead of failing.
 
 ## Recovery
 
+A row whose upload stops moving is not left holding the disk: `maintenance.py`
+retries it while `upload_max_attempts` allows, then marks it failed so the purge
+pass takes the bytes back (`upload_stale_minutes`, default 90). Downloads that
+are waiting out a backoff do not hold a queue slot either, so a blocked item
+cannot stall the whole pipeline.
+
+
 Three things keep the archive alive when a hoster dies or a copy is lost:
 
 - **Host rotation.** `hosts.audit()` probes every configured host; a host that
@@ -150,6 +160,38 @@ otherwise read from `$OV_HOME/worker_token` (auto-generated, 64 hex chars). The
 control plane returns the per-host upload config in the claim response, minus
 hosts that are paused or unconfigured.
 
+## Browser console
+
+`deploy/console.sh start` installs Xvfb, x11vnc and the noVNC client bundle under
+`$OV_HOME/novnc`, then runs a desktop on `:99` with VNC on `127.0.0.1:5900`. The
+control plane serves it at `/console/vnc.html` and proxies
+`/console/websockify` to that port, so a browser can drive the machine without a
+second open port. Only a signed-in dashboard, or a probe from loopback, may open
+the WebSocket.
+
+`GET /api/vps` reports the whole path: control plane, page, WebSocket upgrade and
+whether a real VNC server answered (`console_live`, read from the `RFB` banner).
+A page that loads but never upgrades is the failure worth catching, so the probe
+checks the handshake rather than the HTTP status.
+
+## Web Bot Auth
+
+Every outbound fetch is signed with Ed25519 over `@authority` and
+`signature-agent` (RFC 9421 / draft-meunier-web-bot-auth):
+
+```
+Signature-Agent: "https://<public_base_url>"
+Signature-Input: sig1=("@authority" "signature-agent");created=...;keyid="...";alg="ed25519"
+Signature: sig1=:<base64>:
+```
+
+The key is generated once at `$OV_HOME/bot_key.pem` (mode 0600) and its public
+half is served at `/.well-known/http-message-signatures-directory`, so a host
+that trusts the key can let the crawl through instead of showing a challenge
+page. `bot_auth_enabled` turns it off; it is skipped automatically until
+`public_base_url` is an `https://` address. `GET /api/bot-auth` shows the key id,
+the directory URL and a signed sample.
+
 ## Public API
 
 `/api/health`, `/api/public/catalog`, `/api/public/catalog/meta`,
@@ -185,7 +227,14 @@ rotation, mirror restore and off-site link handling.
 
 ## Deploy
 
-- `deploy/run.sh` starts the process from any checkout.
+- `deploy/sandbox.sh {start|stop|restart|status}` runs the control plane here
+  (`OV_HOME` defaults to `.runtime/ov`); it starts a detached session so a
+  tool-killed shell does not take the pipeline down with it.
+- `deploy/remote-worker.sh {start|stop|status|build}` builds the Go worker and
+  keeps it attached as a node; it survives a control-plane restart instead of
+  exiting on the first refused connection.
+- `deploy/console.sh {start|stop|status}` runs the noVNC desktop.
+- `deploy/run.sh` starts the process in the foreground from any checkout.
 - `deploy/onionvault.service` is a systemd unit for a VPS.
 - `deploy/bootstrap_turso.py --token-file <file>` re-imports the catalogue.
 - `deploy/apply_site_configs.py` restores the per-site crawl config from

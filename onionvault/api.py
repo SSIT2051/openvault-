@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth as auth_mod, backup, hosts, links, sites, vps
+from . import __version__, auth as auth_mod, backup, botauth, console, hosts, links, sites, vps
 from .cloud import CloudSync
 from .config import (
     SECRET_KEYS,
@@ -39,6 +39,7 @@ PUBLIC_PREFIXES = (
     "/api/worker/",
     "/api/login",
     "/static/",
+    "/.well-known/",
     "/favicon.ico",
     "/robots.txt",
 )
@@ -96,6 +97,13 @@ def create_app(state: AppState | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.ov = state
+    app.state.console = console.mount_console(
+        app,
+        state.home,
+        authorize=lambda ws: ws.client is not None
+        and ws.client.host in {"127.0.0.1", "::1"}
+        or bool(state.auth.verify(ws.cookies.get(auth_mod.COOKIE))),
+    )
 
     # ------------------------------------------------------------- middleware
 
@@ -103,6 +111,11 @@ def create_app(state: AppState | None = None) -> FastAPI:
     async def auth_middleware(request: Request, call_next):
         path = request.url.path
         if path.startswith(PUBLIC_PREFIXES) or path in {"/login", "/api/login", "/api/health"}:
+            return await call_next(request)
+        # The console is a remote keyboard, so it stays behind the login -- except
+        # for a probe on this machine, which is what proves the bridge works.
+        loopback = request.client is not None and request.client.host in {"127.0.0.1", "::1"}
+        if path.startswith(console.CONSOLE_PREFIX) and loopback:
             return await call_next(request)
         user = state.auth.verify(request.cookies.get(auth_mod.COOKIE))
         if user:
@@ -113,6 +126,19 @@ def create_app(state: AppState | None = None) -> FastAPI:
         return RedirectResponse("/login", status_code=303)
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.get(botauth.DIRECTORY_PATH)
+    def bot_auth_directory():
+        """The public half of the signing key, fetched by hosts that verify us."""
+        signer = botauth.Signer.from_settings(state.settings)
+        if signer is None:
+            raise HTTPException(status_code=404, detail="web bot auth is off")
+        return JSONResponse(signer.directory(), headers={"Cache-Control": "public, max-age=300"})
+
+    @app.get("/api/bot-auth")
+    def bot_auth_status():
+        """Whether we announce ourselves, with which key, and a signed sample."""
+        return botauth.status(state.settings)
 
     # ------------------------------------------------------------ auth routes
 
@@ -604,6 +630,12 @@ def create_app(state: AppState | None = None) -> FastAPI:
         token = request.headers.get("x-worker-token") or request.query_params.get("token") or ""
         if not auth_mod.require_worker_token(token, state.worker_token):
             raise HTTPException(status_code=401, detail="bad worker token")
+
+    @app.get("/api/worker/nodes")
+    def worker_nodes(request: Request):
+        """What the control plane sees, so a node can check itself from afar."""
+        _worker_auth(request)
+        return vps.nodes_report(state.db)
 
     @app.post("/api/worker/claim")
     async def worker_claim(request: Request):

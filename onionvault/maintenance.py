@@ -8,6 +8,7 @@ import re
 import signal
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from pathlib import Path
@@ -20,6 +21,10 @@ from .storage import human
 
 
 _DOWNLOAD_HELPERS = ("yt-dlp", "ffmpeg", "ffprobe")
+
+
+def _minutes_ago(minutes: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(minutes=max(1, minutes))).isoformat(timespec="seconds")
 
 
 def _proc_age_seconds(pid: int) -> float:
@@ -125,6 +130,7 @@ class Maintenance:
         out["queued_downloads"] = self.refill_downloads()
         out["queued_uploads"] = self.refill_uploads()
         out["settled"] = self.settle_files()
+        out["stalled"] = self.reclaim_stale_uploads()
         out["purged"] = self.purge_uploads()
         out["trimmed"] = self.db.trim_jobs("download", self.settings.int("max_download_queue"))
         out["stale_hosts"] = self.cancel_jobs_for_dead_hosts()
@@ -190,9 +196,22 @@ class Maintenance:
         return len(rows)
 
     def refill_downloads(self) -> int:
+        """Keep the download queue topped up with work that can actually start.
+
+        A job waiting out a backoff is not using a download slot: counting it
+        let two items that were deferred for hours hold the whole queue, so the
+        pipeline crawled, queued nothing new and looked idle. Deferred jobs are
+        still bounded, just by their own larger allowance.
+        """
         limit = self.settings.int("max_download_queue")
-        jobs = self.db.job_counts().get("download", {})
-        capacity = limit - int(jobs.get("queued", 0))
+        row = self.db.one(
+            "SELECT SUM(CASE WHEN run_after = '' OR run_after <= ? THEN 1 ELSE 0 END) AS ready, "
+            "COUNT(*) AS waiting FROM jobs WHERE kind = 'download' AND status = 'queued'",
+            (utcnow(),),
+        ) or {}
+        ready = int(row.get("ready") or 0)
+        waiting = int(row.get("waiting") or 0)
+        capacity = min(limit - ready, limit * 4 - waiting)
         if capacity <= 0:
             return 0
         queued = 0
@@ -228,6 +247,64 @@ class Maintenance:
                 continue
             queued += len(self.pipeline.queue_uploads(media_id))
         return queued
+
+    def reclaim_stale_uploads(self) -> dict[str, int]:
+        """Move uploads that stopped moving back into the queue, or give up.
+
+        A hoster that accepts the connection and then stalls leaves a row in
+        ``uploading`` for ever; the file stays on disk, the budget fills up and
+        the download side stops admitting new work. Retry a couple of times,
+        then fail the row so the purge step can take the bytes back.
+        """
+        minutes = self.settings.int("upload_stale_minutes")
+        if minutes <= 0:
+            return {"requeued": 0, "failed": 0}
+        attempts_allowed = max(1, self.settings.int("upload_max_attempts"))
+        stale = self.db.query(
+            "SELECT id, status FROM media WHERE status = 'uploading' "
+            "AND updated_at != '' AND updated_at < ?",
+            (_minutes_ago(minutes),),
+        )
+        requeued = failed = 0
+        for row in stale:
+            media_id = int(row["id"])
+            # A retry reuses the job row, so the count of rows understates how
+            # many times the hoster has already said no.
+            attempts = max(
+                int(
+                    self.db.scalar(
+                        "SELECT COUNT(*) FROM jobs WHERE kind = 'upload' AND media_id = ?",
+                        (media_id,),
+                        default=0,
+                    )
+                ),
+                int(
+                    self.db.scalar(
+                        "SELECT IFNULL(MAX(attempts), 0) FROM jobs WHERE kind = 'upload' AND media_id = ?",
+                        (media_id,),
+                        default=0,
+                    )
+                ),
+            )
+            if attempts < attempts_allowed:
+                self.db.update_media(media_id, status="downloaded", error="")
+                requeued += 1
+            else:
+                self.db.update_media(
+                    media_id,
+                    status="failed",
+                    error=f"upload stalled after {attempts} attempts",
+                )
+                self.db.job_fail_pending(media_id, f"upload stalled after {attempts} attempts")
+                failed += 1
+        if requeued or failed:
+            self.db.event(
+                "upload",
+                f"Stalled uploads: {requeued} requeued, {failed} failed",
+                level="warn",
+                meta={"requeued": requeued, "failed": failed},
+            )
+        return {"requeued": requeued, "failed": failed}
 
     # ----------------------------------------------------------------- purge
 

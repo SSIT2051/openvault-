@@ -263,7 +263,19 @@ func RunLoop(ctx context.Context, control *Control, dir, kind string, idle time.
 		}
 		claim, err := control.Claim(ctx, kind)
 		if err != nil {
-			return err
+			// The control plane restarts on every deploy; a node that exited on
+			// the first refused connection would stay missing from the dashboard
+			// until somebody noticed.
+			if once {
+				return err
+			}
+			fmt.Fprintf(os.Stderr, "ovworker: claim: %v (retrying)\n", err)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(idle):
+				continue
+			}
 		}
 		if claim.Job == nil {
 			if once {
