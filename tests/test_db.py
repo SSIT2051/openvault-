@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import time
+
+from onionvault.db import Db, utcnow
+
+
+def test_settings_roundtrip(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    assert db.setting_raw("missing") is None
+    db.set_setting("crawl_workers", 5)
+    db.set_setting("site_name", "Vault")
+    db.set_settings({"download_workers": 7})
+    assert db.setting_raw("crawl_workers") == 5
+    assert db.setting_raw("download_workers") == 7
+    assert db.setting_raw("site_name") == "Vault"
+
+
+def test_media_add_is_idempotent_per_page(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    first = db.add_media("https://example.com/v/1", title="One", source="https://example.com")
+    second = db.add_media("https://example.com/v/1", title="One again")
+    assert first and second is None
+    row = db.media_by_page("https://example.com/v/1")
+    assert row["title"] == "One"
+
+
+def test_media_status_transitions_and_counts(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    media_id = db.add_media("https://example.com/v/1")
+    assert db.media_counts()["pending"] == 1
+    db.set_status(media_id, "downloading")
+    assert db.media_counts()["downloading"] == 1
+    db.set_status(media_id, "failed", "boom")
+    assert db.media_counts()["failed"] == 1
+    assert db.media(media_id)["error"] == "boom"
+
+
+def test_update_media_ignores_unknown_columns(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    media_id = db.add_media("https://example.com/v/1")
+    db.update_media(media_id, title="New", nope="value")
+    assert db.media(media_id)["title"] == "New"
+
+
+def test_jobs_claim_lease_and_fail_retry(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    media_id = db.add_media("https://example.com/v/1")
+    job_id = db.enqueue("download", media_id)
+    assert job_id
+
+    claimed = db.claim_job("download", "node-a")
+    assert claimed["id"] == job_id and claimed["node"] == "node-a"
+    assert db.claim_job("download", "node-b") is None
+
+    # expired lease is reset and can be claimed again
+    db.execute("UPDATE jobs SET heartbeat_at = ? WHERE id = ?", ("2000-01-01T00:00:00+00:00", job_id))
+    assert db.reset_stale_jobs(60) == 1
+    assert db.job(job_id)["status"] == "queued"
+
+    claimed = db.claim_job("download", "node-a")
+    status = db.job_fail(int(claimed["id"]), "temporary", retry=True, max_attempts=3)
+    assert status == "queued"
+    claimed = db.claim_job("download", "node-a")
+    assert claimed["attempts"] == 3
+    status = db.job_fail(int(claimed["id"]), "permanent", retry=False)
+    assert status == "failed"
+    assert db.job_counts()["download"]["failed"] == 1
+
+
+def test_job_defer_and_done(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    media_id = db.add_media("https://example.com/v/1")
+    job_id = db.enqueue("upload", media_id, {"host": "doodstream"})
+    claimed = db.claim_job("upload", "sandbox")
+    db.job_defer(int(claimed["id"]), "deferred for tests")
+    row = db.job(job_id)
+    assert row["status"] == "queued" and row["lease_id"] == ""
+
+    claimed = db.claim_job("upload", "sandbox")
+    db.job_done(int(claimed["id"]))
+    assert db.job(job_id)["status"] == "done"
+
+
+def test_enqueue_deduplicates_active_jobs(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    media_id = db.add_media("https://example.com/v/1")
+    assert db.enqueue("download", media_id)
+    assert db.enqueue("download", media_id) is None
+
+
+def test_host_rows_and_missing_queries(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    media_one = db.add_media("https://example.com/v/1")
+    media_two = db.add_media("https://example.com/v/2")
+    db.set_host(media_one, "doodstream", remote_id="abc", url="https://dood.example/e/abc", status="uploaded")
+    db.set_status(media_one, "uploaded")
+
+    assert db.hosts_for(media_one)["doodstream"]["remote_id"] == "abc"
+    assert db.uploaded_missing_host_count("streamtape") == 1
+    assert [row["id"] for row in db.missing_host_media("streamtape", 10)] == [media_one]
+
+    # media_one is still missing its streamtape mirror, so the count stays 1
+    db.set_host(media_two, "streamtape", remote_id="st1", url="https://st.example/e/st1", status="uploaded")
+    db.set_status(media_two, "downloaded")
+    assert db.uploaded_missing_host_count("streamtape") == 1
+
+    db.set_host(media_one, "streamtape", remote_id="st0", url="https://st.example/e/st0", status="uploaded")
+    assert db.uploaded_missing_host_count("streamtape") == 0
+    assert db.missing_host_media("streamtape", 10) == []
+
+
+def test_public_catalogue_filters_and_sorts(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    first = db.add_media("https://example.com/v/1", title="Alpha", tags="action,hd")
+    second = db.add_media("https://example.com/v/2", title="Beta", tags="comedy")
+    for media_id in (first, second):
+        db.set_host(media_id, "upvid", remote_id=f"u{media_id}", url=f"https://up.example/e/u{media_id}", status="uploaded")
+        db.set_status(media_id, "uploaded")
+    db.update_media(first, views=10, created_at="2024-01-01T00:00:00+00:00")
+    db.update_media(second, views=50, created_at="2024-06-01T00:00:00+00:00")
+
+    hidden = db.add_media("https://example.com/v/3", title="Hidden")
+    db.set_status(hidden, "pending")
+
+    rows, total = db.public_media(limit=10)
+    assert total == 2 and len(rows) == 2
+
+    rows, total = db.public_media(limit=10, q="beta")
+    assert total == 1 and rows[0]["id"] == second
+
+    rows, _ = db.public_media(limit=10, tag="action")
+    assert [row["id"] for row in rows] == [first]
+
+    rows, _ = db.public_media(limit=10, sort="best")
+    assert [row["id"] for row in rows] == [second, first]
+
+    rows, _ = db.public_media(limit=10, sort="old")
+    assert [row["id"] for row in rows] == [first, second]
+
+    assert db.public_item(hidden) is None
+    assert db.public_item(first)["title"] == "Alpha"
+
+
+def test_catalogue_coverage_counts_hosts(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    only_one = db.add_media("https://example.com/v/1")
+    two_hosts = db.add_media("https://example.com/v/2")
+    db.set_host(only_one, "doodstream", remote_id="d1", url="https://dood.example/e/d1", status="uploaded")
+    db.set_host(two_hosts, "doodstream", remote_id="d2", url="https://dood.example/e/d2", status="uploaded")
+    db.set_host(two_hosts, "streamtape", remote_id="s2", url="https://st.example/e/s2", status="uploaded")
+    db.set_status(only_one, "uploaded")
+    db.set_status(two_hosts, "uploaded")
+
+    coverage = db.catalogue_coverage()
+    assert coverage["total"] == 2
+    assert coverage["hd1"] == 2 and coverage["hd2"] == 1
+    assert coverage["both"] == 1
+    assert db.tag_counts(5) == []
+
+
+def test_import_media_keeps_cloud_ids(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    imported = db.import_media(
+        [
+            {
+                "id": 5001,
+                "page_url": "https://example.com/v/9",
+                "url": "https://cdn.example/9.m3u8",
+                "title": "Imported",
+                "tags": "a,b",
+                "status": "pending",
+                "created_at": utcnow(),
+                "updated_at": utcnow(),
+            }
+        ]
+    )
+    assert imported == 1
+    row = db.media(5001)
+    assert row["title"] == "Imported" and row["url"].endswith("9.m3u8")
+    assert db.import_media([{"id": 5002, "page_url": "https://example.com/v/9"}]) == 0
+
+
+def test_events_and_pruning(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    for index in range(5):
+        db.event("test", f"event {index}")
+    events = db.events(limit=3)
+    assert len(events) == 3 and events[0]["message"] == "event 4"
+    db.prune_events(2)
+    assert len(db.events(limit=10)) == 2
+
+
+def test_trim_jobs_keeps_oldest_queue(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    ids = []
+    for index in range(5):
+        media_id = db.add_media(f"https://example.com/v/{index}")
+        ids.append(db.enqueue("download", media_id))
+    removed = db.trim_jobs("download", 2)
+    assert removed == 3
+    remaining = db.query("SELECT id FROM jobs WHERE kind='download' ORDER BY id")
+    assert [row["id"] for row in remaining] == ids[:2]
+
+
+def test_site_crud(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    site_id = db.add_site("https://example.com", adapter="generic", depth=2, max_pages=10)
+    site = db.site(site_id)
+    assert site["url"] == "https://example.com" and site["enabled"] == 1
+    db.update_site(site_id, enabled=False, note="paused")
+    site = db.site(site_id)
+    assert site["enabled"] == 0 and site["note"] == "paused"
+    assert db.sites(enabled_only=True) == []
+    db.delete_site(site_id)
+    assert db.site(site_id) is None
+
+
+def test_downloaded_without_upload_jobs(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    media_id = db.add_media("https://example.com/v/1")
+    db.set_status(media_id, "downloaded")
+    db.update_media(media_id, local_path=str(tmp_path / "x.mp4"))
+    rows = db.downloaded_without_upload_jobs(["doodstream"], 10)
+    assert [row["id"] for row in rows] == [media_id]
+    db.enqueue("upload", media_id, {"host": "doodstream"})
+    assert db.downloaded_without_upload_jobs(["doodstream"], 10) == []

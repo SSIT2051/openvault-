@@ -1,0 +1,244 @@
+from __future__ import annotations
+
+import pytest
+
+from onionvault import hosts
+from onionvault.pipeline import Pipeline
+
+from .helpers import MP4_BYTES, MockHTTP, hoster_settings, install_site
+
+
+@pytest.fixture()
+def mock():
+    server = MockHTTP()
+    server.site_root = install_site(server)  # type: ignore[attr-defined]
+    yield server
+    server.close()
+
+
+@pytest.fixture()
+def wired(state, mock):
+    state.settings.set_many(hoster_settings(mock))
+    state.settings.set("crawl_delay_seconds", 0)
+    state.settings.set("delete_after_upload", True)
+    return state
+
+
+def crawl(state, mock) -> None:
+    state.db.add_site(mock.site_root, adapter="generic", depth=-1, max_pages=10)  # type: ignore[attr-defined]
+    result = state.pipeline.crawl_once()
+    assert result is not None and result.new_media == 2
+
+
+def drain(pipeline: Pipeline, kinds=("download", "upload")) -> int:
+    processed = 0
+    for _ in range(50):
+        progressed = False
+        for kind in kinds:
+            job = pipeline.db.claim_job(kind, "sandbox")
+            if not job:
+                continue
+            progressed = True
+            processed += 1
+            if kind == "download":
+                pipeline.run_download_job(job)
+            else:
+                pipeline.run_upload_job(job)
+        if not progressed:
+            break
+    return processed
+
+
+def test_full_pipeline_download_upload_purge(wired, mock):
+    crawl(wired, mock)
+    reported = wired.maintenance.refill_downloads()
+    assert reported == 2
+
+    processed = drain(wired.pipeline)
+    assert processed > 0
+
+    counts = wired.db.media_counts()
+    assert counts["uploaded"] == 2
+    assert counts["pending"] == 0
+
+    for row in wired.db.media_list(limit=10):
+        media_id = int(row["id"])
+        host_rows = wired.db.hosts_for(media_id)
+        assert set(host_rows) == {"doodstream", "streamtape", "vidmoly", "upvid"}
+        assert all(entry["status"] == "uploaded" for entry in host_rows.values())
+        assert host_rows["doodstream"]["url"].startswith("https://dood.example/e/")
+        assert host_rows["streamtape"]["url"].startswith("https://streamtape.example/v/")
+        assert host_rows["upvid"]["embed"].startswith("https://upvid.example/e/")
+        # delete_after_upload purges the local copy once every mirror exists
+        assert row["local_path"] == ""
+        assert not (wired.home / "media" / row["filename"]).exists() if row["filename"] else True
+
+    assert mock.state["files"]["doodstream"]
+    assert wired.db.job_counts()["download"]["done"] == 2
+    assert wired.db.job_counts()["upload"]["done"] == 8
+
+    kinds = {event["kind"] for event in wired.db.events(limit=50)}
+    assert {"crawl", "download", "upload", "purge"} <= kinds
+
+
+def test_storage_pressure_defers_download(wired, mock):
+    wired.settings.set("storage_budget_gb", 0.000001)
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+
+    job = wired.db.claim_job("download", "sandbox")
+    status = wired.pipeline.run_download_job(job)
+    assert status == "deferred"
+    row = wired.db.job(int(job["id"]))
+    assert row["status"] == "queued"
+    media = wired.db.media(int(job["media_id"]))
+    assert media["status"] == "pending"
+    assert wired.db.media_counts()["downloaded"] == 0
+
+
+def test_paused_host_defers_only_that_mirror(wired, mock):
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+
+    download = wired.db.claim_job("download", "sandbox")
+    wired.pipeline.run_download_job(download)
+
+    hosts.pause_host(wired.settings, "upvid", minutes=5)
+    drain(wired.pipeline, kinds=("upload",))
+
+    media_id = int(download["media_id"])
+    rows = wired.db.hosts_for(media_id)
+    assert rows["doodstream"]["status"] == "uploaded"
+    assert rows["streamtape"]["status"] == "uploaded"
+    assert "upvid" not in rows or rows["upvid"]["status"] != "uploaded"
+    assert wired.db.media(media_id)["status"] == "uploading"
+
+    pending = wired.db.query("SELECT * FROM jobs WHERE kind='upload' AND status='queued'")
+    assert pending and all('upvid' in job["payload"] for job in pending)
+
+
+def test_upload_failure_marks_media_downloaded(wired, mock):
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+    job = wired.db.claim_job("download", "sandbox")
+    wired.pipeline.run_download_job(job)
+    media_id = int(job["media_id"])
+
+    mock.route("POST", "/dood/upload", lambda req: (500, {"error": "boom"}, {}))
+    drain(wired.pipeline, kinds=("upload",))
+
+    rows = wired.db.hosts_for(media_id)
+    assert rows["doodstream"]["status"] == "failed"
+    assert rows["doodstream"]["error"]
+    assert rows["upvid"]["status"] == "uploaded"
+    assert wired.db.media(media_id)["status"] in {"downloaded", "uploading"}
+
+
+def test_remote_worker_claims_and_completes_over_http(wired, mock):
+    from fastapi.testclient import TestClient
+
+    from onionvault.api import create_app
+
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+
+    with TestClient(create_app(wired)) as client:
+        unauthorized = client.post("/api/worker/claim", json={"node": "vps-a"})
+        assert unauthorized.status_code == 401
+
+        claimed = client.post(
+            "/api/worker/claim",
+            json={"node": "vps-a"},
+            headers={"x-worker-token": wired.worker_token},
+        )
+        assert claimed.status_code == 200
+        payload = claimed.json()
+        job = payload["job"]
+        assert payload["media"]["page_url"].endswith("/site/v/1")
+        assert set(payload["upload"]) == {"doodstream", "streamtape", "vidmoly", "upvid"}
+
+        completed = client.post(
+            "/api/worker/complete",
+            data={"job_id": str(job["id"]), "lease_id": job["lease_id"], "node": "vps-a"},
+            files={"file": ("clip.mp4", MP4_BYTES, "video/mp4")},
+            headers={"x-worker-token": wired.worker_token},
+        )
+        assert completed.status_code == 200, completed.text
+        body = completed.json()
+        assert body["uploads"] == {
+            "doodstream": "ok",
+            "streamtape": "ok",
+            "vidmoly": "ok",
+            "upvid": "ok",
+        }
+        media_id = body["media_id"]
+        rows = wired.db.hosts_for(media_id)
+        assert len(rows) == 4
+        assert wired.db.job(int(job["id"]))["status"] == "done"
+
+
+def test_remote_complete_records_hosts(wired, mock):
+    from fastapi.testclient import TestClient
+
+    from onionvault.api import create_app
+
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+
+    with TestClient(create_app(wired)) as client:
+        job = client.post(
+            "/api/worker/claim",
+            json={"node": "vps-b"},
+            headers={"x-worker-token": wired.worker_token},
+        ).json()["job"]
+        response = client.post(
+            "/api/worker/remote-complete",
+            json={
+                "job_id": job["id"],
+                "lease_id": job["lease_id"],
+                "node": "vps-b",
+                "size": 4096,
+                "duration": 12,
+                "hosts": {
+                    "doodstream": {"remote_id": "d9", "url": "https://dood.example/e/d9"},
+                    "upvid": {"remote_id": "u9", "embed": "https://upvid.example/e/u9", "url": "https://upvid.example/e/u9"},
+                },
+            },
+            headers={"x-worker-token": wired.worker_token},
+        )
+        assert response.status_code == 200, response.text
+        media_id = response.json()["media_id"]
+        rows = wired.db.hosts_for(media_id)
+        assert rows["doodstream"]["remote_id"] == "d9"
+        assert rows["upvid"]["embed"] == "https://upvid.example/e/u9"
+        assert wired.db.media(media_id)["size"] == 4096
+
+
+def test_maintenance_refills_lost_upload_jobs(wired, mock):
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+    job = wired.db.claim_job("download", "sandbox")
+    wired.pipeline.run_download_job(job)
+    media_id = int(job["media_id"])
+
+    wired.db.execute("DELETE FROM jobs WHERE kind = 'upload'")
+    queued = wired.maintenance.refill_uploads()
+    assert queued == 4
+    assert wired.db.job_counts()["upload"]["queued"] == 4
+    assert wired.db.media(media_id)["status"] == "uploading"
+
+
+def test_missing_local_file_returns_media_to_pending(wired, mock, tmp_path):
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+    job = wired.db.claim_job("download", "sandbox")
+    wired.pipeline.run_download_job(job)
+
+    media_id = int(job["media_id"])
+    wired.db.update_media(media_id, local_path=str(tmp_path / "gone.mp4"))
+    wired.db.execute("DELETE FROM jobs WHERE kind = 'upload'")
+    queued = wired.maintenance.refill_uploads()
+    assert queued == 0
+    row = wired.db.media(media_id)
+    assert row["status"] == "pending" and row["local_path"] == ""
+    assert wired.db.job_counts()["download"]["queued"] >= 1

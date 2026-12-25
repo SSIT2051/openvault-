@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OnionVault — control panel</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <meta name="robots" content="noindex">
+</head>
+<body>
+<header class="topbar">
+  <strong>OnionVault</strong>
+  <nav>
+    <button data-tab="overview">Overview</button>
+    <button data-tab="queue">Queue</button>
+    <button data-tab="media">Media</button>
+    <button data-tab="sites">Sites</button>
+    <button data-tab="hosts">Hosters</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <span class="spacer"></span>
+  <button id="pipeline-toggle" class="ghost">pipeline</button>
+  <button id="logout" class="ghost">sign out</button>
+</header>
+
+<main>
+  <section id="tab-overview" class="tab">
+    <div class="cards" id="status-cards"></div>
+    <div class="panel">
+      <h2>Queues</h2>
+      <table id="queue-table"><thead><tr><th>Kind</th><th>Queued</th><th>Running</th><th>Done</th><th>Failed</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="panel">
+      <h2>Events</h2>
+      <ul id="events" class="events"></ul>
+    </div>
+  </section>
+
+  <section id="tab-queue" class="tab" hidden>
+    <div class="panel">
+      <h2>Running jobs</h2>
+      <table id="running-table"><thead><tr><th>#</th><th>Kind</th><th>Media</th><th>Node</th><th>Phase</th><th>Attempts</th></tr></thead><tbody></tbody></table>
+      <div class="row">
+        <button id="clear-queue">Clear queued downloads</button>
+        <button id="refill" class="ghost">Refill queue now</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-media" class="tab" hidden>
+    <div class="panel">
+      <div class="row">
+        <input id="media-search" placeholder="search title or url">
+        <select id="media-status">
+          <option value="">any status</option>
+          <option>pending</option><option>downloading</option><option>downloaded</option>
+          <option>uploading</option><option>uploaded</option><option>failed</option><option>purged</option>
+        </select>
+        <button id="media-load">Search</button>
+      </div>
+      <table id="media-table">
+        <thead><tr><th>#</th><th>Title</th><th>Status</th><th>Size</th><th>Mirrors</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-sites" class="tab" hidden>
+    <div class="panel">
+      <h2>Add a source</h2>
+      <form id="site-form" class="row">
+        <input name="url" placeholder="https://example.com/videos" required>
+        <select name="adapter" id="site-adapter"></select>
+        <input name="config" placeholder='{"match": "/video/\\\\d+"}' class="wide">
+        <button type="submit">Add</button>
+      </form>
+      <table id="sites-table">
+        <thead><tr><th>#</th><th>Source</th><th>Adapter</th><th>Media</th><th>Last crawl</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-hosts" class="tab" hidden>
+    <div class="panel">
+      <div class="row">
+        <button id="host-audit">Run audit</button>
+        <button id="host-repair" class="ghost">Queue repairs</button>
+      </div>
+      <table id="hosts-table">
+        <thead><tr><th>Host</th><th>Slot</th><th>Configured</th><th>Files</th><th>DB rows</th><th>Missing</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="tab-settings" class="tab" hidden>
+    <div class="panel">
+      <h2>Settings</h2>
+      <p class="muted">Secrets show as *** and are kept unless you type a new value.</p>
+      <form id="settings-form" class="grid-form"></form>
+      <div class="row"><button id="settings-save">Save settings</button><span id="settings-status" class="muted"></span></div>
+    </div>
+    <div class="panel">
+      <h2>Cloud mirrors</h2>
+      <div class="row">
+        <button id="cloud-bootstrap-supabase">Bootstrap from Supabase</button>
+        <button id="cloud-bootstrap-turso" class="ghost">Bootstrap from Turso</button>
+        <button id="cloud-sync" class="ghost">Push local changes</button>
+      </div>
+      <pre id="cloud-status" class="code"></pre>
+    </div>
+  </section>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

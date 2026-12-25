@@ -1,0 +1,815 @@
+"""FastAPI app: admin API, dashboard, worker protocol and the public catalogue."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import shutil
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import requests
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from . import __version__, auth as auth_mod, hosts, sites
+from .cloud import CloudSync
+from .config import (
+    SECRET_KEYS,
+    Settings,
+    db_path,
+    ensure_dirs,
+    home_dir,
+    media_dir,
+)
+from .db import Db, utcnow
+from .maintenance import Maintenance
+from .pipeline import Pipeline
+from .storage import Storage, human
+
+STATIC_DIR = Path(__file__).parent / "static"
+PUBLIC_PREFIXES = (
+    "/api/public/",
+    "/api/health",
+    "/api/worker/",
+    "/api/login",
+    "/static/",
+    "/favicon.ico",
+    "/robots.txt",
+)
+
+
+class AppState:
+    """Everything the app needs, built once per process."""
+
+    def __init__(self, home: str | Path | None = None):
+        self.home = ensure_dirs(home or home_dir())
+        self.db = Db(db_path(self.home))
+        self.settings = Settings(self.db)
+        self.storage = Storage(self.db, self.settings, media_dir(self.home))
+        self.cloud = CloudSync(self.db, self.settings)
+        self.pipeline = Pipeline(self.db, self.settings, self.storage, media_dir(self.home))
+        self.maintenance = Maintenance(
+            self.db, self.settings, self.storage, pipeline=self.pipeline, cloud=self.cloud
+        )
+        self.auth = auth_mod.Auth(self.db, self.settings)
+        self.auth.bootstrap_from_env()
+        self.worker_token = auth_mod.worker_token(str(self.home))
+        self.db.event("app", f"OnionVault {__version__} started")
+
+    def start_workers(self) -> None:
+        if self.settings.bool("autostart_pipeline"):
+            self.pipeline.start()
+            self.maintenance.start()
+
+    def shutdown(self) -> None:
+        self.pipeline.stop()
+        self.maintenance.stop()
+
+
+def create_app(state: AppState | None = None) -> FastAPI:
+    state = state or AppState()
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI):
+        state.start_workers()
+        try:
+            yield
+        finally:
+            state.shutdown()
+
+    app = FastAPI(
+        title="OnionVault",
+        version=__version__,
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+    app.state.ov = state
+
+    # ------------------------------------------------------------- middleware
+
+    @app.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        path = request.url.path
+        if path.startswith(PUBLIC_PREFIXES) or path in {"/login", "/api/login", "/api/health"}:
+            return await call_next(request)
+        user = state.auth.verify(request.cookies.get(auth_mod.COOKIE))
+        if user:
+            request.state.user = user
+            return await call_next(request)
+        if path.startswith("/api/"):
+            return JSONResponse({"detail": "not authenticated"}, status_code=401)
+        return RedirectResponse("/login", status_code=303)
+
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    # ------------------------------------------------------------ auth routes
+
+    @app.get("/login")
+    def login_page():
+        return FileResponse(STATIC_DIR / "login.html")
+
+    @app.post("/api/login")
+    async def api_login(request: Request):
+        payload = await _json(request)
+        username = str(payload.get("username") or "")
+        password = str(payload.get("password") or "")
+        if not state.auth.password_set():
+            raise HTTPException(status_code=409, detail="no admin password set")
+        if not state.auth.check(username, password):
+            state.db.event("auth", f"failed login for {username or '(empty)'}", level="warn")
+            raise HTTPException(status_code=401, detail="invalid credentials")
+        token = state.auth.issue(username)
+        response = JSONResponse({"ok": True, "user": username})
+        response.set_cookie(
+            auth_mod.COOKIE,
+            token,
+            max_age=max(3600, state.settings.int("session_hours") * 3600),
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+        state.db.event("auth", f"login {username}")
+        return response
+
+    @app.post("/api/logout")
+    def api_logout():
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(auth_mod.COOKIE, path="/")
+        return response
+
+    # -------------------------------------------------------------------- ui
+
+    @app.get("/")
+    @app.get("/dashboard")
+    def dashboard():
+        return FileResponse(STATIC_DIR / "dashboard.html")
+
+    # ----------------------------------------------------------- public api
+
+    @app.get("/api/health")
+    def health():
+        return {
+            "ok": True,
+            "version": __version__,
+            "time": utcnow(),
+            "media": state.db.media_total(),
+            "pipeline": state.pipeline.running,
+        }
+
+    @app.get("/api/public/catalog")
+    def public_catalog(page: int = 1, limit: int = 24, sort: str = "latest", q: str = "", tag: str = ""):
+        rows, total = state.db.public_media(page=page, limit=limit, q=q or None, sort=sort, tag=tag or None)
+        host_map = _hosts_map(state.db, [int(row["id"]) for row in rows])
+        items = [_public_item(row, host_map.get(int(row["id"]), {})) for row in rows]
+        pages = max(1, (total + limit - 1) // limit)
+        return {"items": items, "page": page, "limit": limit, "total": total, "pages": pages, "sort": sort}
+
+    @app.get("/api/public/catalog/meta")
+    def public_meta():
+        coverage = state.db.catalogue_coverage()
+        return {"total": coverage["total"], "coverage": coverage, "tags": state.db.tag_counts(24)}
+
+    @app.get("/api/public/catalog/{media_id}")
+    def public_item(media_id: int):
+        row = state.db.public_item(media_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="not found")
+        item = _public_item(row, state.db.hosts_for(media_id))
+        return {"item": item}
+
+    @app.get("/api/public/status")
+    def public_status():
+        return _status_payload(state, public=True)
+
+    @app.get("/api/public/thumb/{media_id}")
+    def public_thumb(media_id: int):
+        row = state.db.media(media_id)
+        if not row or not row.get("thumb_url"):
+            raise HTTPException(status_code=404, detail="no thumb")
+        url = str(row["thumb_url"])
+        cache = Path(state.home) / "thumbs" / f"{media_id}{Path(urlparse(url).path).suffix or '.jpg'}"
+        if cache.exists():
+            return FileResponse(cache)
+        try:
+            resp = requests.get(url, timeout=20, stream=True)
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=404, detail="thumb unavailable")
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            with open(cache, "wb") as handle:
+                shutil.copyfileobj(resp.raw, handle)
+            return FileResponse(cache, media_type=resp.headers.get("content-type", "image/jpeg"))
+        except requests.RequestException:
+            raise HTTPException(status_code=502, detail="thumb fetch failed")
+
+    @app.get("/api/public/stream/{media_id}")
+    def public_stream(media_id: int):
+        row = state.db.media(media_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="no stream")
+        host_rows = state.db.hosts_for(media_id)
+        candidates = [
+            row.get("url") or "",
+            (host_rows.get("streamtape") or {}).get("url") or "",
+            (host_rows.get("upvid") or {}).get("url") or "",
+            (host_rows.get("vidmoly") or {}).get("url") or "",
+        ]
+        target = next((url for url in candidates if url), "")
+        if not target:
+            raise HTTPException(status_code=404, detail="no stream")
+        return RedirectResponse(target, status_code=302)
+
+    @app.get("/api/public/upvid/{media_id}")
+    def public_upvid(media_id: int):
+        hosts_rows = state.db.hosts_for(media_id)
+        upvid = hosts_rows.get("upvid") or {}
+        target = upvid.get("url") or ""
+        if not target:
+            raise HTTPException(status_code=404, detail="no upvid stream")
+        return RedirectResponse(str(target), status_code=302)
+
+    @app.get("/api/public/embed/{media_id}/{slot}")
+    def public_embed(media_id: int, slot: int):
+        mapping = {1: "doodstream", 2: "streamtape", 3: "vidmoly", 4: "upvid"}
+        host = mapping.get(int(slot))
+        if not host:
+            raise HTTPException(status_code=404, detail="bad slot")
+        row = (state.db.hosts_for(media_id) or {}).get(host) or {}
+        target = row.get("embed") or row.get("url") or ""
+        if not target:
+            raise HTTPException(status_code=404, detail="not mirrored")
+        return RedirectResponse(str(target), status_code=302)
+
+    # ---------------------------------------------------------------- status
+
+    @app.get("/api/status")
+    def status():
+        payload = _status_payload(state, public=False)
+        payload["user"] = state.auth.username()
+        payload["cloud"] = state.cloud.status()
+        payload["maintenance"] = state.maintenance.last_run
+        payload["worker_token_set"] = bool(state.worker_token)
+        return payload
+
+    # -------------------------------------------------------------- settings
+
+    @app.get("/api/settings")
+    def get_settings():
+        return {"settings": state.settings.public(), "secrets": sorted(SECRET_KEYS)}
+
+    @app.put("/api/settings")
+    async def put_settings(request: Request):
+        payload = await _json(request)
+        values = auth_mod.sanitize_settings(payload.get("settings") or payload)
+        known = {key: value for key, value in values.items() if key in state.settings.all()}
+        if not known:
+            raise HTTPException(status_code=400, detail="no known settings")
+        state.settings.set_many(known)
+        state.db.event("settings", f"updated: {', '.join(sorted(known))}", meta={"keys": sorted(known)})
+        if {"crawl_workers", "download_workers", "upload_workers", "sequential_mode", "local_workers_enabled"} & set(known):
+            state.pipeline.restart()
+            state.maintenance.start()
+        return {"ok": True, "updated": sorted(known)}
+
+    # ----------------------------------------------------------------- sites
+
+    @app.get("/api/sites")
+    def list_sites():
+        rows = state.db.sites()
+        counts = {
+            row["site_id"]: int(row["n"])
+            for row in state.db.query(
+                "SELECT site_id, COUNT(*) AS n FROM media WHERE site_id IS NOT NULL GROUP BY site_id"
+            )
+        }
+        for row in rows:
+            row["media_count"] = counts.get(row["id"], 0)
+        return {"sites": rows, "adapters": sites.keys()}
+
+    @app.post("/api/sites")
+    async def add_site(request: Request):
+        payload = await _json(request)
+        url = str(payload.get("url") or "").strip()
+        if not url.startswith("http"):
+            raise HTTPException(status_code=400, detail="url must start with http")
+        adapter = str(payload.get("adapter") or sites.pick(url))
+        site_id = state.db.add_site(
+            url,
+            adapter=adapter,
+            config=payload.get("config") or {},
+            depth=int(payload.get("depth", state.settings.int("default_depth"))),
+            max_pages=int(payload.get("max_pages", state.settings.int("default_max_pages"))),
+            note=str(payload.get("note") or ""),
+        )
+        state.db.event("sites", f"site added: {url}", meta={"site_id": site_id})
+        return {"ok": True, "id": site_id, "adapter": adapter}
+
+    @app.patch("/api/sites/{site_id}")
+    async def patch_site(site_id: int, request: Request):
+        payload = await _json(request)
+        if not state.db.site(site_id):
+            raise HTTPException(status_code=404, detail="site not found")
+        state.db.update_site(site_id, **payload)
+        return {"ok": True}
+
+    @app.delete("/api/sites/{site_id}")
+    def delete_site(site_id: int):
+        state.db.delete_site(site_id)
+        return {"ok": True}
+
+    @app.post("/api/sites/{site_id}/crawl")
+    def crawl_site(site_id: int, wait: bool = False):
+        site = state.db.site(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="site not found")
+        if wait:
+            from .crawler import Crawler
+
+            crawl = Crawler(state.db, state.settings).crawl_site(site)
+            return {"ok": True, "started": False, "result": crawl.__dict__}
+
+        def run() -> None:
+            from .crawler import Crawler
+
+            try:
+                Crawler(state.db, state.settings).crawl_site(site)
+            except Exception as exc:
+                state.db.event("crawl", f"Manual crawl failed: {exc}", level="error")
+
+        threading.Thread(target=run, name="manual-crawl", daemon=True).start()
+        return {"ok": True, "started": True}
+
+    @app.get("/api/adapters")
+    def list_adapters():
+        return {"adapters": sites.keys()}
+
+    # ----------------------------------------------------------------- media
+
+    @app.get("/api/media")
+    def list_media(status: str = "", q: str = "", site_id: int = 0, limit: int = 50, offset: int = 0):
+        rows = state.db.media_list(
+            status=status or None, q=q or None, site_id=site_id or None, limit=limit, offset=offset
+        )
+        host_map = _hosts_map(state.db, [int(row["id"]) for row in rows])
+        for row in rows:
+            row["mirrors"] = {
+                host: bool((host_map.get(int(row["id"]), {}).get(host) or {}).get("url"))
+                for host in hosts.HOSTS
+            }
+            row["local_size_human"] = human(int(row.get("size") or 0))
+        return {"media": rows, "counts": state.db.media_counts(), "total": state.db.media_total()}
+
+    @app.post("/api/media/{media_id}/retry")
+    def retry_media(media_id: int):
+        row = state.db.media(media_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="not found")
+        state.db.set_status(media_id, "pending", "")
+        job = state.db.enqueue("download", media_id, {"reason": "retry"})
+        return {"ok": True, "job": job}
+
+    @app.post("/api/media/{media_id}/mirror")
+    def mirror_media(media_id: int):
+        row = state.db.media(media_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="not found")
+        queued = state.pipeline.queue_uploads(media_id)
+        return {"ok": True, "queued": queued}
+
+    @app.post("/api/media/{media_id}/purge")
+    def purge_media(media_id: int):
+        row = state.db.media(media_id)
+        if not row:
+            raise HTTPException(status_code=404, detail="not found")
+        freed = state.storage.purge_media(row)
+        return {"ok": True, "freed": freed}
+
+    # ----------------------------------------------------------------- queue
+
+    @app.get("/api/queue")
+    def queue():
+        return {
+            "jobs": state.db.job_counts(),
+            "running": state.db.running_jobs(),
+            "pending_media": state.db.media_counts().get("pending", 0),
+        }
+
+    @app.post("/api/queue/clear")
+    async def clear_queue(request: Request):
+        payload = await _json(request)
+        kind = str(payload.get("kind") or "download")
+        removed = state.db.execute(
+            "DELETE FROM jobs WHERE kind = ? AND status = 'queued'", (kind,)
+        ).rowcount
+        state.db.event("queue", f"cleared {removed} queued {kind} jobs")
+        return {"ok": True, "removed": removed}
+
+    # ---------------------------------------------------------------- events
+
+    @app.get("/api/events")
+    def events(limit: int = 100, after_id: int = 0, kind: str = ""):
+        return {"events": state.db.events(limit=limit, after_id=after_id, kind=kind or None)}
+
+    # ----------------------------------------------------------------- hosts
+
+    @app.get("/api/hosts")
+    def list_hosts():
+        specs = {key: spec.__dict__ for key, spec in hosts.HOSTS.items()}
+        host_clients = hosts.clients(state.settings)
+        return {
+            "hosts": specs,
+            "configured": hosts.configured_hosts(state.settings, host_clients),
+            "paused": {h: hosts.pause_until(state.settings, h) for h in hosts.HOSTS},
+        }
+
+    @app.post("/api/hosts/audit")
+    def hosts_audit():
+        return {"audit": hosts.audit(state.db, state.settings)}
+
+    @app.post("/api/hosts/repair")
+    def hosts_repair():
+        return {"queued": hosts.queue_repairs(state.db, state.settings)}
+
+    @app.post("/api/hosts/{host}/resume")
+    def hosts_resume(host: str):
+        hosts.resume_host(state.settings, host)
+        return {"ok": True}
+
+    # -------------------------------------------------------------- pipeline
+
+    @app.post("/api/pipeline/{action}")
+    def pipeline_action(action: str):
+        if action == "start":
+            state.pipeline.start()
+            state.maintenance.start()
+        elif action == "stop":
+            state.pipeline.stop()
+        elif action == "restart":
+            state.pipeline.restart()
+        else:
+            raise HTTPException(status_code=400, detail="unknown action")
+        return {"ok": True, "running": state.pipeline.running}
+
+    # ----------------------------------------------------------------- cloud
+
+    @app.get("/api/cloud/status")
+    def cloud_status():
+        return state.cloud.status()
+
+    @app.post("/api/cloud/bootstrap")
+    async def cloud_bootstrap(request: Request):
+        payload = await _json(request)
+        source = str(payload.get("source") or "supabase").strip().lower()
+        if source not in {"supabase", "turso"}:
+            raise HTTPException(status_code=400, detail="source must be supabase or turso")
+        if not state.cloud.status().get(source, {}).get("ok"):
+            raise HTTPException(status_code=400, detail=f"{source} is not configured")
+        limit = int(payload.get("limit") or 0)
+        try:
+            result = state.cloud.bootstrap(limit=limit, source=source)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        return {"ok": True, **result}
+
+    @app.post("/api/cloud/sync")
+    async def cloud_sync(request: Request):
+        payload = await _json(request)
+        if not state.cloud.configured():
+            raise HTTPException(status_code=400, detail="no cloud backend configured")
+        limit = int(payload.get("limit") or 0) or None
+        try:
+            result = state.cloud.sync(state.db, limit=limit)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        return {"ok": True, **result}
+
+    # ------------------------------------------------------- worker protocol
+
+    def _worker_auth(request: Request) -> None:
+        token = request.headers.get("x-worker-token") or request.query_params.get("token") or ""
+        if not auth_mod.require_worker_token(token, state.worker_token):
+            raise HTTPException(status_code=401, detail="bad worker token")
+
+    @app.post("/api/worker/claim")
+    async def worker_claim(request: Request):
+        _worker_auth(request)
+        payload = await _json(request)
+        node = str(payload.get("node") or "remote")
+        kind = str(payload.get("kind") or "download")
+        job = state.db.claim_job(kind, node)
+        if not job:
+            return {"job": None}
+        media = state.db.media(int(job["media_id"])) if job.get("media_id") else None
+        return {
+            "job": {
+                "id": job["id"],
+                "kind": job["kind"],
+                "lease_id": job["lease_id"],
+                "attempts": job["attempts"],
+                "payload": json.loads(job["payload"] or "{}"),
+            },
+            "media": _worker_media(media) if media else None,
+            "upload": _worker_upload_config(state.settings),
+            "limits": {
+                "max_file_bytes": state.settings.max_file_bytes(),
+                "job_timeout_seconds": 900,
+            },
+        }
+
+    @app.post("/api/worker/heartbeat")
+    async def worker_heartbeat(request: Request):
+        _worker_auth(request)
+        payload = await _json(request)
+        state.db.heartbeat(int(payload["job_id"]), str(payload.get("lease_id") or ""), str(payload.get("phase") or ""))
+        return {"ok": True}
+
+    @app.post("/api/worker/defer")
+    async def worker_defer(request: Request):
+        _worker_auth(request)
+        payload = await _json(request)
+        state.db.job_defer(int(payload["job_id"]), str(payload.get("reason") or "deferred"))
+        return {"ok": True}
+
+    @app.post("/api/worker/fail")
+    async def worker_fail(request: Request):
+        _worker_auth(request)
+        payload = await _json(request)
+        status = state.db.job_fail(
+            int(payload["job_id"]),
+            str(payload.get("error") or "worker failure"),
+            retry=bool(payload.get("retry", True)),
+            max_attempts=state.settings.int("max_download_attempts"),
+        )
+        media_id = payload.get("media_id")
+        if media_id and status == "failed":
+            state.db.set_status(int(media_id), "failed", str(payload.get("error") or "")[:300])
+        return {"ok": True, "status": status}
+
+    @app.post("/api/worker/complete")
+    def worker_complete(
+        request: Request,
+        job_id: int = Form(...),
+        lease_id: str = Form(""),
+        node: str = Form("remote"),
+        file: UploadFile = File(...),
+    ):
+        _worker_auth(request)
+        job = state.db.job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="job not found")
+        media = state.db.media(int(job["media_id"]))
+        if not media:
+            raise HTTPException(status_code=404, detail="media not found")
+        target = state.storage.path_for(media, Path(file.filename or ".mp4").suffix or ".mp4")
+        with open(target, "wb") as handle:
+            shutil.copyfileobj(file.file, handle)
+        size = target.stat().st_size
+        state.db.update_media(
+            int(media["id"]),
+            local_path=str(target),
+            filename=target.name,
+            size=size,
+            bytes_done=size,
+            status="uploading",
+            error="",
+        )
+        results = state.pipeline.upload_to_hosts(int(media["id"]), target)
+        state.db.job_done(job_id, lease_id)
+        state.db.event(
+            "download",
+            f"#{media['id']} downloaded by {node} ({human(size)})",
+            meta={"media_id": media["id"], "node": node},
+        )
+        return {"ok": True, "media_id": media["id"], "size": size, "uploads": results}
+
+    @app.post("/api/worker/remote-complete")
+    async def worker_remote_complete(request: Request):
+        _worker_auth(request)
+        payload = await _json(request)
+        job = state.db.job(int(payload["job_id"]))
+        if not job:
+            raise HTTPException(status_code=404, detail="job not found")
+        media_id = int(job["media_id"])
+        uploads = payload.get("hosts") or {}
+        for host, info in uploads.items():
+            if host not in hosts.HOSTS:
+                continue
+            state.db.set_host(
+                media_id,
+                host,
+                remote_id=str(info.get("remote_id") or ""),
+                url=str(info.get("url") or ""),
+                embed=str(info.get("embed") or ""),
+                page=str(info.get("page") or ""),
+                thumb=str(info.get("thumb") or ""),
+                status="uploaded" if info.get("remote_id") else "failed",
+                error=str(info.get("error") or ""),
+            )
+        state.db.update_media(
+            media_id,
+            size=int(payload.get("size") or 0) or None or 0,
+            duration=float(payload.get("duration") or 0),
+            thumb_url=str(payload.get("thumb") or "") or (state.db.media(media_id) or {}).get("thumb_url", ""),
+            local_path="",
+            status="uploading",
+        )
+        state.pipeline._maybe_purge(media_id)
+        state.db.job_done(int(payload["job_id"]), str(payload.get("lease_id") or ""))
+        state.db.event(
+            "upload",
+            f"#{media_id} completed remotely by {payload.get('node', 'worker')}",
+            meta={"media_id": media_id, "hosts": sorted(uploads)},
+        )
+        return {"ok": True, "media_id": media_id}
+
+    @app.get("/robots.txt")
+    def robots():
+        return Response("User-agent: *\nDisallow: /\n", media_type="text/plain")
+
+    return app
+
+
+# ------------------------------------------------------------------ helpers
+
+
+async def _json(request: Request) -> dict[str, Any]:
+    try:
+        payload = await request.json()
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _hosts_map(db: Db, ids: list[int]) -> dict[int, dict[str, dict[str, Any]]]:
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    rows = db.query(
+        f"SELECT * FROM media_hosts WHERE media_id IN ({placeholders})", tuple(ids)
+    )
+    out: dict[int, dict[str, dict[str, Any]]] = {}
+    for row in rows:
+        out.setdefault(int(row["media_id"]), {})[row["host"]] = row
+    return out
+
+
+def _public_item(media: dict[str, Any], host_rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    page_host = urlparse(str(media.get("page_url") or "")).hostname or str(media.get("source") or "")
+    media_id = int(media["id"])
+    tags = [tag.strip() for tag in str(media.get("tags") or "").split(",") if tag.strip()]
+    item: dict[str, Any] = {
+        "id": media_id,
+        "title": media.get("title") or "",
+        "tags": tags,
+        "filename": media.get("filename") or "",
+        "source": page_host,
+        "site": page_host,
+        "page_url": media.get("page_url") or "",
+        "size": int(media.get("size") or 0),
+        "duration": int(float(media.get("duration") or 0)),
+        "views": int(media.get("views") or 0),
+        "created_at": media.get("created_at") or "",
+        "thumb": f"/api/public/thumb/{media_id}" if media.get("thumb_url") else "",
+        "thumb_splash": bool(media.get("thumb_splash")),
+        "hd1_embed": "",
+        "hd1_open": "",
+        "hd2_embed": "",
+        "hd2_open": "",
+        "hd2_stream": "",
+        "hd2_type": "",
+        "hd3_embed": "",
+        "hd3_open": "",
+        "hd3_stream": "",
+        "hd3_type": "",
+        "hd4_embed": "",
+        "hd4_open": "",
+        "backup_embed": "",
+        "backup_open": "",
+        "backup_stream": "",
+        "backup_type": "",
+    }
+    if (host_rows.get("doodstream") or {}).get("url"):
+        item["hd1_embed"] = f"/api/public/embed/{media_id}/1"
+        item["hd1_open"] = f"/api/public/embed/{media_id}/1"
+    if (host_rows.get("streamtape") or {}).get("url"):
+        item["hd2_embed"] = f"/api/public/embed/{media_id}/2"
+        item["hd2_open"] = f"/api/public/embed/{media_id}/2"
+        if media.get("url"):
+            item["hd2_stream"] = f"/api/public/stream/{media_id}"
+            item["hd2_type"] = "hls"
+    upvid = host_rows.get("upvid") or {}
+    if upvid.get("url"):
+        item["hd3_embed"] = f"/api/public/embed/{media_id}/4"
+        item["hd3_open"] = f"/api/public/embed/{media_id}/4"
+        item["backup_embed"] = item["hd3_embed"]
+        item["backup_open"] = item["hd3_open"]
+        item["hd3_stream"] = f"/api/public/upvid/{media_id}"
+        item["hd3_type"] = "video"
+        item["backup_stream"] = item["hd3_stream"]
+        item["backup_type"] = "video"
+    if (host_rows.get("vidmoly") or {}).get("embed") or (host_rows.get("vidmoly") or {}).get("url"):
+        item["hd4_embed"] = f"/api/public/embed/{media_id}/3"
+        item["hd4_open"] = f"/api/public/embed/{media_id}/3"
+    return item
+
+
+def _worker_media(media: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(media["id"]),
+        "page_url": media.get("page_url") or "",
+        "url": media.get("url") or "",
+        "title": media.get("title") or "",
+        "size": int(media.get("size") or 0),
+        "duration": float(media.get("duration") or 0),
+    }
+
+
+def _worker_upload_config(settings: Settings) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for host in hosts.configured_hosts(settings):
+        if hosts.is_paused(settings, host):
+            continue
+        client = hosts.clients(settings)[host]
+        out[host] = {
+            "api": getattr(client, "api", lambda: "")(),
+            "domain": getattr(client, "domain", lambda: "")(),
+            "login": getattr(client, "login", lambda: "")(),
+            "key": getattr(client, "key", lambda: "")(),
+        }
+    return out
+
+
+def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:
+    pipeline = state.pipeline.status()
+    coverage = state.db.catalogue_coverage()
+    media = state.db.media_counts()
+    media["total"] = state.db.media_total()
+    jobs = state.db.job_counts()
+    storage = pipeline["storage"]
+    payload: dict[str, Any] = {
+        "source": "control" if pipeline["running"] else "local",
+        "updated_at": utcnow(),
+        "version": "catalogue-2",
+        "pipeline": {
+            "running": pipeline["running"],
+            "storage_ok": storage["used_bytes"] <= storage["budget_bytes"],
+            "upload_blocked": "" if hosts.configured_hosts(state.settings) else "no hoster configured",
+            "tor": {"enabled": state.settings.bool("clearnet_via_tor"), "socks_open": False, "bootstrap": 0},
+            "storage": storage,
+            "queue": jobs,
+            "workers": pipeline["workers"],
+            "mode": "control",
+        },
+        "media": media,
+        "remote": {
+            "total": coverage["total"],
+            "hd1": coverage["hd1"],
+            "hd2": coverage["hd2"],
+            "hd3": coverage["hd3"],
+            "hd4": coverage["hd4"],
+            "backup": coverage["backup"],
+        },
+        "views": {"zero": 0, "views": 0},
+        "queues": {
+            kind: {
+                "queued": jobs.get(kind, {}).get("queued", 0),
+                "running": jobs.get(kind, {}).get("running", 0),
+                "done": jobs.get(kind, {}).get("done", 0),
+                "failed": jobs.get(kind, {}).get("failed", 0),
+            }
+            for kind in ("download", "upload", "crawl", "monitor")
+        },
+        "nodes": [
+            {
+                "node": job.get("node") or "",
+                "running": 1,
+                "downloading": int(job.get("kind") == "download"),
+                "uploading": int(job.get("kind") == "upload"),
+                "phase": job.get("phase") or "",
+            }
+            for job in state.db.running_jobs()
+        ],
+        "sites": {
+            "total": len(state.db.sites()),
+            "running": 0,
+            "paused": len([s for s in state.db.sites() if not s.get("enabled")]),
+        },
+        "targets": {
+            key: bool(client.configured())
+            for key, client in hosts.clients(state.settings).items()
+        },
+    }
+    if public:
+        payload["media"] = {
+            "pending": media.get("pending", 0),
+            "failed": media.get("failed", 0),
+            "uploaded": media.get("uploaded", 0),
+            "purged": media.get("purged", 0),
+            "total": coverage["total"],
+        }
+    return payload

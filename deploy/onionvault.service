@@ -1,0 +1,19 @@
+[Unit]
+Description=OnionVault control plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/onionvault
+Environment=OV_HOME=/root/onionvault/.runtime/ov
+Environment=OV_PORT=12000
+Environment=OV_AUTOSTART_PIPELINE=1
+ExecStart=/root/onionvault/.venv/bin/python -m onionvault --port 12000
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

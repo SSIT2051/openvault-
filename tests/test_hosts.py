@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import pytest
+
+from onionvault import hosts
+from onionvault.hosts.base import HostError
+
+from .helpers import MP4_BYTES, MockHTTP, hoster_settings
+
+
+@pytest.fixture()
+def mock():
+    server = MockHTTP()
+    yield server
+    server.close()
+
+
+@pytest.fixture()
+def configured(state, mock):
+    state.settings.set_many(hoster_settings(mock))
+    return state
+
+
+def _video(tmp_path):
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(MP4_BYTES)
+    return path
+
+
+def test_doodstream_upload_list_delete(configured, mock, tmp_path):
+    client = hosts.clients(configured.settings)["doodstream"]
+    assert client.configured()
+
+    result = client.upload(_video(tmp_path), title="clip")
+    assert result.remote_id == "dood1"
+    assert result.url == "https://dood.example/e/dood1"
+    assert "dood1" in [row["remote_id"] for row in client.list_files()]
+    assert client.delete("dood1") is True
+    assert client.probe()["ok"] is True
+    assert mock.state["files"]["doodstream"]["dood1"] > 0
+
+
+def test_streamtape_upload_and_direct_link(configured, mock, tmp_path):
+    client = hosts.clients(configured.settings)["streamtape"]
+    result = client.upload(_video(tmp_path))
+    assert result.remote_id == "st1"
+    assert result.embed == "https://streamtape.example/e/st1"
+
+    direct = client.source_url({"page_url": "https://site/v/1"}, {"remote_id": "st1"})
+    assert direct == f"{mock.url}/media/restored.mp4"
+    assert client.probe()["ok"] is True
+
+
+def test_xfilesharing_hosts_use_their_own_embed_templates(configured, mock, tmp_path):
+    clients = hosts.clients(configured.settings)
+    vidmoly = clients["vidmoly"].upload(_video(tmp_path))
+    upvid = clients["upvid"].upload(_video(tmp_path))
+    assert vidmoly.embed == "https://vidmoly.example/embed-vi1.html"
+    assert upvid.embed == "https://upvid.example/e/up1"
+    assert clients["vidmoly"].probe()["ok"] is True
+    assert clients["upvid"].probe()["ok"] is True
+
+
+def test_unconfigured_hosts_refuse_to_upload(state, tmp_path):
+    client = hosts.clients(state.settings)["doodstream"]
+    assert client.configured() is False
+    assert client.probe() == {"configured": False, "ok": False, "detail": "no api key"}
+    with pytest.raises(HostError):
+        client.upload(_video(tmp_path))
+    assert hosts.configured_hosts(state.settings) == []
+
+
+def test_rate_limit_pauses_the_host(configured, mock, tmp_path):
+    mock.route("GET", "/dood/file/list", lambda req: (429, {"error": "slow down"}, {}))
+    client = hosts.clients(configured.settings)["doodstream"]
+    with pytest.raises(HostError) as excinfo:
+        client.list_files()
+    assert excinfo.value.rate_limited is True
+
+    hosts.note_failure(configured.settings, "doodstream", excinfo.value)
+    assert hosts.is_paused(configured.settings, "doodstream") is True
+    hosts.resume_host(configured.settings, "doodstream")
+    assert hosts.is_paused(configured.settings, "doodstream") is False
+
+
+def test_upload_order_prefers_primary(configured):
+    assert hosts.upload_order(configured.settings)[0] == "doodstream"
+    targets = hosts.upload_targets(configured.settings, only=["upvid", "doodstream"])
+    assert targets == ["doodstream", "upvid"]
+
+
+def test_audit_reports_db_and_remote_state(configured, mock):
+    media_id = configured.db.add_media("https://site/v/1")
+    configured.db.set_host(media_id, "doodstream", remote_id="dood1", url="https://dood.example/e/dood1")
+    configured.db.set_status(media_id, "uploaded")
+
+    audit = hosts.audit(configured.db, configured.settings)
+    assert audit["doodstream"]["ok"] is True
+    assert audit["doodstream"]["db_rows"] == 1
+    assert audit["streamtape"]["missing_rows"] == 1
+    assert audit["upvid"]["configured"] is True
+
+
+def test_queue_repairs_queues_missing_mirrors(configured, tmp_path):
+    media_id = configured.db.add_media("https://site/v/1")
+    configured.db.set_host(media_id, "doodstream", remote_id="dood1", url="https://dood.example/e/dood1")
+    configured.db.set_status(media_id, "uploaded")
+
+    queued = hosts.queue_repairs(configured.db, configured.settings)
+    assert set(queued) == {"doodstream", "streamtape", "vidmoly", "upvid"}
+    # doodstream already mirrors this row, the other hosts need a re-download
+    assert queued["doodstream"] == 0
+    assert queued["streamtape"] == 1
+    kinds = configured.db.job_counts()
+    assert kinds["download"]["queued"] == 3
+
+    # a local file turns repairs into upload jobs
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(MP4_BYTES)
+    configured.db.update_media(media_id, local_path=str(path))
+    configured.db.execute("DELETE FROM jobs")
+    queued = hosts.queue_repairs(configured.db, configured.settings)
+    assert queued["streamtape"] == 1
+    assert configured.db.job_counts()["upload"]["queued"] == 3
+
+
+def test_paused_host_is_skipped_by_repairs(configured):
+    media_id = configured.db.add_media("https://site/v/1")
+    configured.db.set_host(media_id, "doodstream", remote_id="dood1", url="https://dood.example/e/dood1")
+    configured.db.set_status(media_id, "uploaded")
+    hosts.pause_host(configured.settings, "streamtape", minutes=5)
+    queued = hosts.queue_repairs(configured.db, configured.settings)
+    assert "streamtape" not in queued

@@ -1,0 +1,207 @@
+"""Runtime settings: defaults, typed access, and filesystem layout."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+GB = 1024 ** 3
+
+DEFAULTS: dict[str, Any] = {
+    # general
+    "site_name": "OnionVault",
+    "user_agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
+    ),
+    "http_timeout": 30,
+    "proxy": "",
+    "clearnet_via_tor": False,
+    "tor_socks": "socks5://127.0.0.1:9050",
+    "crawl_delay_seconds": 0.5,
+    # storage
+    "storage_budget_gb": 11.0,
+    "min_free_gb": 1.0,
+    "max_file_gb": 10.0,
+    "delete_after_upload": True,
+    # workers
+    "local_workers_enabled": True,
+    "autostart_pipeline": True,
+    "crawl_workers": 2,
+    "download_workers": 3,
+    "upload_workers": 2,
+    "monitor_workers": 1,
+    "sequential_mode": False,
+    "max_download_queue": 1000,
+    "max_download_attempts": 3,
+    "job_lease_seconds": 300,
+    "remote_download_limit": 4,
+    "maintenance_interval_seconds": 60,
+    # crawl defaults for new sites
+    "default_depth": -1,
+    "default_max_pages": 0,
+    # hosters
+    "primary_host": "doodstream",
+    "doodstream_key": "",
+    "doodstream_api": "https://doodapi.co",
+    "doodstream_folder_id": "",
+    "doodstream_domain": "dood.watch",
+    "streamtape_login": "",
+    "streamtape_key": "",
+    "streamtape_api": "https://api.streamtape.com",
+    "streamtape_domain": "streamtape.com",
+    "vidmoly_key": "",
+    "vidmoly_api": "https://vidmoly.to/api",
+    "vidmoly_embed": "https://vidmoly.to/embed-{code}.html",
+    "upvid_key": "",
+    "upvid_user": "",
+    "upvid_pass": "",
+    "upvid_api": "https://upvid.pro/api",
+    "upvid_domain": "upvid.pro",
+    "host_backfill_limit": 20,
+    "host_repair_limit": 50,
+    "host_rate_limit_pause_minutes": 30,
+    "auto_repair_minutes": 10,
+    # cloud mirrors
+    "supabase_url": "",
+    "supabase_key": "",
+    "supabase_table": "onionvault_media",
+    "supabase_project": "",
+    "supabase_mgmt_token": "",
+    "supabase_mgmt_url": "https://api.supabase.com",
+    "turso_url": "",
+    "turso_token": "",
+    "sync_interval_minutes": 15,
+    "sync_batch": 200,
+    # auth
+    "auth_username": "admin",
+    "auth_password_hash": "",
+    "auth_secret": "",
+    "session_hours": 168,
+}
+
+SECRET_KEYS = frozenset(
+    {
+        "doodstream_key",
+        "streamtape_key",
+        "streamtape_login",
+        "vidmoly_key",
+        "upvid_key",
+        "upvid_pass",
+        "supabase_key",
+        "supabase_mgmt_token",
+        "turso_token",
+        "auth_password_hash",
+        "auth_secret",
+    }
+)
+
+
+def home_dir() -> Path:
+    return Path(os.environ.get("OV_HOME", ".runtime/ov")).expanduser().resolve()
+
+
+def db_path(home: Path | None = None) -> Path:
+    return (home or home_dir()) / "ov.db"
+
+
+def media_dir(home: Path | None = None) -> Path:
+    return (home or home_dir()) / "media"
+
+
+def ensure_dirs(home: Path | None = None) -> Path:
+    root = home or home_dir()
+    for sub in ("", "media", "logs"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def as_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def as_float(value: Any, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+class Settings:
+    """Typed view over the settings table: stored rows win, defaults fill gaps."""
+
+    def __init__(self, db):
+        self.db = db
+
+    def all(self) -> dict[str, Any]:
+        merged = dict(DEFAULTS)
+        merged.update(self.db.setting_rows())
+        return merged
+
+    def public(self) -> dict[str, Any]:
+        out = self.all()
+        for key in SECRET_KEYS:
+            out[key] = "***" if out.get(key) else ""
+        return out
+
+    def get(self, key: str, default: Any = None) -> Any:
+        # OV_<KEY> wins so deploy scripts and tests can pin behaviour.
+        env_key = f"OV_{key.upper()}"
+        if env_key in os.environ:
+            return os.environ[env_key]
+        value = self.db.setting_raw(key)
+        if value is not None:
+            return value
+        if key in DEFAULTS:
+            return DEFAULTS[key]
+        return default
+
+    def bool(self, key: str) -> bool:
+        return as_bool(self.get(key, DEFAULTS.get(key, False)))
+
+    def int(self, key: str) -> int:
+        return as_int(self.get(key, DEFAULTS.get(key, 0)))
+
+    def float(self, key: str) -> float:
+        return as_float(self.get(key, DEFAULTS.get(key, 0.0)))
+
+    def str(self, key: str) -> str:
+        value = self.get(key, DEFAULTS.get(key, ""))
+        return "" if value is None else str(value)
+
+    def set(self, key: str, value: Any) -> None:
+        self.db.set_setting(key, value)
+
+    def set_many(self, values: dict[str, Any]) -> None:
+        self.db.set_settings(values)
+
+    def budget_bytes(self) -> int:
+        return int(self.float("storage_budget_gb") * GB)
+
+    def max_file_bytes(self) -> int:
+        return int(self.float("max_file_gb") * GB)
+
+    def min_free_bytes(self) -> int:
+        return int(self.float("min_free_gb") * GB)
+
+    def proxy_url(self) -> str:
+        if self.bool("clearnet_via_tor"):
+            return self.str("tor_socks")
+        return self.str("proxy")
+
+
+def dumps(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)

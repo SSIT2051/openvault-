@@ -1,0 +1,441 @@
+"""Pipeline: local worker threads and the job protocol shared with remote workers."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from . import hosts
+from .config import Settings
+from .crawler import Crawler, CrawlResult
+from .db import Db, utcnow
+from .download import DownloadCancelled, Downloader, DownloadError
+from .storage import human
+
+NODE_LOCAL = "sandbox"
+
+
+class Pipeline:
+    def __init__(
+        self,
+        db: Db,
+        settings: Settings,
+        storage,
+        media_dir: str | Path,
+        *,
+        stop_event: threading.Event | None = None,
+    ):
+        self.db = db
+        self.settings = settings
+        self.storage = storage
+        self.media_dir = Path(media_dir)
+        self.stop_event = stop_event or threading.Event()
+        self.downloader = Downloader(db, settings, self.media_dir)
+        self.crawler = Crawler(db, settings, stop_event=self.stop_event)
+        self._threads: list[threading.Thread] = []
+        self._crawl_lock = threading.Lock()
+        self._host_probe_lock = threading.Lock()
+        self._last_probe: dict[str, Any] = {}
+        self._last_probe_at = 0.0
+        self.started_at = ""
+
+    # ------------------------------------------------------------- lifecycle
+
+    @property
+    def running(self) -> bool:
+        return any(t.is_alive() for t in self._threads)
+
+    def worker_counts(self) -> dict[str, int]:
+        alive: dict[str, int] = {}
+        for thread in self._threads:
+            if not thread.is_alive():
+                continue
+            kind = thread.name.split("-")[0]
+            alive[kind] = alive.get(kind, 0) + 1
+        return alive
+
+    def start(self) -> None:
+        self.stop_event.clear()
+        self.started_at = utcnow()
+        counts = self._desired_counts()
+        for kind, count in counts.items():
+            target = {
+                "crawl": self._crawl_loop,
+                "download": self._download_loop,
+                "upload": self._upload_loop,
+                "monitor": self._monitor_loop,
+            }[kind]
+            for index in range(count):
+                thread = threading.Thread(
+                    target=target, name=f"{kind}-{index + 1}", daemon=True
+                )
+                thread.start()
+                self._threads.append(thread)
+        self.db.event("pipeline", f"Pipeline started: {counts}", meta=counts)
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        for thread in self._threads:
+            thread.join(timeout=3)
+        self._threads = [t for t in self._threads if t.is_alive()]
+        self.db.event("pipeline", "Pipeline stopped")
+
+    def restart(self) -> None:
+        self.stop()
+        self.start()
+
+    def _desired_counts(self) -> dict[str, int]:
+        if not self.settings.bool("local_workers_enabled"):
+            return {"crawl": 0, "download": 0, "upload": 0, "monitor": 1}
+        if self.settings.bool("sequential_mode"):
+            return {"crawl": 1, "download": 1, "upload": 1, "monitor": 1}
+        return {
+            "crawl": self.settings.int("crawl_workers"),
+            "download": self.settings.int("download_workers"),
+            "upload": self.settings.int("upload_workers"),
+            "monitor": max(1, self.settings.int("monitor_workers")),
+        }
+
+    # ----------------------------------------------------------------- loops
+
+    def _download_loop(self) -> None:
+        while not self.stop_event.is_set():
+            job = self.db.claim_job("download", NODE_LOCAL)
+            if not job:
+                self.stop_event.wait(2.0)
+                continue
+            try:
+                self.run_download_job(job)
+            except Exception as exc:  # a worker must never die on one bad job
+                self.db.job_fail(
+                    int(job["id"]),
+                    f"worker error: {exc}",
+                    max_attempts=self.settings.int("max_download_attempts"),
+                )
+                self.db.event("download", f"Job {job['id']} crashed: {exc}", level="error")
+
+    def _upload_loop(self) -> None:
+        while not self.stop_event.is_set():
+            job = self.db.claim_job("upload", NODE_LOCAL)
+            if not job:
+                self.stop_event.wait(2.0)
+                continue
+            try:
+                self.run_upload_job(job)
+            except Exception as exc:
+                self.db.job_fail(int(job["id"]), f"worker error: {exc}", retry=False)
+                self.db.event("upload", f"Job {job['id']} crashed: {exc}", level="error")
+
+    def _crawl_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                result = self.crawl_once()
+            except Exception as exc:
+                self.db.event("crawl", f"Crawl loop error: {exc}", level="error")
+                result = None
+            self.stop_event.wait(5.0 if result else 20.0)
+
+    def _monitor_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self.monitor_tick()
+            except Exception as exc:
+                self.db.event("monitor", f"Monitor error: {exc}", level="warn")
+            self.stop_event.wait(max(10, self.settings.int("maintenance_interval_seconds")))
+
+    # ------------------------------------------------------------------ jobs
+
+    def run_download_job(
+        self, job: dict[str, Any], *, progress: Callable[[dict], None] | None = None
+    ) -> str:
+        job_id = int(job["id"])
+        media = self.db.media(int(job["media_id"])) if job.get("media_id") else None
+        if not media:
+            self.db.job_done(job_id)
+            return "missing"
+
+        payload = _payload(job)
+        media_id = int(media["id"])
+        self.db.set_status(media_id, "downloading", "")
+        self.db.heartbeat(job_id, job.get("lease_id", ""), "download")
+
+        size_hint = int(media.get("size") or 0)
+        admitted, reason = self.storage.can_admit(size_hint)
+        if not admitted:
+            freed = self.storage.evict_to_fit(size_hint or self.settings.max_file_bytes())
+            admitted, reason = self.storage.can_admit(size_hint)
+            if not admitted:
+                self.db.job_defer(job_id, reason)
+                self.db.set_status(media_id, "downloaded" if media.get("local_path") else "pending", reason)
+                return "deferred"
+
+        def on_progress(info: dict[str, Any]) -> None:
+            self.db.heartbeat(job_id, job.get("lease_id", ""), info.get("status", "download"))
+            if info.get("downloaded_bytes"):
+                self.db.update_media(media_id, bytes_done=int(info["downloaded_bytes"]))
+            if progress:
+                progress(info)
+
+        try:
+            result = self.downloader.download(
+                media, progress=on_progress, should_stop=self.stop_event.is_set
+            )
+        except DownloadCancelled as exc:
+            self.db.job_defer(job_id, str(exc))
+            self.db.set_status(media_id, "pending", str(exc))
+            return "cancelled"
+        except DownloadError as exc:
+            attempts = int(job.get("attempts") or 1)
+            max_attempts = self.settings.int("max_download_attempts")
+            status = self.db.job_fail(job_id, str(exc), retry=attempts < max_attempts, max_attempts=max_attempts)
+            if status == "failed":
+                self.db.set_status(media_id, "failed", str(exc))
+                self.db.event("download", f"#{media_id} failed: {exc}", level="error", meta={"media_id": media_id})
+            return status
+
+        if self.storage.used_bytes() > self.settings.budget_bytes():
+            freed = self.storage.purge(str(result.path))
+            self.db.update_media(media_id, local_path="", filename="", status="pending", error="storage budget")
+            self.db.job_defer(job_id, "storage budget reached")
+            self.db.event(
+                "storage",
+                f"#{media_id} discarded, budget reached ({human(freed)} freed)",
+                level="warn",
+                meta={"media_id": media_id, "bytes": freed},
+            )
+            return "deferred"
+
+        filename = Path(result.path).name
+        self.db.update_media(
+            media_id,
+            local_path=str(result.path),
+            filename=filename,
+            size=int(result.size),
+            bytes_done=int(result.size),
+            duration=float(result.duration or media.get("duration") or 0),
+            title=(result.title or media.get("title") or "")[:300],
+            thumb_url=result.thumb or media.get("thumb_url") or "",
+            url=(result.referer and media.get("url")) or media.get("url") or "",
+            status="uploading",
+            error="",
+        )
+        self.db.event(
+            "download",
+            f"#{media_id} downloaded {human(result.size)} via {result.method}",
+            meta={"media_id": media_id, "size": result.size, "method": result.method},
+        )
+        self.queue_uploads(media_id, only=[payload["host"]] if payload.get("host") else None)
+        self.db.job_done(job_id)
+        self._maybe_purge(media_id)
+        return "done"
+
+    def run_upload_job(self, job: dict[str, Any]) -> str:
+        job_id = int(job["id"])
+        payload = _payload(job)
+        host = payload.get("host") or ""
+        media = self.db.media(int(job["media_id"])) if job.get("media_id") else None
+        if not media or not host:
+            self.db.job_done(job_id)
+            return "missing"
+
+        client = hosts.clients(self.settings).get(host)
+        if client is None or not client.configured():
+            self.db.job_fail(job_id, f"{host} not configured", retry=False)
+            return "skipped"
+        if hosts.is_paused(self.settings, host):
+            self.db.job_defer(job_id, f"{host} paused")
+            return "deferred"
+
+        media_id = int(media["id"])
+        path = media.get("local_path") or ""
+        if not path or not Path(path).exists():
+            self.db.job_fail(job_id, "local file missing", retry=False)
+            self.db.event("upload", f"#{media_id}: local file missing for {host}", level="warn")
+            self.db.set_host(media_id, host, status="failed", error="local file missing")
+            return "failed"
+
+        self.db.heartbeat(job_id, job.get("lease_id", ""), "upload")
+        try:
+            result = client.upload(
+                path,
+                title=media.get("title") or "",
+                progress=lambda sent, total: self.db.heartbeat(
+                    job_id, job.get("lease_id", ""), "upload"
+                ),
+            )
+        except Exception as exc:
+            hosts.note_failure(self.settings, host, exc)
+            self.db.set_host(media_id, host, status="failed", error=str(exc))
+            status = self.db.job_fail(job_id, str(exc))
+            self.db.event("upload", f"#{media_id} -> {host} failed: {exc}", level="warn", meta={"media_id": media_id})
+            if status == "failed":
+                self.db.set_status(media_id, "downloaded", str(exc))
+            return status
+
+        self._record_upload(media_id, host, result)
+        self.db.job_done(job_id)
+        self._maybe_purge(media_id)
+        return "done"
+
+    def queue_uploads(self, media_id: int, *, only: list[str] | None = None) -> list[str]:
+        targets = hosts.upload_targets(self.settings, only=only)
+        existing = self.db.hosts_for(media_id)
+        queued: list[str] = []
+        for host in targets:
+            row = existing.get(host)
+            if row and row.get("status") == "uploaded":
+                continue
+            if self.db.enqueue("upload", media_id, {"host": host}):
+                queued.append(host)
+        if not targets:
+            self.db.update_media(
+                media_id, status="downloaded", error="no hoster configured"
+            )
+        return queued
+
+    def upload_to_hosts(self, media_id: int, path: str | Path, *, only: list[str] | None = None) -> dict[str, str]:
+        """Upload one local file now (used by the remote-worker completion path)."""
+        out: dict[str, str] = {}
+        for host in hosts.upload_targets(self.settings, only=only):
+            client = hosts.clients(self.settings)[host]
+            if hosts.is_paused(self.settings, host):
+                out[host] = "paused"
+                continue
+            try:
+                result = client.upload(path, title="")
+            except Exception as exc:
+                hosts.note_failure(self.settings, host, exc)
+                self.db.set_host(media_id, host, status="failed", error=str(exc))
+                out[host] = f"failed: {exc}"
+                continue
+            self._record_upload(media_id, host, result)
+            out[host] = "ok"
+        self._maybe_purge(media_id)
+        return out
+
+    def _record_upload(self, media_id: int, host: str, result) -> None:
+        self.db.set_host(
+            media_id,
+            host,
+            remote_id=result.remote_id,
+            url=result.url,
+            embed=result.embed,
+            page=result.page,
+            thumb=result.thumb,
+            status="uploaded",
+            error="",
+        )
+        self.db.event(
+            "upload",
+            f"#{media_id} -> {host} {result.remote_id}",
+            meta={"media_id": media_id, "host": host, "remote_id": result.remote_id},
+        )
+
+    def media_mirror_state(self, media_id: int) -> tuple[bool, dict[str, Any]]:
+        targets = hosts.upload_targets(self.settings)
+        rows = self.db.hosts_for(media_id)
+        complete = bool(targets) and all(
+            rows.get(host, {}).get("status") == "uploaded" for host in targets
+        )
+        return complete, rows
+
+    def _maybe_purge(self, media_id: int) -> None:
+        complete, rows = self.media_mirror_state(media_id)
+        if complete:
+            self.db.update_media(media_id, status="uploaded", error="")
+            media = self.db.media(media_id)
+            if media and self.settings.bool("delete_after_upload") and media.get("local_path"):
+                freed = self.storage.purge_media(media)
+                self.db.event(
+                    "purge",
+                    f"#{media_id} purged after upload ({human(freed)})",
+                    meta={"media_id": media_id, "bytes": freed},
+                )
+        else:
+            self.db.update_media(media_id, status="uploading")
+
+    # ----------------------------------------------------------------- crawl
+
+    def crawl_once(self) -> CrawlResult | None:
+        if not self._crawl_lock.acquire(blocking=False):
+            return None
+        try:
+            sites = self.db.sites(enabled_only=True)
+            if not sites:
+                return None
+            site = min(sites, key=lambda row: (row.get("last_crawl_at") or "", row["id"]))
+            return self.crawler.crawl_site(site)
+        finally:
+            self._crawl_lock.release()
+
+    # --------------------------------------------------------------- monitor
+
+    def monitor_tick(self) -> dict[str, Any]:
+        interval = max(60, self.settings.int("auto_repair_minutes") * 60)
+        if time.time() - self._last_probe_at < interval:
+            return self._last_probe
+        if not self._host_probe_lock.acquire(blocking=False):
+            return self._last_probe
+        try:
+            host_clients = hosts.clients(self.settings)
+            for key, client in host_clients.items():
+                if not client.configured():
+                    continue
+                try:
+                    probe = client.probe()
+                except Exception as exc:
+                    probe = {"ok": False, "detail": str(exc)}
+                previous = self._last_probe.get(key, {})
+                if previous.get("ok") != probe.get("ok"):
+                    self.db.event(
+                        "host",
+                        f"{hosts.HOSTS[key].label}: {'ok' if probe.get('ok') else 'problem'} "
+                        f"({probe.get('detail', '')})",
+                        level="info" if probe.get("ok") else "warn",
+                        meta={"host": key},
+                    )
+                self._last_probe[key] = probe
+            self._last_probe_at = time.time()
+            return self._last_probe
+        finally:
+            self._host_probe_lock.release()
+
+    # ---------------------------------------------------------------- status
+
+    def status(self) -> dict[str, Any]:
+        counts = self.db.media_counts()
+        return {
+            "running": self.running,
+            "started_at": self.started_at,
+            "workers": self.worker_counts(),
+            "local_workers_enabled": self.settings.bool("local_workers_enabled"),
+            "sequential_mode": self.settings.bool("sequential_mode"),
+            "storage": self.storage.overview(),
+            "media": counts,
+            "queues": self.db.job_counts(),
+            "hosts": {
+                key: {
+                    "configured": client.configured(),
+                    "paused": hosts.is_paused(self.settings, key),
+                }
+                for key, client in hosts.clients(self.settings).items()
+            },
+        }
+
+
+def _payload(job: dict[str, Any]) -> dict[str, Any]:
+    raw = job.get("payload") or "{}"
+    if isinstance(raw, dict):
+        return raw
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+
+
+def now_stamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")

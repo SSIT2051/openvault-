@@ -1,0 +1,798 @@
+"""SQLite storage: schema, settings, sites, media, per-host mirrors, jobs, events."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+MEDIA_STATUSES = (
+    "pending",
+    "queued",
+    "downloading",
+    "downloaded",
+    "uploading",
+    "uploaded",
+    "failed",
+    "purged",
+)
+
+JOB_KINDS = ("crawl", "download", "upload", "monitor")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    url TEXT NOT NULL UNIQUE,
+    adapter TEXT NOT NULL DEFAULT 'generic',
+    config TEXT NOT NULL DEFAULT '{}',
+    depth INTEGER NOT NULL DEFAULT -1,
+    max_pages INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    note TEXT NOT NULL DEFAULT '',
+    last_crawl_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id INTEGER,
+    page_url TEXT NOT NULL UNIQUE,
+    url TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    filename TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'stream',
+    size INTEGER NOT NULL DEFAULT 0,
+    duration REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    thumb_url TEXT NOT NULL DEFAULT '',
+    thumb_splash INTEGER NOT NULL DEFAULT 0,
+    content_type TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    local_path TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT '',
+    uploader TEXT NOT NULL DEFAULT '',
+    views INTEGER NOT NULL DEFAULT 0,
+    remote_views INTEGER NOT NULL DEFAULT 0,
+    bytes_done INTEGER NOT NULL DEFAULT 0,
+    raw TEXT NOT NULL DEFAULT '',
+    synced_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS media_hosts (
+    media_id INTEGER NOT NULL,
+    host TEXT NOT NULL,
+    remote_id TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    embed TEXT NOT NULL DEFAULT '',
+    page TEXT NOT NULL DEFAULT '',
+    thumb TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'uploaded',
+    error TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (media_id, host)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    media_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'queued',
+    node TEXT NOT NULL DEFAULT '',
+    lease_id TEXT NOT NULL DEFAULT '',
+    phase TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    reserved_bytes INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    heartbeat_at TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    level TEXT NOT NULL DEFAULT 'info',
+    kind TEXT NOT NULL DEFAULT '',
+    message TEXT NOT NULL DEFAULT '',
+    meta TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_jobs_kind_status ON jobs(kind, status);
+CREATE INDEX IF NOT EXISTS idx_jobs_media ON jobs(media_id);
+CREATE INDEX IF NOT EXISTS idx_media_status ON media(status);
+CREATE INDEX IF NOT EXISTS idx_media_site ON media(site_id);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+"""
+
+
+def utcnow() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Db:
+    """Thread-local SQLite access. One connection per thread, WAL enabled."""
+
+    def __init__(self, path: str | Path):
+        self.path = str(path)
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+        self._write_lock = threading.Lock()
+        self.init_schema()
+
+    # ------------------------------------------------------------------ core
+
+    def conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = sqlite3.connect(self.path, timeout=30, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            self._local.conn = conn
+        return conn
+
+    def init_schema(self) -> None:
+        with self._write_lock:
+            self.conn().executescript(SCHEMA)
+
+    def close(self) -> None:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            conn.close()
+            self._local.conn = None
+
+    def execute(self, sql: str, args: Iterable[Any] = ()) -> sqlite3.Cursor:
+        return self.conn().execute(sql, tuple(args))
+
+    def query(self, sql: str, args: Iterable[Any] = ()) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.conn().execute(sql, tuple(args)).fetchall()]
+
+    def one(self, sql: str, args: Iterable[Any] = ()) -> dict[str, Any] | None:
+        row = self.conn().execute(sql, tuple(args)).fetchone()
+        return dict(row) if row else None
+
+    def scalar(self, sql: str, args: Iterable[Any] = (), default: Any = None) -> Any:
+        row = self.conn().execute(sql, tuple(args)).fetchone()
+        if row is None or row[0] is None:
+            return default
+        return row[0]
+
+    # -------------------------------------------------------------- settings
+
+    def setting_rows(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for row in self.query("SELECT key, value FROM settings"):
+            try:
+                out[row["key"]] = json.loads(row["value"])
+            except json.JSONDecodeError:
+                out[row["key"]] = row["value"]
+        return out
+
+    def setting_raw(self, key: str) -> Any:
+        row = self.one("SELECT value FROM settings WHERE key = ?", (key,))
+        if not row:
+            return None
+        try:
+            return json.loads(row["value"])
+        except json.JSONDecodeError:
+            return row["value"]
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, json.dumps(value, ensure_ascii=False)),
+        )
+
+    def set_settings(self, values: dict[str, Any]) -> None:
+        with self._write_lock:
+            for key, value in values.items():
+                self.set_setting(key, value)
+
+    # ----------------------------------------------------------------- sites
+
+    def sites(self, enabled_only: bool = False) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM sites"
+        if enabled_only:
+            sql += " WHERE enabled = 1"
+        return self.query(sql + " ORDER BY id")
+
+    def site(self, site_id: int) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM sites WHERE id = ?", (site_id,))
+
+    def add_site(
+        self,
+        url: str,
+        adapter: str = "generic",
+        config: dict[str, Any] | None = None,
+        depth: int = -1,
+        max_pages: int = 0,
+        note: str = "",
+    ) -> int:
+        now = utcnow()
+        row = self.one("SELECT id FROM sites WHERE url = ?", (url,))
+        if row:
+            return int(row["id"])
+        cur = self.execute(
+            "INSERT INTO sites(url, adapter, config, depth, max_pages, note, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (url, adapter, json.dumps(config or {}, ensure_ascii=False), depth, max_pages, note, now, now),
+        )
+        return int(cur.lastrowid)
+
+    def update_site(self, site_id: int, **fields: Any) -> None:
+        allowed = {"adapter", "config", "depth", "max_pages", "enabled", "note", "last_crawl_at", "url"}
+        sets, args = [], []
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            if key == "config" and not isinstance(value, str):
+                value = json.dumps(value or {}, ensure_ascii=False)
+            if key == "enabled":
+                value = 1 if value else 0
+            sets.append(f"{key} = ?")
+            args.append(value)
+        if not sets:
+            return
+        args.extend([utcnow(), site_id])
+        self.execute(f"UPDATE sites SET {', '.join(sets)}, updated_at = ? WHERE id = ?", args)
+
+    def delete_site(self, site_id: int) -> None:
+        self.execute("DELETE FROM sites WHERE id = ?", (site_id,))
+
+    # ----------------------------------------------------------------- media
+
+    def add_media(
+        self,
+        page_url: str,
+        *,
+        site_id: int | None = None,
+        title: str = "",
+        source: str = "",
+        thumb_url: str = "",
+        status: str = "pending",
+        stream_url: str = "",
+        tags: str = "",
+        kind: str = "stream",
+        media_id: int | None = None,
+    ) -> int | None:
+        """Insert a media row; returns the id, or None when it already existed."""
+        now = utcnow()
+        cur = self.execute(
+            "INSERT INTO media(id, page_url, site_id, title, source, thumb_url, status, url, tags, kind, "
+            "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(page_url) DO NOTHING",
+            (
+                media_id,
+                page_url,
+                site_id,
+                title,
+                source,
+                thumb_url,
+                status,
+                stream_url,
+                tags,
+                kind,
+                now,
+                now,
+            ),
+        )
+        if cur.rowcount == 0:
+            return None
+        return int(cur.lastrowid)
+
+    def media(self, media_id: int) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM media WHERE id = ?", (media_id,))
+
+    def media_by_page(self, page_url: str) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM media WHERE page_url = ?", (page_url,))
+
+    def update_media(self, media_id: int, **fields: Any) -> None:
+        allowed = {
+            "title",
+            "filename",
+            "size",
+            "duration",
+            "status",
+            "thumb_url",
+            "thumb_splash",
+            "error",
+            "local_path",
+            "source",
+            "uploader",
+            "views",
+            "site_id",
+            "url",
+            "tags",
+            "kind",
+            "content_type",
+            "remote_views",
+            "bytes_done",
+            "raw",
+            "synced_at",
+        }
+        sets, args = [], []
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            sets.append(f"{key} = ?")
+            args.append(value)
+        if not sets:
+            return
+        args.extend([utcnow(), media_id])
+        self.execute(f"UPDATE media SET {', '.join(sets)}, updated_at = ? WHERE id = ?", args)
+
+    def set_status(self, media_id: int, status: str, error: str | None = None) -> None:
+        if error is None:
+            self.update_media(media_id, status=status)
+        else:
+            self.update_media(media_id, status=status, error=error)
+
+    def media_list(
+        self,
+        *,
+        status: str | None = None,
+        q: str | None = None,
+        site_id: int | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        order: str = "id DESC",
+    ) -> list[dict[str, Any]]:
+        where, args = [], []
+        if status:
+            where.append("status = ?")
+            args.append(status)
+        if site_id:
+            where.append("site_id = ?")
+            args.append(site_id)
+        if q:
+            where.append("(title LIKE ? OR page_url LIKE ?)")
+            args.extend([f"%{q}%", f"%{q}%"])
+        sql = "SELECT * FROM media"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += f" ORDER BY {order} LIMIT ? OFFSET ?"
+        args.extend([int(limit), int(offset)])
+        return self.query(sql, args)
+
+    def media_counts(self) -> dict[str, int]:
+        rows = self.query("SELECT status, COUNT(*) AS n FROM media GROUP BY status")
+        counts = {status: 0 for status in MEDIA_STATUSES}
+        for row in rows:
+            counts[row["status"]] = int(row["n"])
+        return counts
+
+    def media_total(self) -> int:
+        return int(self.scalar("SELECT COUNT(*) FROM media", default=0))
+
+    def pending_media(self, limit: int) -> list[dict[str, Any]]:
+        return self.query(
+            "SELECT * FROM media WHERE status = 'pending' ORDER BY id LIMIT ?", (int(limit),)
+        )
+
+    def downloaded_without_upload_jobs(self, hosts: list[str], limit: int) -> list[dict[str, Any]]:
+        """Downloaded media with a local file but no queued/running upload job."""
+        if not hosts:
+            return []
+        placeholders = ",".join("?" for _ in hosts)
+        return self.query(
+            "SELECT DISTINCT m.* FROM media m "
+            "WHERE m.status IN ('downloaded', 'uploading') AND m.local_path != '' "
+            "AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.media_id = m.id AND j.kind = 'upload' "
+            f"   AND j.status IN ('queued','running') AND json_extract(j.payload, '$.host') IN ({placeholders})) "
+            "ORDER BY m.id LIMIT ?",
+            (*hosts, int(limit)),
+        )
+
+    # ----------------------------------------------------------- media hosts
+
+    def hosts_for(self, media_id: int) -> dict[str, dict[str, Any]]:
+        rows = self.query("SELECT * FROM media_hosts WHERE media_id = ?", (media_id,))
+        return {row["host"]: row for row in rows}
+
+    def set_host(
+        self,
+        media_id: int,
+        host: str,
+        *,
+        remote_id: str = "",
+        url: str = "",
+        embed: str = "",
+        page: str = "",
+        thumb: str = "",
+        status: str = "uploaded",
+        error: str = "",
+    ) -> None:
+        self.execute(
+            "INSERT INTO media_hosts(media_id, host, remote_id, url, embed, page, thumb, status, error, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(media_id, host) DO UPDATE SET remote_id = excluded.remote_id, url = excluded.url, "
+            "embed = excluded.embed, page = excluded.page, thumb = excluded.thumb, "
+            "status = excluded.status, error = excluded.error, updated_at = excluded.updated_at",
+            (media_id, host, remote_id, url, embed, page, thumb, status, error, utcnow()),
+        )
+
+    def clear_host(self, media_id: int, host: str) -> None:
+        self.execute("DELETE FROM media_hosts WHERE media_id = ? AND host = ?", (media_id, host))
+
+    def media_with_host(self, host: str, *, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        return self.query(
+            "SELECT m.*, h.remote_id AS host_remote_id, h.url AS host_url "
+            "FROM media m JOIN media_hosts h ON h.media_id = m.id "
+            "WHERE h.host = ? AND h.status = 'uploaded' ORDER BY m.id LIMIT ? OFFSET ?",
+            (host, int(limit), int(offset)),
+        )
+
+    def missing_host_media(self, host: str, limit: int) -> list[dict[str, Any]]:
+        """Uploaded media that has no working mirror row for ``host``."""
+        return self.query(
+            "SELECT m.* FROM media m "
+            "WHERE m.status IN ('uploaded', 'downloaded') "
+            "AND NOT EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = m.id "
+            "   AND h.host = ? AND h.status = 'uploaded') "
+            "ORDER BY m.size ASC LIMIT ?",
+            (host, int(limit)),
+        )
+
+    def uploaded_missing_host_count(self, host: str) -> int:
+        return int(
+            self.scalar(
+                "SELECT COUNT(*) FROM media m WHERE m.status IN ('uploaded','downloaded') "
+                "AND NOT EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = m.id "
+                "  AND h.host = ? AND h.status = 'uploaded')",
+                (host,),
+                default=0,
+            )
+        )
+
+    # ------------------------------------------------------------------ jobs
+
+    def enqueue(
+        self, kind: str, media_id: int | None = None, payload: dict[str, Any] | None = None
+    ) -> int | None:
+        """Queue a job unless an identical queued/running one already exists."""
+        payload_text = json.dumps(payload or {}, sort_keys=True, ensure_ascii=False)
+        existing = self.one(
+            "SELECT id FROM jobs WHERE kind = ? AND IFNULL(media_id, -1) = ? AND payload = ? "
+            "AND status IN ('queued', 'running')",
+            (kind, -1 if media_id is None else media_id, payload_text),
+        )
+        if existing:
+            return None
+        now = utcnow()
+        cur = self.execute(
+            "INSERT INTO jobs(kind, media_id, payload, created_at, updated_at) VALUES(?, ?, ?, ?, ?)",
+            (kind, media_id, payload_text, now, now),
+        )
+        return int(cur.lastrowid)
+
+    def job(self, job_id: int) -> dict[str, Any] | None:
+        return self.one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+
+    def claim_job(self, kind: str, node: str, lease_id: str | None = None) -> dict[str, Any] | None:
+        lease = lease_id or uuid.uuid4().hex
+        now = utcnow()
+        row = self.one(
+            "UPDATE jobs SET status = 'running', node = ?, lease_id = ?, heartbeat_at = ?, "
+            "attempts = attempts + 1, updated_at = ?, error = '' "
+            "WHERE id = (SELECT id FROM jobs WHERE kind = ? AND status = 'queued' ORDER BY id LIMIT 1) "
+            "RETURNING *",
+            (node, lease, now, now, kind),
+        )
+        return row
+
+    def heartbeat(self, job_id: int, lease_id: str, phase: str = "") -> None:
+        sets = "heartbeat_at = ?, updated_at = ?"
+        args: list[Any] = [utcnow(), utcnow()]
+        if phase:
+            sets += ", phase = ?"
+            args.append(phase)
+        args.extend([job_id, lease_id])
+        self.execute(f"UPDATE jobs SET {sets} WHERE id = ? AND lease_id = ?", args)
+
+    def claim_running_count(self, kind: str) -> int:
+        return int(
+            self.scalar(
+                "SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'running'", (kind,), default=0
+            )
+        )
+
+    def job_done(self, job_id: int, lease_id: str = "") -> None:
+        sql = "UPDATE jobs SET status = 'done', updated_at = ? WHERE id = ?"
+        args: list[Any] = [utcnow(), job_id]
+        if lease_id:
+            sql += " AND lease_id = ?"
+            args.append(lease_id)
+        self.execute(sql, args)
+
+    def job_fail(
+        self, job_id: int, error: str, *, lease_id: str = "", retry: bool = True, max_attempts: int = 3
+    ) -> str:
+        job = self.job(job_id)
+        if not job:
+            return "missing"
+        status = "queued" if (retry and int(job["attempts"]) < max_attempts) else "failed"
+        sql = (
+            "UPDATE jobs SET status = ?, error = ?, updated_at = ?, node = '', lease_id = '', "
+            "heartbeat_at = '' WHERE id = ?"
+        )
+        args: list[Any] = [status, (error or "")[:500], utcnow(), job_id]
+        if lease_id:
+            sql += " AND lease_id = ?"
+            args.append(lease_id)
+        self.execute(sql, args)
+        return status
+
+    def job_defer(self, job_id: int, reason: str) -> None:
+        self.execute(
+            "UPDATE jobs SET status = 'queued', node = '', lease_id = '', heartbeat_at = '', "
+            "error = ?, updated_at = ? WHERE id = ?",
+            ((reason or "")[:500], utcnow(), job_id),
+        )
+
+    def job_counts(self) -> dict[str, dict[str, int]]:
+        rows = self.query("SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status")
+        out = {kind: {"queued": 0, "running": 0, "done": 0, "failed": 0} for kind in JOB_KINDS}
+        for row in rows:
+            out.setdefault(row["kind"], {"queued": 0, "running": 0, "done": 0, "failed": 0})[
+                row["status"]
+            ] = int(row["n"])
+        return out
+
+    def running_jobs(self, kind: str | None = None) -> list[dict[str, Any]]:
+        if kind:
+            return self.query(
+                "SELECT * FROM jobs WHERE status = 'running' AND kind = ? ORDER BY id", (kind,)
+            )
+        return self.query("SELECT * FROM jobs WHERE status = 'running' ORDER BY id")
+
+    def reset_stale_jobs(self, lease_seconds: int) -> int:
+        """Requeue running jobs whose heartbeat is older than the lease."""
+        cutoff = datetime.now(timezone.utc).timestamp() - max(30, lease_seconds)
+        stale: list[dict[str, Any]] = []
+        for job in self.running_jobs():
+            hb = job["heartbeat_at"] or job["updated_at"]
+            try:
+                ts = datetime.fromisoformat(hb).timestamp()
+            except ValueError:
+                ts = 0
+            if ts < cutoff:
+                stale.append(job)
+        for job in stale:
+            self.job_defer(job["id"], "lease expired")
+        return len(stale)
+
+    def reset_all_running(self, reason: str = "control restart") -> int:
+        jobs = self.running_jobs()
+        for job in jobs:
+            self.job_defer(job["id"], reason)
+        return len(jobs)
+
+    def trim_jobs(self, kind: str, keep: int) -> int:
+        """Trim the queued tail beyond ``keep`` for a kind. Returns removed count."""
+        queued = int(
+            self.scalar(
+                "SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'queued'", (kind,), default=0
+            )
+        )
+        if queued <= keep:
+            return 0
+        excess = queued - keep
+        self.execute(
+            "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE kind = ? AND status = 'queued' "
+            "ORDER BY id DESC LIMIT ?)",
+            (kind, excess),
+        )
+        return excess
+
+    def prune_jobs(self, done_keep: int = 2000) -> int:
+        return int(
+            self.execute(
+                "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status IN ('done','failed') "
+                "ORDER BY id DESC LIMIT -1 OFFSET ?)",
+                (int(done_keep),),
+            ).rowcount
+        )
+
+    # ---------------------------------------------------------------- events
+
+    def event(self, kind: str, message: str, level: str = "info", meta: dict | None = None) -> None:
+        self.execute(
+            "INSERT INTO events(ts, level, kind, message, meta) VALUES(?, ?, ?, ?, ?)",
+            (
+                utcnow(),
+                level,
+                kind,
+                (message or "")[:1000],
+                json.dumps(meta or {}, ensure_ascii=False),
+            ),
+        )
+
+    def events(self, limit: int = 100, after_id: int = 0, kind: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM events WHERE id > ?"
+        args: list[Any] = [int(after_id)]
+        if kind:
+            sql += " AND kind = ?"
+            args.append(kind)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(int(limit))
+        rows = self.query(sql, args)
+        for row in rows:
+            try:
+                row["meta"] = json.loads(row["meta"])
+            except json.JSONDecodeError:
+                row["meta"] = {}
+        return rows
+
+    def prune_events(self, keep: int = 5000) -> None:
+        self.execute(
+            "DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id DESC LIMIT -1 OFFSET ?)",
+            (int(keep),),
+        )
+
+    # -------------------------------------------------------------- catalogue
+
+    def import_media(self, rows: Iterable[dict[str, Any]]) -> int:
+        """Insert cloud rows keeping their ids. Existing page_urls are skipped."""
+        imported = 0
+        with self._write_lock:
+            for row in rows:
+                try:
+                    cur = self.execute(
+                        "INSERT INTO media(id, page_url, url, title, tags, filename, kind, size, duration, "
+                        "status, thumb_url, thumb_splash, content_type, error, source, views, remote_views, "
+                        "bytes_done, created_at, updated_at) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                        "ON CONFLICT(page_url) DO NOTHING",
+                        (
+                            row.get("id"),
+                            row.get("page_url") or row.get("url"),
+                            row.get("url") or "",
+                            row.get("title") or "",
+                            row.get("tags") or "",
+                            row.get("filename") or "",
+                            row.get("kind") or "stream",
+                            int(row.get("size") or 0),
+                            float(row.get("duration") or 0),
+                            row.get("status") or "pending",
+                            row.get("thumb_url") or "",
+                            1 if row.get("thumb_splash") else 0,
+                            row.get("content_type") or "",
+                            row.get("error") or "",
+                            row.get("source") or "",
+                            int(row.get("views") or 0),
+                            int(row.get("remote_views") or 0),
+                            int(row.get("bytes_done") or 0),
+                            row.get("created_at") or utcnow(),
+                            row.get("updated_at") or utcnow(),
+                        ),
+                    )
+                    if cur.rowcount:
+                        imported += 1
+                except sqlite3.IntegrityError:
+                    continue
+        return imported
+
+    def public_media(
+        self,
+        *,
+        page: int = 1,
+        limit: int = 24,
+        q: str | None = None,
+        tag: str | None = None,
+        sort: str = "latest",
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Catalogue rows: media with at least one mirrored host."""
+        where = [
+            "m.status IN ('uploaded','purged','downloaded','uploading')",
+            "EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = m.id AND h.status = 'uploaded')",
+        ]
+        args: list[Any] = []
+        if q:
+            where.append("m.title LIKE ?")
+            args.append(f"%{q}%")
+        if tag:
+            where.append("(',' || lower(m.tags) || ',') LIKE ?")
+            args.append(f"%{tag.lower()}%")
+        clause = " AND ".join(where)
+        order = {
+            "latest": "m.created_at DESC, m.id DESC",
+            "old": "m.created_at ASC, m.id ASC",
+            "best": "m.views DESC, m.remote_views DESC, m.id DESC",
+        }.get(sort, "m.created_at DESC, m.id DESC")
+        total = int(self.scalar(f"SELECT COUNT(*) FROM media m WHERE {clause}", args, default=0))
+        limit = max(1, min(100, int(limit)))
+        page = max(1, int(page))
+        rows = self.query(
+            f"SELECT m.* FROM media m WHERE {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*args, limit, (page - 1) * limit),
+        )
+        return rows, total
+
+    def public_item(self, media_id: int) -> dict[str, Any] | None:
+        return self.one(
+            "SELECT * FROM media WHERE id = ? AND status IN "
+            "('uploaded','purged','downloaded','uploading')",
+            (media_id,),
+        )
+
+    def catalogue_coverage(self) -> dict[str, int]:
+        rows = self.query(
+            "SELECT m.id, COUNT(DISTINCT h.host) AS hosts FROM media m "
+            "JOIN media_hosts h ON h.media_id = m.id AND h.status = 'uploaded' "
+            "GROUP BY m.id"
+        )
+        per_host = {
+            row["host"]: int(row["n"])
+            for row in self.query(
+                "SELECT host, COUNT(*) AS n FROM media_hosts WHERE status = 'uploaded' GROUP BY host"
+            )
+        }
+        playable = len(rows)
+        both = sum(1 for row in rows if int(row["hosts"]) >= 2)
+        all_hosts = sum(1 for row in rows if int(row["hosts"]) >= 3)
+        out = {
+            "total": playable,
+            "hd1": per_host.get("doodstream", 0),
+            "hd2": per_host.get("streamtape", 0),
+            "hd3": per_host.get("upvid", 0),
+            "hd4": per_host.get("vidmoly", 0),
+            "backup": per_host.get("upvid", 0),
+            "both": both,
+            "all_hosts": all_hosts,
+        }
+        out["hosts"] = per_host
+        return out
+
+    def tag_counts(self, limit: int = 24) -> list[dict[str, Any]]:
+        counts: dict[str, int] = {}
+        for row in self.query(
+            "SELECT tags FROM media WHERE status IN ('uploaded','purged','downloaded','uploading') "
+            "AND tags != ''"
+        ):
+            for tag in str(row["tags"]).split(","):
+                tag = tag.strip().lower()
+                if tag:
+                    counts[tag] = counts.get(tag, 0) + 1
+        ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        return [{"tag": tag, "count": count} for tag, count in ordered[:limit]]
+
+    def queue_overview(self, pending: int) -> dict[str, int]:
+        jobs = self.job_counts()
+        out: dict[str, int] = {}
+        for kind in JOB_KINDS:
+            row = dict(jobs.get(kind, {}))
+            out[kind] = row
+        return out
+
+    # -------------------------------------------------------------- overview
+
+    def stats(self) -> dict[str, Any]:
+        media = self.media_counts()
+        return {
+            "media": media,
+            "media_total": self.media_total(),
+            "jobs": self.job_counts(),
+            "sites": len(self.sites()),
+            "media_hosts": {
+                row["host"]: int(row["n"])
+                for row in self.query(
+                    "SELECT host, COUNT(*) AS n FROM media_hosts WHERE status = 'uploaded' GROUP BY host"
+                )
+            },
+        }

@@ -1,0 +1,152 @@
+"""Shared hoster client behaviour: results, errors, HTTP helpers, progress."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import requests
+
+from ..config import Settings
+
+
+class HostError(RuntimeError):
+    def __init__(self, host: str, message: str, *, status: int = 0, rate_limited: bool = False):
+        super().__init__(f"{host}: {message}")
+        self.host = host
+        self.status = status
+        self.rate_limited = rate_limited
+
+
+@dataclass
+class UploadResult:
+    host: str
+    remote_id: str
+    url: str = ""
+    embed: str = ""
+    page: str = ""
+    thumb: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class ProgressReader:
+    """File wrapper that reports multipart upload progress."""
+
+    def __init__(self, path: str | Path, total: int, callback: Callable[[int, int], None] | None):
+        self._handle = open(path, "rb")
+        self._total = total
+        self._sent = 0
+        self._callback = callback
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._handle.read(size)
+        self._sent += len(chunk)
+        if self._callback:
+            self._callback(self._sent, self._total)
+        return chunk
+
+    def __len__(self) -> int:
+        return self._total
+
+    def close(self) -> None:
+        self._handle.close()
+
+    def __enter__(self) -> "ProgressReader":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class HostClient:
+    host = ""
+    label = ""
+    slot = 0
+
+    def __init__(self, settings: Settings, http: requests.Session | None = None):
+        self.settings = settings
+        self.http = http or requests.Session()
+        self.http.headers.setdefault("User-Agent", settings.str("user_agent"))
+        self.timeout = settings.int("http_timeout")
+
+    # ------------------------------------------------------------- interface
+
+    def configured(self) -> bool:
+        return False
+
+    def upload(
+        self,
+        path: str | Path,
+        *,
+        title: str = "",
+        progress: Callable[[int, int], None] | None = None,
+    ) -> UploadResult:
+        raise NotImplementedError
+
+    def delete(self, remote_id: str) -> bool:
+        raise NotImplementedError
+
+    def list_files(self, limit: int = 100) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def source_url(self, media: dict[str, Any], host_row: dict[str, Any]) -> str | None:
+        """Resolvable direct URL for restoring this file from the host, if any."""
+        return None
+
+    def probe(self) -> dict[str, Any]:
+        """Cheap credential check used by the host audit."""
+        raise NotImplementedError
+
+    # --------------------------------------------------------------- helpers
+
+    def _get_json(self, url: str, **params: Any) -> dict[str, Any]:
+        try:
+            resp = self.http.get(url, params=params, timeout=self.timeout)
+        except requests.RequestException as exc:
+            raise HostError(self.host, str(exc)[:200]) from exc
+        if resp.status_code == 429:
+            raise HostError(self.host, "rate limited", status=429, rate_limited=True)
+        if resp.status_code >= 400:
+            raise HostError(self.host, f"HTTP {resp.status_code}", status=resp.status_code)
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise HostError(self.host, "non-JSON response") from exc
+        return data if isinstance(data, dict) else {"result": data}
+
+    def _post_file(
+        self,
+        url: str,
+        path: str | Path,
+        field_name: str = "file",
+        data: dict[str, Any] | None = None,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> dict[str, Any]:
+        size = os.path.getsize(path)
+        filename = Path(path).name
+        with ProgressReader(path, size, progress) as reader:
+            files = {field_name: (filename, reader, "video/mp4")}
+            try:
+                resp = self.http.post(url, data=data or {}, files=files, timeout=max(self.timeout, 120))
+            except requests.RequestException as exc:
+                raise HostError(self.host, str(exc)[:200]) from exc
+        if resp.status_code == 429:
+            raise HostError(self.host, "rate limited", status=429, rate_limited=True)
+        if resp.status_code >= 400:
+            raise HostError(self.host, f"upload HTTP {resp.status_code}", status=resp.status_code)
+        try:
+            payload = resp.json()
+        except ValueError as exc:
+            raise HostError(self.host, f"upload returned non-JSON: {resp.text[:120]}") from exc
+        if isinstance(payload, list) and payload:
+            payload = payload[0]
+        return payload if isinstance(payload, dict) else {"result": payload}
+
+
+def as_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default

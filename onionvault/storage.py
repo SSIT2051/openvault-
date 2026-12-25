@@ -1,0 +1,154 @@
+"""Disk budget: admission checks, purge and ordered eviction."""
+
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+from typing import Any
+
+from .config import Settings
+from .db import Db
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024 or unit == "TiB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+class Storage:
+    def __init__(self, db: Db, settings: Settings, media_dir: str | Path):
+        self.db = db
+        self.settings = settings
+        self.media_dir = Path(media_dir)
+        self.media_dir.mkdir(parents=True, exist_ok=True)
+
+    # ----------------------------------------------------------------- basics
+
+    def used_bytes(self) -> int:
+        total = 0
+        for root, _dirs, files in os.walk(self.media_dir):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    continue
+        return total
+
+    def disk(self) -> shutil._ntuple_diskusage:
+        return shutil.disk_usage(self.media_dir)
+
+    def free_bytes(self) -> int:
+        return int(self.disk().free)
+
+    def active_bytes(self) -> int:
+        """Bytes held by files the pipeline still needs (downloaded, not yet mirrored)."""
+        return int(
+            self.db.scalar(
+                "SELECT IFNULL(SUM(size), 0) FROM media WHERE local_path != '' "
+                "AND status IN ('downloading','downloaded','uploading')",
+                default=0,
+            )
+        )
+
+    def can_admit(self, size: int) -> tuple[bool, str]:
+        budget = self.settings.budget_bytes()
+        used = self.used_bytes()
+        if used >= budget:
+            return False, f"storage budget {human(budget)} reached"
+        if size > 0 and used + size > budget:
+            return False, f"storage budget {human(budget)} would be exceeded"
+        free = self.free_bytes()
+        if size > 0 and free - size < self.settings.min_free_bytes():
+            return False, f"disk free space below min_free_gb ({human(free)} free)"
+        return True, ""
+
+    # ----------------------------------------------------------------- action
+
+    def path_for(self, media: dict[str, Any], suffix: str = ".mp4") -> Path:
+        media_id = int(media["id"])
+        return self.media_dir / f"{media_id:06d}{suffix}"
+
+    def purge(self, path: str | Path | None) -> int:
+        if not path:
+            return 0
+        target = Path(path)
+        try:
+            if not target.exists():
+                return 0
+            size = target.stat().st_size
+            target.unlink()
+            return size
+        except OSError:
+            return 0
+
+    def purge_media(self, media: dict[str, Any]) -> int:
+        freed = self.purge(media.get("local_path"))
+        self.db.update_media(int(media["id"]), local_path="", filename="")
+        return freed
+
+    def purge_uploaded(self, limit: int = 100) -> tuple[int, int]:
+        """Delete local files whose media is fully mirrored. Returns (files, bytes)."""
+        rows = self.db.query(
+            "SELECT id, local_path, size FROM media WHERE status IN ('uploaded','failed') "
+            "AND local_path != '' ORDER BY id LIMIT ?",
+            (int(limit),),
+        )
+        files = 0
+        freed = 0
+        for row in rows:
+            freed += self.purge(row["local_path"])
+            self.db.update_media(int(row["id"]), local_path="", filename="")
+            files += 1
+        return files, freed
+
+    def evict_to_fit(self, need_bytes: int) -> int:
+        """Purge oldest uploaded files until ``need_bytes`` fits. Returns bytes freed."""
+        freed = 0
+        rows = self.db.query(
+            "SELECT id, local_path, size FROM media WHERE local_path != '' "
+            "AND status = 'uploaded' ORDER BY id ASC"
+        )
+        for row in rows:
+            if freed >= need_bytes:
+                break
+            freed += self.purge(row["local_path"])
+            self.db.update_media(int(row["id"]), local_path="", filename="")
+        return freed
+
+    def orphans(self, older_than_seconds: int = 3600) -> list[Path]:
+        """Files on disk that no media row references."""
+        known = {
+            row["local_path"]
+            for row in self.db.query("SELECT local_path FROM media WHERE local_path != ''")
+        }
+        now = __import__("time").time()
+        out: list[Path] = []
+        for path in self.media_dir.rglob("*"):
+            if not path.is_file() or str(path) in known:
+                continue
+            try:
+                if now - path.stat().st_mtime >= older_than_seconds:
+                    out.append(path)
+            except OSError:
+                continue
+        return out
+
+    def overview(self) -> dict[str, Any]:
+        disk = self.disk()
+        used = self.used_bytes()
+        return {
+            "used_bytes": used,
+            "used_human": human(used),
+            "active_bytes": self.active_bytes(),
+            "budget_bytes": self.settings.budget_bytes(),
+            "budget_human": human(self.settings.budget_bytes()),
+            "free_bytes": int(disk.free),
+            "free_human": human(disk.free),
+            "disk_total_human": human(disk.total),
+            "used_pct": round(100 * used / disk.total, 1) if disk.total else 0,
+            "max_file_human": human(self.settings.max_file_bytes()),
+        }
