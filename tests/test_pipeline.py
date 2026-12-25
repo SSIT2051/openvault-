@@ -244,3 +244,55 @@ def test_missing_local_file_returns_media_to_pending(wired, mock, tmp_path):
     row = wired.db.media(media_id)
     assert row["status"] == "pending" and row["local_path"] == ""
     assert wired.db.job_counts()["download"]["queued"] >= 1
+
+
+def test_a_hoster_that_calls_the_bytes_invalid_is_not_retried(state, monkeypatch):
+    from onionvault import hosts
+
+    media_id = state.db.add_media("https://91porna.com/v/77", title="broken")
+    path = state.storage.media_dir / "broken.mp4"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x00" * 32)
+    state.db.update_media(media_id, local_path=str(path), status="downloaded")
+
+    class Refuser:
+        def configured(self):
+            return True
+
+        def max_upload_bytes(self):
+            return 0
+
+        def upload(self, *args, **kwargs):
+            raise hosts.base.HostError("doodstream", "upload rejected: not a video file", status=403)
+
+    pipeline = state.pipeline
+    monkeypatch.setattr(pipeline, "clients", lambda: {"doodstream": Refuser()})
+    job_id = state.db.enqueue("upload", media_id, {"host": "doodstream"})
+
+    assert pipeline.run_upload_job(state.db.job(job_id)) == "skipped"
+    assert state.db.hosts_for(media_id)["doodstream"]["status"] == "skipped"
+    assert state.db.job(job_id)["status"] == "done"
+
+
+def test_a_repair_download_keeps_the_mirrors_it_downloaded_from(state, monkeypatch):
+    from onionvault.download import DownloadResult
+
+    media_id = state.db.add_media("https://91porna.com/view/repair", title="Repair me")
+    state.db.set_host(
+        media_id, "streamtape", status="uploaded",
+        url="https://streamtape.com/v/keepme", remote_id="keepme",
+    )
+    path = state.storage.media_dir / "repair.mp4"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x00" * 64)
+    monkeypatch.setattr(
+        state.pipeline.downloader,
+        "download",
+        lambda *args, **kwargs: DownloadResult(path=path, size=64, method="direct"),
+    )
+    monkeypatch.setattr("onionvault.pipeline.probe_video", lambda _path: {})
+
+    job_id = state.db.enqueue("download", media_id, {"reason": "repair"})
+
+    assert state.pipeline.run_download_job(state.db.job(job_id)) == "done"
+    assert state.db.hosts_for(media_id)["streamtape"]["status"] == "uploaded"

@@ -254,8 +254,9 @@ class Pipeline:
 
         # A fresh file invalidates whatever the previous copy of this row
         # produced; keeping those rows would let _maybe_purge drop the new file
-        # before a single byte was uploaded.
-        dropped = self.db.clear_hosts(media_id)
+        # before a single byte was uploaded. A repair is the exception: it
+        # downloads *from* a mirror, so the surviving mirrors must stay.
+        dropped = 0 if payload.get("reason") == "repair" else self.db.clear_hosts(media_id)
         if dropped:
             self.db.event(
                 "download",
@@ -349,6 +350,16 @@ class Pipeline:
                 ),
             )
         except Exception as exc:
+            if _content_rejected(str(exc)):
+                # A hoster that calls the bytes invalid will say so again.
+                self.db.set_host(media_id, host, status="skipped", error=str(exc))
+                self.db.job_done(job_id)
+                self.db.event(
+                    "upload", f"#{media_id}: {host} refused the file as not a video",
+                    level="warn", meta={"media_id": media_id, "host": host},
+                )
+                self._maybe_purge(media_id)
+                return "skipped"
             hosts.note_failure(self.settings, host, exc)
             self.db.set_host(media_id, host, status="failed", error=str(exc))
             status = self.db.job_fail(job_id, str(exc))
@@ -609,6 +620,19 @@ def _quality(result: Any) -> dict[str, Any]:
         }.items()
         if value
     }
+
+
+CONTENT_REJECTIONS = (
+    "not a video file",
+    "invalid video",
+    "unsupported video",
+    "file type not allowed",
+)
+
+
+def _content_rejected(message: str) -> bool:
+    lowered = message.lower()
+    return any(needle in lowered for needle in CONTENT_REJECTIONS)
 
 
 def _payload(job: dict[str, Any]) -> dict[str, Any]:
