@@ -11,7 +11,7 @@ import time
 from typing import Any
 
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from . import backup, hosts
 from .config import Settings
@@ -60,16 +60,24 @@ def _pid_media_id(pid: int) -> int:
     return int(match.group(1)) if match else 0
 
 
+LISTING_QUERY_KEYS = ("keyword", "search", "q", "query", "page", "sort", "order", "filter")
+LISTING_PATHS = r"^/(?:category|categories|tag|tags|search|author|feed|random|best|popular|trending|top|new|pornstars|channels|models|albums|photos)(?:/|$)"
+
+
 def _listing_url(url: str) -> bool:
+    """Is this a browse page rather than one video?"""
     parsed = urlparse(url)
     path = parsed.path or "/"
     if path == "/" and not parsed.query:
         return True
     if re.search(r"/(?:page|p)/\d+/?$", path):
         return True
-    if re.search(r"^/(?:category|categories|tag|tags|search|author|feed)(?:/|$)", path) and not parsed.query:
+    if re.search(LISTING_PATHS, path):
         return True
-    return False
+    if re.search(r"/(?:search|results)(?:/|$)", path):
+        return True
+    keys = {key.lower() for key in parse_qs(parsed.query)}
+    return bool(keys & set(LISTING_QUERY_KEYS))
 
 
 class Maintenance:

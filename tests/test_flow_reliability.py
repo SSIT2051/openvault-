@@ -444,3 +444,27 @@ def test_part_fragments_of_idle_rows_are_reaped_after_a_short_grace(state):
 
     assert freed >= 512
     assert not orphan.exists()
+
+
+def test_browse_pages_are_not_stored_as_videos():
+    from onionvault.maintenance import _listing_url
+
+    junk = [
+        "https://jav.guru/random/",
+        "https://jav.guru/best/2024/",
+        "https://www.xvideos.com/best/2018-05",
+        "https://91porna.com/comic/index/search?keyword=%E8%AF%9D%E9%A2%98",
+        "https://91porna.com/comic/index/index?page=3",
+        "https://cosplaytele.com/tag/cosplay/",
+        "https://www.pornhub.com/pornstars",
+    ]
+    videos = [
+        "https://jav.guru/539121/hmix-027-strictly-selected/",
+        "https://www.pornhub.com/view_video.php?viewkey=ph5f5a1b2c3d4e5",
+        "https://91porna.com/comic/index/detail?video_key=324183",
+        "https://www.xvideos.com/video.kulmhek2691/maxxx_loadz",
+        "https://cosplaytele.com/masturbation-jk/",
+    ]
+
+    assert [url for url in junk if not _listing_url(url)] == []
+    assert [url for url in videos if _listing_url(url)] == []
