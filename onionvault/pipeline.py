@@ -13,7 +13,7 @@ from . import hosts
 from .config import Settings
 from .crawler import Crawler, CrawlResult
 from .db import Db, utcnow
-from .download import DownloadCancelled, Downloader, DownloadError
+from .download import DownloadCancelled, DownloadError, Downloader, OffsiteOnly
 from .storage import human
 
 NODE_LOCAL = "sandbox"
@@ -180,14 +180,30 @@ class Pipeline:
             if progress:
                 progress(info)
 
+        mirrors: list[str] = []
+        if payload.get("reason") == "repair":
+            mirrors = hosts.mirror_sources(self.db, self.settings, media)
         try:
             result = self.downloader.download(
-                media, progress=on_progress, should_stop=self.stop_event.is_set
+                media,
+                progress=on_progress,
+                should_stop=self.stop_event.is_set,
+                mirrors=mirrors,
             )
         except DownloadCancelled as exc:
             self.db.job_defer(job_id, str(exc))
             self.db.set_status(media_id, "pending", str(exc))
             return "cancelled"
+        except OffsiteOnly as exc:
+            self.db.job_done(job_id)
+            self.db.set_status(media_id, "external", str(exc)[:300])
+            self.db.event(
+                "download",
+                f"#{media_id} lives on an off-site host ({exc})",
+                level="warn",
+                meta={"media_id": media_id, "links": exc.links[:5]},
+            )
+            return "external"
         except DownloadError as exc:
             attempts = int(job.get("attempts") or 1)
             max_attempts = self.settings.int("max_download_attempts")

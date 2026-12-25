@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .base import HostClient, HostError, UploadResult, as_int
+from .base import HostClient, HostError, UploadResult, as_int, with_scheme
 
 
 class StreamtapeClient(HostClient):
@@ -23,11 +24,19 @@ class StreamtapeClient(HostClient):
     def api(self) -> str:
         return self.settings.str("streamtape_api").rstrip("/")
 
+    def domain(self) -> str:
+        return with_scheme(self.settings.str("streamtape_domain"))
+
     def configured(self) -> bool:
-        return bool(self.login() and self.key())
+        # The API accepts the key on its own (file/ul, file/dlticket); `login`
+        # is only needed by a few account endpoints, so it is optional.
+        return bool(self.key())
 
     def _auth(self) -> dict[str, str]:
-        return {"login": self.login(), "key": self.key()}
+        params = {"key": self.key()}
+        if self.login():
+            params["login"] = self.login()
+        return params
 
     def upload(
         self,
@@ -37,7 +46,7 @@ class StreamtapeClient(HostClient):
         progress: Callable[[int, int], None] | None = None,
     ) -> UploadResult:
         if not self.configured():
-            raise HostError(self.host, "login/key not configured")
+            raise HostError(self.host, "api key not configured")
         data = self._get_json(f"{self.api()}/file/ul", **self._auth())
         result = data.get("result")
         url = ""
@@ -56,7 +65,7 @@ class StreamtapeClient(HostClient):
             remote_id = result
         if not remote_id:
             raise HostError(self.host, f"upload rejected: {str(payload)[:200]}")
-        domain = self.settings.str("streamtape_domain").rstrip("/")
+        domain = self.domain()
         return UploadResult(
             host=self.host,
             remote_id=remote_id,
@@ -96,11 +105,42 @@ class StreamtapeClient(HostClient):
                 )
         return out
 
+    def download_url(self, remote_id: str) -> str | None:
+        """Direct link from the watch page.
+
+        The API ticket endpoint answers "Too high server load" for most API
+        accounts, but the page still assembles `get_video?...&token=` in JS.
+        """
+        if not remote_id:
+            return None
+        url = f"{self.domain()}/v/{remote_id}"
+        try:
+            resp = self.http.get(url, timeout=self.timeout)
+        except Exception:
+            return None
+        if resp.status_code >= 400:
+            return None
+        match = re.search(
+            r"robotlink'\)\.innerHTML\s*=\s*'([^']+)'\s*\+\s*\('([^']+)'\)\.substring\(1\)\.substring\(2\)",
+            resp.text,
+        )
+        if not match:
+            return None
+        path = match.group(1) + match.group(2)[1:][2:]
+        if path.startswith("//"):
+            return "https:" + path
+        if path.startswith("/"):
+            return self.domain() + path
+        return path or None
+
     def source_url(self, media: dict[str, Any], host_row: dict[str, Any]) -> str | None:
-        """Resolve a direct download URL through the ticket API."""
+        """Resolve a direct download URL: API ticket, then the page scrape."""
         remote_id = (host_row or {}).get("remote_id") or media.get("streamtape_id") or ""
         if not remote_id or not self.configured():
             return None
+        direct = self.download_url(remote_id)
+        if direct:
+            return direct
         try:
             ticket = self._get_json(f"{self.api()}/file/dlticket", file=remote_id, **self._auth())
             result = ticket.get("result") or {}
@@ -117,9 +157,15 @@ class StreamtapeClient(HostClient):
 
     def probe(self) -> dict[str, Any]:
         if not self.configured():
-            return {"configured": False, "ok": False, "detail": "no login/key"}
+            return {"configured": False, "ok": False, "detail": "no api key"}
+        # file/ul hands out a real upload slot and is the only call that proves
+        # both the key and the upload path; file/list returns null for accounts
+        # with no files listed.
         try:
-            files = self.list_files(limit=1)
+            data = self._get_json(f"{self.api()}/file/ul", **self._auth())
         except HostError as exc:
             return {"configured": True, "ok": False, "detail": str(exc), "rate_limited": exc.rate_limited}
-        return {"configured": True, "ok": True, "detail": "reachable", "sample": len(files)}
+        result = data.get("result")
+        ok = bool(result)
+        detail = "reachable" if ok else f"auth rejected: {str(data)[:160]}"
+        return {"configured": True, "ok": ok, "detail": detail, "sample": len(self.list_files(limit=1))}

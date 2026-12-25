@@ -18,10 +18,16 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable
 from urllib.parse import quote_plus, urljoin
 
+import logging
+
 import requests
 
+from . import browser
+from . import offsite as offsite_mod
 from . import page as html_page
 from .config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -129,6 +135,19 @@ class Adapter:
             streams = api["streams"] + [url for url in streams if url not in api["streams"]]
             headers = api.get("headers") or {}
             duration = duration or api.get("duration") or 0.0
+        offsite = offsite_mod.find(info.html, url)
+        if not streams and ctx.cfg("browser") and browser.available():
+            streams = browser.resolve(url)
+            if not streams and offsite:
+                for link in offsite:
+                    if link["kind"] == "gofile":
+                        found = offsite_mod.gofile(
+                            offsite_mod.PATTERNS["gofile"].search(link["url"]).group(1), ctx.http
+                        )
+                        streams = found.get("urls") or []
+                        if not streams:
+                            info_error = found.get("error") or ""
+                            logger.info("offsite %s: %s", url, info_error)
         return {
             "stream_url": streams[0] if streams else "",
             "candidates": streams[:6],
@@ -137,6 +156,7 @@ class Adapter:
             "duration": duration,
             "referer": url,
             "headers": headers,
+            "offsite": offsite if not streams else [],
         }
 
     def _player_api(self, ctx: SiteContext, url: str, info: html_page.PageInfo) -> dict:

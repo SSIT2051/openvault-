@@ -145,6 +145,16 @@ class HostClient:
         return payload if isinstance(payload, dict) else {"result": payload}
 
 
+def with_scheme(domain: str) -> str:
+    """Settings hold bare hosts (`streamtape.com`); links need a scheme."""
+    domain = (domain or "").strip().rstrip("/")
+    if not domain:
+        return ""
+    if not domain.startswith(("http://", "https://")):
+        domain = "https://" + domain
+    return domain
+
+
 def as_int(value: Any, default: int = 0) -> int:
     try:
         return int(float(value))

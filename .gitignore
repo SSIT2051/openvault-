@@ -12,3 +12,7 @@ media/
 worker_token
 .env
 *.log
+
+# encrypted backups and their key never enter the source tree
+backups/
+backup_passphrase

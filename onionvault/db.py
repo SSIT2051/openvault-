@@ -19,6 +19,7 @@ MEDIA_STATUSES = (
     "uploaded",
     "failed",
     "purged",
+    "external",
 )
 
 JOB_KINDS = ("crawl", "download", "upload", "monitor")
@@ -109,6 +110,13 @@ CREATE TABLE IF NOT EXISTS events (
     kind TEXT NOT NULL DEFAULT '',
     message TEXT NOT NULL DEFAULT '',
     meta TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+    name TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'local',
+    last_seen TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_kind_status ON jobs(kind, status);
@@ -511,6 +519,41 @@ class Db:
                 "SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'running'", (kind,), default=0
             )
         )
+
+    # ------------------------------------------------------------------ nodes
+
+    def touch_node(self, name: str, kind: str = "worker", detail: dict | None = None) -> None:
+        """Record that a worker node is alive, so the dashboard can list it."""
+        if not name:
+            return
+        self.execute(
+            "INSERT INTO nodes(name, kind, last_seen, detail) VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET kind = excluded.kind, last_seen = excluded.last_seen, "
+            "detail = excluded.detail",
+            (
+                name[:80],
+                (kind or "worker")[:20],
+                utcnow(),
+                json.dumps(detail or {}, ensure_ascii=False)[:2000],
+            ),
+        )
+
+    def nodes(self) -> list[dict[str, Any]]:
+        rows = self.query("SELECT name, kind, last_seen, detail FROM nodes ORDER BY name")
+        for row in rows:
+            try:
+                row["detail"] = json.loads(row["detail"] or "{}")
+            except ValueError:
+                row["detail"] = {}
+        return rows
+
+    def node_running(self) -> dict[str, int]:
+        return {
+            str(row["node"]): int(row["n"])
+            for row in self.query(
+                "SELECT node, COUNT(*) AS n FROM jobs WHERE status = 'running' AND node != '' GROUP BY node"
+            )
+        }
 
     def job_done(self, job_id: int, lease_id: str = "") -> None:
         sql = "UPDATE jobs SET status = 'done', updated_at = ? WHERE id = ?"

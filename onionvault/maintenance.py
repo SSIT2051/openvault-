@@ -6,7 +6,7 @@ import threading
 import time
 from typing import Any
 
-from . import hosts
+from . import backup, hosts
 from .config import Settings
 from .db import Db, utcnow
 from .storage import human
@@ -23,6 +23,7 @@ class Maintenance:
         self._thread: threading.Thread | None = None
         self._last_repair = 0.0
         self._last_sync = 0.0
+        self._last_backup = 0.0
         self.last_run: dict[str, Any] = {}
 
     # ------------------------------------------------------------- lifecycle
@@ -59,9 +60,22 @@ class Maintenance:
         out["orphans"] = self.clean_orphans()
         out["storage"] = self.storage_pressure()
         out["repair"] = self.repair(force=force)
+        out["backup"] = self.backup()
         out["sync"] = self.sync(force=force)
         self.db.prune_events(5000)
         return out
+
+    def backup(self) -> dict[str, Any]:
+        """Hourly encrypted snapshot; the interval is enforced by backup.due()."""
+        if self._last_backup and (time.time() - self._last_backup) < 300:
+            return {"skipped": "recent"}
+        if not backup.due(self.settings):
+            return {"skipped": "not due"}
+        self._last_backup = time.time()
+        result = backup.run(self.db, self.settings)
+        if result.get("error"):
+            self.db.event("backup", result["error"], level="warn")
+        return result
 
     # ---------------------------------------------------------------- refill
 

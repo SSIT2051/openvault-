@@ -34,6 +34,15 @@ class DownloadCancelled(DownloadError):
     pass
 
 
+class OffsiteOnly(DownloadError):
+    """The page points at a file host instead of playing the video itself."""
+
+    def __init__(self, links: list[dict[str, Any]]):
+        kinds = sorted({str(link.get("kind") or "?") for link in links})
+        super().__init__("offsite host only: " + ", ".join(kinds))
+        self.links = links
+
+
 @dataclass
 class DownloadResult:
     path: Path
@@ -94,6 +103,7 @@ class Downloader:
         *,
         progress: ProgressFn | None = None,
         should_stop: Callable[[], bool] | None = None,
+        mirrors: list[str] | None = None,
     ) -> DownloadResult:
         media_id = int(media["id"])
         base = self.media_dir / f"{media_id:06d}__{slugify(media.get('title') or '')}"
@@ -109,7 +119,14 @@ class Downloader:
             if should_stop and should_stop():
                 raise DownloadCancelled("stop requested")
 
+        mirrors = [url for url in (mirrors or []) if url]
         report({"status": "resolving", "filename": base.name})
+        if mirrors:
+            # A repair only needs the bytes: the hoster link is already final.
+            try:
+                return self._from_mirror(media, mirrors, base, report, stop_check, max_bytes)
+            except DownloadError as exc:
+                errors.append(f"mirror: {exc}")
         try:
             resolution = self.resolve(media)
         except DownloadError as exc:
@@ -141,9 +158,13 @@ class Downloader:
                     continue
             try:
                 result = self._direct(url, base, referer, report, stop_check, max_bytes, extra)
+                self._reject_preview(result, resolution, media)
                 return self._decorate(result, resolution, media)
             except DownloadError as exc:
                 errors.append(f"direct {url}: {exc}")
+
+        if resolution.get("offsite") and not candidates:
+            raise OffsiteOnly(list(resolution["offsite"]))
 
         stop_check()
         try:
@@ -157,8 +178,48 @@ class Downloader:
 
         raise DownloadError("; ".join(errors[-4:]) or "no downloadable stream found")
 
+    def _from_mirror(
+        self,
+        media: dict[str, Any],
+        mirrors: list[str],
+        base: Path,
+        report: ProgressFn,
+        stop_check: Callable[[], None],
+        max_bytes: int,
+    ) -> DownloadResult:
+        errors: list[str] = []
+        for url in mirrors[:2]:
+            stop_check()
+            try:
+                result = self._direct(url, base, media["page_url"], report, stop_check, max_bytes, {})
+            except DownloadError as exc:
+                errors.append(f"{url[:60]}: {exc}")
+                continue
+            result.title = result.title or media.get("title") or ""
+            result.thumb = result.thumb or media.get("thumb_url") or ""
+            result.referer = result.referer or media["page_url"]
+            return result
+        raise DownloadError("; ".join(errors) or "no mirror link")
+
+    TUBE_HOSTS = (
+        "pornhub.com",
+        "pornhubpremium.com",
+        "xvideos.com",
+        "xnxx.com",
+        "xhamster.com",
+        "xhamster.desi",
+        "spankbang.com",
+        "txxx.com",
+        "eporner.com",
+        "youporn.com",
+        "beeg.com",
+    )
+
     def _prefer_ytdlp(self, media: dict[str, Any], candidates: list[str]) -> bool:
         """Tube sites serve a 360p file inline; yt-dlp negotiates the real ladder."""
+        host = (html_page.site_host(media.get("page_url") or "") or "").lower()
+        if any(host == name or host.endswith("." + name) for name in self.TUBE_HOSTS):
+            return True
         site = self._site(media)
         try:
             config = json.loads(site.get("config") or "{}")
@@ -168,6 +229,20 @@ class Downloader:
             return True
         low = re.compile(r"_(?:240|360|480)p\.(?:mp4|m3u8)", re.IGNORECASE)
         return any(low.search(url) for url in candidates)
+
+    @staticmethod
+    def _reject_preview(
+        result: DownloadResult, resolution: dict[str, Any], media: dict[str, Any]
+    ) -> None:
+        """Tube pages embed a 9-second preview; that is not the video."""
+        expected = float(resolution.get("duration") or 0)
+        if expected and result.duration and result.duration < expected * 0.5:
+            raise DownloadError(
+                f"preview only ({result.duration:.1f}s of {expected:.1f}s)"
+            )
+        hint = int(media.get("size") or 0)
+        if hint and result.size and result.size * 4 < hint:
+            raise DownloadError(f"undersized file ({human(result.size)} of {human(hint)})")
 
     @staticmethod
     def _decorate(

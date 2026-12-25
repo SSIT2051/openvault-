@@ -111,10 +111,13 @@ def test_paused_host_defers_only_that_mirror(wired, mock):
     assert rows["doodstream"]["status"] == "uploaded"
     assert rows["streamtape"]["status"] == "uploaded"
     assert "upvid" not in rows or rows["upvid"]["status"] != "uploaded"
-    assert wired.db.media(media_id)["status"] == "uploading"
+    # A paused host is skipped, so the media counts as fully mirrored on the
+    # hosts that are usable; the repair pass adds the paused one later.
+    assert wired.db.media(media_id)["status"] == "uploaded"
 
-    pending = wired.db.query("SELECT * FROM jobs WHERE kind='upload' AND status='queued'")
-    assert pending and all('upvid' in job["payload"] for job in pending)
+    hosts.resume_host(wired.settings, "upvid")
+    queued = hosts.queue_repairs(wired.db, wired.settings)
+    assert queued.get("upvid", 0) >= 1
 
 
 def test_upload_failure_marks_media_downloaded(wired, mock):

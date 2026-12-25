@@ -14,7 +14,11 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 def _make_mp4() -> bytes:
-    """A real one-second clip: the downloader runs ffprobe on every file it keeps."""
+    """A real 42-second clip: the downloader runs ffprobe and rejects previews.
+
+    1 fps keeps it tiny while matching the duration the fixture page declares,
+    so a downloaded preview is still caught by the quality guard.
+    """
     try:
         import subprocess
         import tempfile
@@ -23,8 +27,8 @@ def _make_mp4() -> bytes:
             target = Path(tmp) / "clip.mp4"
             subprocess.run(
                 [
-                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
-                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1",
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=1",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", "42",
                     "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest",
                     str(target), "-y",
                 ],

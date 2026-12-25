@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth as auth_mod, hosts, sites
+from . import __version__, auth as auth_mod, backup, hosts, sites
 from .cloud import CloudSync
 from .config import (
     SECRET_KEYS,
@@ -422,6 +422,40 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     # ----------------------------------------------------------------- hosts
 
+    @app.get("/api/nodes")
+    def list_nodes():
+        """Worker nodes that recently talked to us, plus the VPS/console link."""
+        running = state.db.node_running()
+        nodes = state.db.nodes()
+        for row in nodes:
+            row["running"] = running.get(row["name"], 0)
+            row["online"] = _fresh(row["last_seen"], 180)
+        known = {row["name"] for row in nodes}
+        for name, count in running.items():
+            if name not in known:
+                nodes.append({"name": name, "kind": "worker", "last_seen": "", "running": count,
+                              "online": True, "detail": {}})
+        return {
+            "nodes": nodes,
+            "local_workers": state.settings.bool("local_workers_enabled"),
+            "vps": {
+                "label": state.settings.str("vps_label"),
+                "novnc": state.settings.str("vps_novnc_url"),
+            },
+            "control_url": state.settings.str("public_base_url"),
+        }
+
+    # --------------------------------------------------------------- backup
+
+    @app.get("/api/backup/status")
+    def backup_status():
+        return backup.status(state.settings, state.db)
+
+    @app.post("/api/backup/run")
+    def backup_run():
+        result = backup.run(state.db, state.settings, force=True)
+        return {"result": result, "status": backup.status(state.settings, state.db)}
+
     @app.get("/api/hosts")
     def list_hosts():
         specs = {key: spec.__dict__ for key, spec in hosts.HOSTS.items()}
@@ -429,7 +463,9 @@ def create_app(state: AppState | None = None) -> FastAPI:
         return {
             "hosts": specs,
             "configured": hosts.configured_hosts(state.settings, host_clients),
+            "active": hosts.active_hosts(state.settings, host_clients),
             "paused": {h: hosts.pause_until(state.settings, h) for h in hosts.HOSTS},
+            "down": {h: hosts.down_until(state.settings, h) for h in hosts.HOSTS},
         }
 
     @app.post("/api/hosts/audit")
@@ -506,6 +542,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         payload = await _json(request)
         node = str(payload.get("node") or "remote")
         kind = str(payload.get("kind") or "download")
+        state.db.touch_node(node, "worker", {"kind": kind})
         job = state.db.claim_job(kind, node)
         if not job:
             return {"job": None}
@@ -531,6 +568,8 @@ def create_app(state: AppState | None = None) -> FastAPI:
         _worker_auth(request)
         payload = await _json(request)
         state.db.heartbeat(int(payload["job_id"]), str(payload.get("lease_id") or ""), str(payload.get("phase") or ""))
+        if payload.get("node"):
+            state.db.touch_node(str(payload["node"]), "worker", {"phase": str(payload.get("phase") or "")})
         return {"ok": True}
 
     @app.post("/api/worker/defer")
@@ -744,6 +783,19 @@ def _worker_upload_config(settings: Settings) -> dict[str, Any]:
             "key": getattr(client, "key", lambda: "")(),
         }
     return out
+
+
+def _fresh(stamp: str, seconds: int) -> bool:
+    """True when an ISO timestamp is within `seconds` of now."""
+    if not stamp:
+        return False
+    try:
+        when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - when).total_seconds() <= seconds
 
 
 def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:

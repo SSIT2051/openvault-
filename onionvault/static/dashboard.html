@@ -16,6 +16,7 @@
     <button data-tab="media">Media</button>
     <button data-tab="sites">Sites</button>
     <button data-tab="hosts">Hosters</button>
+    <button data-tab="nodes">Workers</button>
     <button data-tab="settings">Settings</button>
   </nav>
   <span class="spacer"></span>
@@ -29,6 +30,13 @@
     <div class="panel">
       <h2>Queues</h2>
       <table id="queue-table"><thead><tr><th>Kind</th><th>Queued</th><th>Running</th><th>Done</th><th>Failed</th></tr></thead><tbody></tbody></table>
+    </div>
+    <div class="panel">
+      <h2>Backup</h2>
+      <div class="row">
+        <button id="backup-run">Back up now</button>
+        <span id="backup-status" class="muted"></span>
+      </div>
     </div>
     <div class="panel">
       <h2>Events</h2>
@@ -91,6 +99,21 @@
         <thead><tr><th>Host</th><th>Slot</th><th>Configured</th><th>Files</th><th>DB rows</th><th>Missing</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
+    </div>
+  </section>
+
+  <section id="tab-nodes" class="tab" hidden>
+    <div class="panel">
+      <h2>Worker nodes</h2>
+      <p class="muted" id="nodes-summary"></p>
+      <table id="nodes-table">
+        <thead><tr><th>Node</th><th>Kind</th><th>State</th><th>Running</th><th>Last seen</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="row">
+        <a id="novnc-link" class="button ghost" target="_blank" rel="noopener" hidden>Open VPS console</a>
+        <button id="nodes-refresh" class="ghost">Refresh</button>
+      </div>
     </div>
   </section>
 

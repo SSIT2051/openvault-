@@ -15,14 +15,17 @@ can read without touching this box.
 onionvault/
   api.py          FastAPI app: public API, dashboard API, worker protocol
   auth.py         password login, session cookies, worker token
+  backup.py       hourly AES-256 snapshot of DB + settings, pushed to a branch
+  browser.py      headless Chromium resolver for pages that build the player in JS
   cloud.py        Supabase + Turso catalogue mirror (push and import)
   config.py       settings store (SQLite + OV_* env overrides), paths
   crawler.py      sitemap / paginated / HTML-list crawls, per-site config
   db.py           SQLite schema: sites, media, media_hosts, jobs, events, kvs
   download.py     yt-dlp first, then direct/m3u8 candidates, ffmpeg remux
-  hosts/          doodstream, streamtape, vidmoly, upvid clients + health audit
+  hosts/          doodstream, streamtape, upvid, hoster3 clients + health audit
   http.py         polite HTTP session (retries, UA, per-host delays)
-  maintenance.py  eviction to budget, retries, mirror repair, backfill, sync
+  maintenance.py  eviction to budget, retries, mirror repair, backup, sync
+  offsite.py      GoFile/PixelDrain/MEGA links, including ouo.io shorteners
   page.py         HTML parsing helpers (title, thumb, tags, media links)
   pipeline.py     crawl / download / upload / monitor worker loops
   sites.py        adapter registry (generic, sitemap, wordpress, html-list, xfile, ytdlp)
@@ -57,7 +60,9 @@ value.
 Groups that matter:
 
 - hosts: `doodstream_key`, `doodstream_api`, `streamtape_login`, `streamtape_key`,
-  `vidmoly_key`, `upvid_key`, `upvid_pass`, `primary_host`, `*_pause_until`
+  `upvid_key`, `upvid_pass`, `primary_host`, `*_pause_until`, `*_down_until`
+- third host: `hoster3_name`, `hoster3_key`, `hoster3_api`, `hoster3_domain`,
+  `hoster3_embed` (any XFileSharing clone: VidHide, LuluStream, StreamWish, ...)
 - storage: `storage_budget_gb`, `max_file_gb`, `min_free_gb`, `delete_after_upload`
 - workers: `local_workers_enabled`, `sequential_mode`, `crawl_workers`,
   `download_workers`, `upload_workers`, `monitor_workers`
@@ -65,6 +70,8 @@ Groups that matter:
   `host_backfill_limit`, `remote_download_limit`, `clearnet_via_tor`
 - cloud: `supabase_url`, `supabase_key`, `supabase_mgmt_token`,
   `supabase_project`, `supabase_table`, `turso_url`, `turso_token`
+- backup: `backup_enabled`, `backup_interval_minutes`, `backup_branch`,
+  `backup_push`, `backup_repo`, `backup_passphrase`, `backup_keep_local`
 
 ## Pipeline
 
@@ -74,10 +81,50 @@ Groups that matter:
    records the file, so maintenance cannot queue a duplicate.
 3. **upload** — every configured, non-paused host gets a copy; rows land in
    `media_hosts`; the local file is deleted when `delete_after_upload` is on.
-4. **monitor** — health checks, budget eviction, retries, missing-mirror repair
-   and cloud sync (`sync_interval_minutes`).
+4. **monitor** — health checks, budget eviction, retries, missing-mirror repair,
+   the hourly backup and cloud sync (`sync_interval_minutes`).
 
 Uploads are the only exit path, so a row with no configured hoster simply waits.
+
+## Recovery
+
+Three things keep the archive alive when a hoster dies or a copy is lost:
+
+- **Host rotation.** `hosts.audit()` probes every configured host; a host that
+  cannot be reached is marked down for `host_down_minutes` and dropped from
+  `upload_targets`, so uploads fail fast instead of retrying a dead API. Rate
+  limits pause a host separately (`*_pause_until`). `GET /api/hosts` shows
+  `configured`, `active`, `paused` and `down` per host.
+- **Mirror restore.** A repair job (`reason: repair`) resolves a direct link
+  from a hoster that still serves the row (`hosts.mirror_sources`, Streamtape
+  first) and uploads those bytes to the missing host. This is how a purged row
+  comes back without the original page.
+- **Hourly backup.** `backup.py` snapshots the database with SQLite's backup
+  API, adds `settings.json` (secrets included) and a `manifest.json`, encrypts
+  the tarball with AES-256 and force-pushes it to the `backup` branch of
+  `backup_repo`. Bundles stay in `$OV_HOME/backups`; the key lives in
+  `$OV_HOME/backup_passphrase` (mode 600) or `backup_passphrase`.
+  `GET /api/backup/status` reports the last bundle, `POST /api/backup/run`
+  builds one now.
+
+Restore:
+
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -in onionvault-<stamp>.tar.gz.enc \
+  -out ov.tar.gz -pass env:OV_BACKUP_PASSPHRASE
+tar xzf ov.tar.gz          # ov.db, settings.json, manifest.json
+```
+
+## Quality rules
+
+- Tube sites (PornHub, XVideos, XNXX, xHamster, ...) always go through yt-dlp,
+  which negotiates the real ladder; a downloaded file whose duration is under
+  half the page duration, or four times smaller than the page size hint, is
+  rejected as a preview and the next path runs.
+- Pages that only link a file host (GoFile, PixelDrain, MEGA, MediaFire, often
+  behind `ouo.io`) raise `OffsiteOnly`; the row becomes `external` with the
+  links recorded instead of retrying forever. `GET /api/public/...` callers see
+  no stream for those, and the dashboard lists them separately.
 
 ## Worker protocol
 
@@ -91,7 +138,9 @@ POST /api/worker/remote-complete {job_id, host, remote_id, url, ...}
 POST /api/worker/fail | /defer  {job_id, error}
 ```
 
-All of them need `x-worker-token`. The token is `OV_WORKER_TOKEN` when set,
+All of them need `x-worker-token`. Each claim/heartbeat registers the node, so
+`GET /api/nodes` lists who is working and whether it is still talking (the
+dashboard "Workers" tab also links the VPS console via `vps_novnc_url`). The token is `OV_WORKER_TOKEN` when set,
 otherwise read from `$OV_HOME/worker_token` (auto-generated, 64 hex chars). The
 control plane returns the per-host upload config in the claim response, minus
 hosts that are paused or unconfigured.
@@ -101,7 +150,7 @@ hosts that are paused or unconfigured.
 `/api/health`, `/api/public/catalog`, `/api/public/catalog/meta`,
 `/api/public/catalog/{id}`, `/api/public/status`, `/api/public/thumb/{id}`,
 `/api/public/stream/{id}`, `/api/public/upvid/{id}`,
-`/api/public/embed/{id}/{slot}` (1 doodstream, 2 streamtape, 3 vidmoly, 4 upvid).
+`/api/public/embed/{id}/{slot}` (1 doodstream, 2 streamtape, 3 upvid, 4 third host).
 
 Catalogue items keep the column contract the website already reads: `hd1_*`,
 `hd2_*`, `hd3_*`, `hd4_*`, `backup_*`.
@@ -123,10 +172,11 @@ back. Both refuse to run when the chosen backend is not configured.
 . .venv/bin/activate && python -m pytest -q
 ```
 
-No network: `tests/helpers.py` spins a threaded mock server for the three source
-sites and all four hosters, plus a Turso pipeline mock. 99 tests cover the DB,
-page parsing, adapters, downloads, hosters, the four-host pipeline, storage
-budget, auth, maintenance, cloud sync and the HTTP API.
+No network: `tests/helpers.py` spins a threaded mock server for the source sites
+and all four hosters, plus a Turso pipeline mock. The suite covers the DB, page
+parsing, adapters, downloads, hosters, the upload pipeline, storage budget,
+auth, maintenance, cloud sync, the HTTP API, encrypted backup/restore, host
+rotation, mirror restore and off-site link handling.
 
 ## Deploy
 

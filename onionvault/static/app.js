@@ -133,8 +133,10 @@
       const meta = await api('/api/hosts');
       el('hosts-table').querySelector('tbody').innerHTML = Object.entries(meta.hosts || {}).map(([key, spec]) => `
         <tr><td>${spec.label}</td><td>${spec.slot}</td>
-        <td><span class="badge ${meta.configured.includes(key) ? 'ok' : 'bad'}">${meta.configured.includes(key) ? 'yes' : 'no'}</span></td>
-        <td colspan="4"></td>
+        <td><span class="badge ${(meta.active || []).includes(key) ? 'ok' : (meta.configured || []).includes(key) ? 'warn' : 'bad'}">${
+          (meta.active || []).includes(key) ? 'active' : (meta.configured || []).includes(key) ? 'idle' : 'no key'
+        }</span></td>
+        <td colspan="3">${(meta.down || {})[key] ? `<span class="badge warn">down until ${meta.down[key].replace('T', ' ').slice(0, 16)}</span>` : ''}</td>
         <td><button class="ghost" data-resume="${key}">resume</button></td></tr>`).join('');
       return;
     }
@@ -149,6 +151,42 @@
       await api(`/api/hosts/${button.dataset.resume}/resume`, { method: 'POST', body: '{}' });
       loadHosts();
     }));
+  }
+
+  async function loadNodes() {
+    const data = await api('/api/nodes');
+    const rows = data.nodes || [];
+    el('nodes-table').querySelector('tbody').innerHTML = rows.length
+      ? rows.map((row) => `<tr><td>${row.name}</td><td>${row.kind}</td>
+          <td><span class="badge ${row.online ? 'ok' : 'warn'}">${row.online ? 'online' : 'idle'}</span></td>
+          <td>${row.running}</td><td>${(row.last_seen || '—').replace('T', ' ').replace('Z', '')}</td></tr>`).join('')
+      : '<tr><td colspan="5" class="muted">no worker has claimed a job yet</td></tr>';
+    const local = data.local_workers ? 'local workers on' : 'local workers off (sandbox paused)';
+    el('nodes-summary').textContent = `${rows.length} known node(s), ${local}`;
+    const link = el('novnc-link');
+    if (data.vps && data.vps.novnc) {
+      link.href = data.vps.novnc;
+      link.textContent = data.vps.label ? `Open ${data.vps.label} console` : 'Open VPS console';
+      link.hidden = false;
+    } else {
+      link.hidden = true;
+    }
+  }
+
+  async function loadBackupStatus() {
+    const data = await api('/api/backup/status');
+    const last = data.last_at ? data.last_at.replace('T', ' ').replace('Z', '') : 'never';
+    const when = data.due ? 'due now' : `next in ${data.interval_minutes}m`;
+    el('backup-status').textContent = `last ${last} · ${when} · branch ${data.branch}`;
+  }
+
+  async function runBackup() {
+    el('backup-status').textContent = 'building backup…';
+    const data = await api('/api/backup/run', { method: 'POST', body: '{}' });
+    const info = data.result || {};
+    el('backup-status').textContent = info.error
+      ? `failed: ${info.error}`
+      : `${Math.round((info.bytes || 0) / 1024)} KiB, ${info.media_count || 0} rows${info.pushed ? ' pushed' : ''}`;
   }
 
   async function loadSettings() {
@@ -194,8 +232,12 @@
       if (button.dataset.tab === 'media') loadMedia();
       if (button.dataset.tab === 'sites') loadSites();
       if (button.dataset.tab === 'hosts') loadHosts();
+      if (button.dataset.tab === 'nodes') loadNodes();
       if (button.dataset.tab === 'settings') loadSettings();
     }));
+
+    el('backup-run').addEventListener('click', runBackup);
+    el('nodes-refresh').addEventListener('click', loadNodes);
 
     el('logout').addEventListener('click', async () => {
       await api('/api/logout', { method: 'POST', body: '{}' });
@@ -276,6 +318,7 @@
   async function refresh() {
     try {
       renderStatus(await api('/api/status'));
+      await loadBackupStatus();
       await loadEvents();
     } catch (error) {
       if (String(error) !== 'Error: unauthenticated') console.warn(error);

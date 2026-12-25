@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from .base import HostClient, HostError, UploadResult, as_int
+from .base import HostClient, HostError, UploadResult, as_int, with_scheme
 
 
 class XFileSharingClient(HostClient):
@@ -22,7 +22,7 @@ class XFileSharingClient(HostClient):
         return self.settings.str(f"{self.host}_api").rstrip("/")
 
     def domain(self) -> str:
-        return self.settings.str(self.domain_setting).rstrip("/")
+        return with_scheme(self.settings.str(self.domain_setting))
 
     def configured(self) -> bool:
         return bool(self.key())
