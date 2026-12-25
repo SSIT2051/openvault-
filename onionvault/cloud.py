@@ -385,9 +385,11 @@ class CloudSync:
     def sync(self, db: Db | None = None, *, limit: int | None = None) -> dict[str, Any]:
         db = db or self.db
         batch = limit or self.settings.int("sync_batch")
+        # Rows that already reached the cloud and have changed since come
+        # first: a fresh upload must not queue behind the whole backfill.
         pending = db.query(
             "SELECT * FROM media WHERE synced_at = '' OR updated_at > synced_at "
-            "ORDER BY updated_at ASC LIMIT ?",
+            "ORDER BY CASE WHEN synced_at = '' THEN 1 ELSE 0 END, updated_at ASC LIMIT ?",
             (int(batch),),
         )
         if not pending:

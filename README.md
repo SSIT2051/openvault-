@@ -86,6 +86,11 @@ Groups that matter:
 
 Uploads are the only exit path, so a row with no configured hoster simply waits.
 
+HLS streams need `ffmpeg` on `PATH` (`ffmpeg -version`); `/api/public/status`
+reports it as `pipeline.hls.ffmpeg`. A site that keeps its file on an off-site
+host (cosplaytele links every post to GoFile, for example) has no player to
+read, so the row lands in `external` with the links stored instead of failing.
+
 ## Recovery
 
 Three things keep the archive alive when a hoster dies or a copy is lost:

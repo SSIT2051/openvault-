@@ -79,3 +79,12 @@ def test_a_web_page_answered_instead_of_a_video(state, tmp_path):
     real = tmp_path / "real.mp4"
     real.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
     assert _looks_like_a_page(real) is False
+
+
+def test_a_blob_filename_never_overwrites_the_crawled_title():
+    from onionvault.pipeline import _best_title
+
+    blob = "a" * 256
+    assert _best_title(blob, "你的小辣椒震撼直播 - 91短视频") == "你的小辣椒震撼直播 - 91短视频"
+    assert _best_title("Real Video Title", "crawled") == "Real Video Title"
+    assert _best_title("", "crawled") == "crawled"

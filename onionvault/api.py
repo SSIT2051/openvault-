@@ -392,6 +392,23 @@ def create_app(state: AppState | None = None) -> FastAPI:
         job = state.db.enqueue("download", media_id, {"reason": "retry"})
         return {"ok": True, "job": job}
 
+    @app.post("/api/maintenance/retry-failed")
+    def retry_failed(payload: dict | None = None):
+        """Put failed rows back in the queue after a fix, filtered by site."""
+        body = payload or {}
+        site = str(body.get("site") or "").strip()
+        limit = max(1, min(int(body.get("limit") or 200), 5000))
+        rows = state.db.query(
+            "SELECT id FROM media WHERE status = 'failed' AND page_url LIKE ? "
+            "ORDER BY id DESC LIMIT ?",
+            (f"%{site}%", limit),
+        )
+        for row in rows:
+            state.db.set_status(int(row["id"]), "pending", "")
+        if rows:
+            state.maintenance.refill_downloads()
+        return {"ok": True, "requeued": len(rows), "site": site}
+
     @app.post("/api/media/{media_id}/mirror")
     def mirror_media(media_id: int):
         row = state.db.media(media_id)

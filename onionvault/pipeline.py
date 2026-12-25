@@ -260,7 +260,7 @@ class Pipeline:
             size=int(result.size),
             bytes_done=int(result.size),
             duration=float(result.duration or media.get("duration") or 0),
-            title=(result.title or media.get("title") or "")[:300],
+            title=_best_title(result.title, media.get("title") or "")[:300],
             thumb_url=result.thumb or media.get("thumb_url") or "",
             url=(result.referer and media.get("url")) or media.get("url") or "",
             tags=media.get("tags") or result.tags or "",
@@ -570,6 +570,20 @@ class Pipeline:
                 for key, client in hosts.clients(self.settings).items()
             },
         }
+
+
+def _best_title(downloaded: str | None, crawled: str) -> str:
+    """Keep the crawled name when the downloader only echoed a blob id.
+
+    An obfuscated HLS file makes yt-dlp return the 256-character file stem as
+    its title, which is worse than the name the site already gave us.
+    """
+    candidate = (downloaded or "").strip()
+    if candidate and " " in candidate:
+        return candidate
+    if candidate and len(candidate) < 60:
+        return candidate
+    return crawled or candidate
 
 
 def _quality(result: Any) -> dict[str, Any]:

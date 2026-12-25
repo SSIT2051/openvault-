@@ -330,3 +330,16 @@ def test_login_sets_hardened_cookie(anon):
     cookie = response.headers["set-cookie"]
     assert "HttpOnly" in cookie
     assert "SameSite=lax" in cookie or "samesite=lax" in cookie.lower()
+
+
+def test_retry_failed_requeues_only_the_named_site(admin, state):
+    broken = state.db.add_media("https://91porna.com/view/1", title="a")
+    other = state.db.add_media("https://jav.guru/1", title="b")
+    for media_id in (broken, other):
+        state.db.set_status(media_id, "failed", "old bug")
+
+    response = admin.post("/api/maintenance/retry-failed", json={"site": "91porna", "limit": 10})
+
+    assert response.status_code == 200 and response.json()["requeued"] == 1
+    assert state.db.media(broken)["status"] == "pending"
+    assert state.db.media(other)["status"] == "failed"
