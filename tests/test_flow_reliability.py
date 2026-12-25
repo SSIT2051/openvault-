@@ -510,3 +510,18 @@ def test_a_file_no_hoster_can_repeat_is_a_plain_failure(state):
 
     row = state.db.hosts_for(media_id)["streamtape"]
     assert row["status"] == "failed" and "local file missing" in row["error"]
+
+
+def test_resume_also_clears_the_outage_window(state):
+    """Pressing resume must make the hoster usable again, not just unpause it."""
+    from onionvault import hosts as host_mod
+
+    host_mod.mark_down(state.settings, "hoster3", "write timed out")
+    host_mod.pause_host(state.settings, "hoster3")
+    assert host_mod.is_down(state.settings, "hoster3") and host_mod.is_paused(state.settings, "hoster3")
+
+    host_mod.resume_host(state.settings, "hoster3")
+
+    assert not host_mod.is_down(state.settings, "hoster3")
+    assert not host_mod.is_paused(state.settings, "hoster3")
+    assert host_mod.is_down(state.settings, "hoster3") is False

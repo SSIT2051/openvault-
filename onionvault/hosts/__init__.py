@@ -227,8 +227,18 @@ def pause_host(settings: Settings, host: str, minutes: int | None = None) -> str
     return stamp
 
 
+def clear_down(settings: Settings, host: str) -> None:
+    settings.set_many({
+        f"{host}_down_until": "",
+        f"{host}_down_detail": "",
+        f"{host}_down_hits": "0",
+    })
+
+
 def resume_host(settings: Settings, host: str) -> None:
+    """The operator says "use it now", so the back-off goes too."""
     settings.set(f"{host}_pause_until", "")
+    clear_down(settings, host)
 
 
 def down_until(settings: Settings, host: str) -> str:
@@ -261,14 +271,6 @@ def mark_down(settings: Settings, host: str, detail: str = "") -> str:
         f"{host}_down_hits": str(hits),
     })
     return stamp
-
-
-def clear_down(settings: Settings, host: str) -> None:
-    settings.set_many({
-        f"{host}_down_until": "",
-        f"{host}_down_detail": "",
-        f"{host}_down_hits": "0",
-    })
 
 
 def note_failure(settings: Settings, host: str, exc: Exception) -> None:
