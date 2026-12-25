@@ -426,15 +426,18 @@ def create_app(state: AppState | None = None) -> FastAPI:
     def list_nodes():
         """Worker nodes that recently talked to us, plus the VPS/console link."""
         running = state.db.node_running()
+        activity = state.db.node_last_activity()
         nodes = state.db.nodes()
         for row in nodes:
+            row["last_seen"] = row["last_seen"] or activity.get(row["name"], "")
             row["running"] = running.get(row["name"], 0)
             row["online"] = _fresh(row["last_seen"], 180)
         known = {row["name"] for row in nodes}
         for name, count in running.items():
             if name not in known:
-                nodes.append({"name": name, "kind": "worker", "last_seen": "", "running": count,
-                              "online": True, "detail": {}})
+                seen = activity.get(name, "")
+                nodes.append({"name": name, "kind": "worker", "last_seen": seen, "running": count,
+                              "online": _fresh(seen, 180), "detail": {}})
         return {
             "nodes": nodes,
             "local_workers": state.settings.bool("local_workers_enabled"),

@@ -292,3 +292,19 @@ def test_tube_hosts_prefer_ytdlp(state):
     assert downloader._prefer_ytdlp(tube, [])
     other = {"page_url": "https://jav.guru/12345/clip/", "site_id": None}
     assert not downloader._prefer_ytdlp(other, ["https://cdn.example/1080p.mp4"])
+
+
+# ------------------------------------------------------------------ node view
+
+
+def test_nodes_report_local_activity(admin, state):
+    site_id = state.db.add_site("https://example.com/", adapter="generic", config={})
+    media_id = state.db.add_media("https://example.com/v/2", site_id=site_id)
+    state.db.enqueue("download", media_id, {})
+    assert state.db.claim_job("download", "vps-ssit")
+
+    payload = admin.get("/api/nodes").json()
+    node = next(row for row in payload["nodes"] if row["name"] == "vps-ssit")
+    assert node["running"] == 1
+    assert node["last_seen"], "a node without heartbeats still shows its last job time"
+    assert node["online"] is True

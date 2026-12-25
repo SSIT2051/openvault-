@@ -547,6 +547,15 @@ class Db:
                 row["detail"] = {}
         return rows
 
+    def node_last_activity(self) -> dict[str, str]:
+        """Latest job timestamp per node, for nodes that never send heartbeats."""
+        return {
+            str(row["node"]): str(row["ts"] or "")
+            for row in self.query(
+                "SELECT node, MAX(updated_at) AS ts FROM jobs WHERE node != '' GROUP BY node"
+            )
+        }
+
     def node_running(self) -> dict[str, int]:
         return {
             str(row["node"]): int(row["n"])
