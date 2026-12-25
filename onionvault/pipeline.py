@@ -220,6 +220,8 @@ class Pipeline:
             title=(result.title or media.get("title") or "")[:300],
             thumb_url=result.thumb or media.get("thumb_url") or "",
             url=(result.referer and media.get("url")) or media.get("url") or "",
+            tags=media.get("tags") or result.tags or "",
+            raw=json.dumps(_quality(result), ensure_ascii=False),
             status="uploading",
             error="",
         )
@@ -425,6 +427,21 @@ class Pipeline:
                 for key, client in hosts.clients(self.settings).items()
             },
         }
+
+
+def _quality(result: Any) -> dict[str, Any]:
+    """Resolution/codec facts kept on the row so the site can label a stream."""
+    return {
+        key: value
+        for key, value in {
+            "width": getattr(result, "width", 0),
+            "height": getattr(result, "height", 0),
+            "vcodec": getattr(result, "vcodec", ""),
+            "acodec": getattr(result, "acodec", ""),
+            "method": getattr(result, "method", ""),
+        }.items()
+        if value
+    }
 
 
 def _payload(job: dict[str, Any]) -> dict[str, Any]:

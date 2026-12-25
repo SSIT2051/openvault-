@@ -33,11 +33,6 @@ HOST_COLUMNS = {
         "page": "upvid_page",
         "thumb": "upvid_thumb",
     },
-    "vidmoly": {
-        "remote_id": "vidmoly_id",
-        "url": "vidmoly_url",
-        "embed": "vidmoly_embed",
-    },
 }
 
 PUBLIC_STATUSES = ("uploaded", "purged", "downloaded", "uploading")

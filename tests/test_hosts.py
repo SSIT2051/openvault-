@@ -53,11 +53,8 @@ def test_streamtape_upload_and_direct_link(configured, mock, tmp_path):
 
 def test_xfilesharing_hosts_use_their_own_embed_templates(configured, mock, tmp_path):
     clients = hosts.clients(configured.settings)
-    vidmoly = clients["vidmoly"].upload(_video(tmp_path))
     upvid = clients["upvid"].upload(_video(tmp_path))
-    assert vidmoly.embed == "https://vidmoly.example/embed-vi1.html"
     assert upvid.embed == "https://upvid.example/e/up1"
-    assert clients["vidmoly"].probe()["ok"] is True
     assert clients["upvid"].probe()["ok"] is True
 
 
@@ -107,12 +104,12 @@ def test_queue_repairs_queues_missing_mirrors(configured, tmp_path):
     configured.db.set_status(media_id, "uploaded")
 
     queued = hosts.queue_repairs(configured.db, configured.settings)
-    assert set(queued) == {"doodstream", "streamtape", "vidmoly", "upvid"}
+    assert set(queued) == {"doodstream", "streamtape", "upvid"}
     # doodstream already mirrors this row, the other hosts need a re-download
     assert queued["doodstream"] == 0
     assert queued["streamtape"] == 1
     kinds = configured.db.job_counts()
-    assert kinds["download"]["queued"] == 3
+    assert kinds["download"]["queued"] == 2
 
     # a local file turns repairs into upload jobs
     path = tmp_path / "clip.mp4"
@@ -121,7 +118,7 @@ def test_queue_repairs_queues_missing_mirrors(configured, tmp_path):
     configured.db.execute("DELETE FROM jobs")
     queued = hosts.queue_repairs(configured.db, configured.settings)
     assert queued["streamtape"] == 1
-    assert configured.db.job_counts()["upload"]["queued"] == 3
+    assert configured.db.job_counts()["upload"]["queued"] == 2
 
 
 def test_paused_host_is_skipped_by_repairs(configured):

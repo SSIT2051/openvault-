@@ -8,11 +8,36 @@ from __future__ import annotations
 
 import json
 import threading
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-MP4_BYTES = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4000
+def _make_mp4() -> bytes:
+    """A real one-second clip: the downloader runs ffprobe on every file it keeps."""
+    try:
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "clip.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest",
+                    str(target), "-y",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=120,
+            )
+            return target.read_bytes()
+    except Exception:
+        return b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 4000
+
+
+MP4_BYTES = _make_mp4()
 
 Route = Callable[[dict[str, Any]], tuple[int, Any, dict[str, str]]]
 
@@ -172,9 +197,9 @@ def install_hosters(mock: MockHTTP, prefix: str = "") -> dict[str, str]:
 
     mock.route("POST", f"{prefix}/st/upload", st_upload)
 
-    # --- Vidmoly + UpVid (XFileSharing style) ----------------------------
-    for slug in ("vi", "uv"):
-        host = "vidmoly" if slug == "vi" else "upvid"
+    # --- UpVid (XFileSharing style) --------------------------------------
+    for slug in ("uv",):
+        host = "upvid"
         mock.route(
             "GET",
             f"{prefix}/{slug}/upload/server",
@@ -210,7 +235,6 @@ def install_hosters(mock: MockHTTP, prefix: str = "") -> dict[str, str]:
     return {
         "doodstream_api": f"{base}{prefix}/dood",
         "streamtape_api": f"{base}{prefix}/st",
-        "vidmoly_api": f"{base}{prefix}/vi",
         "upvid_api": f"{base}{prefix}/uv",
         "base": base,
         "prefix": prefix,
@@ -228,9 +252,6 @@ def hoster_settings(mock: MockHTTP, prefix: str = "") -> dict[str, Any]:
         "streamtape_key": "st-key",
         "streamtape_api": endpoints["streamtape_api"],
         "streamtape_domain": "https://streamtape.example",
-        "vidmoly_key": "vi-key",
-        "vidmoly_api": endpoints["vidmoly_api"],
-        "vidmoly_domain": "https://vidmoly.example",
         "upvid_key": "uv-key",
         "upvid_api": endpoints["upvid_api"],
         "upvid_domain": "https://upvid.example",

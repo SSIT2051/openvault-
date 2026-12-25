@@ -64,7 +64,7 @@ def test_full_pipeline_download_upload_purge(wired, mock):
     for row in wired.db.media_list(limit=10):
         media_id = int(row["id"])
         host_rows = wired.db.hosts_for(media_id)
-        assert set(host_rows) == {"doodstream", "streamtape", "vidmoly", "upvid"}
+        assert set(host_rows) == {"doodstream", "streamtape", "upvid"}
         assert all(entry["status"] == "uploaded" for entry in host_rows.values())
         assert host_rows["doodstream"]["url"].startswith("https://dood.example/e/")
         assert host_rows["streamtape"]["url"].startswith("https://streamtape.example/v/")
@@ -75,7 +75,7 @@ def test_full_pipeline_download_upload_purge(wired, mock):
 
     assert mock.state["files"]["doodstream"]
     assert wired.db.job_counts()["download"]["done"] == 2
-    assert wired.db.job_counts()["upload"]["done"] == 8
+    assert wired.db.job_counts()["upload"]["done"] == 6
 
     kinds = {event["kind"] for event in wired.db.events(limit=50)}
     assert {"crawl", "download", "upload", "purge"} <= kinds
@@ -155,7 +155,7 @@ def test_remote_worker_claims_and_completes_over_http(wired, mock):
         payload = claimed.json()
         job = payload["job"]
         assert payload["media"]["page_url"].endswith("/site/v/1")
-        assert set(payload["upload"]) == {"doodstream", "streamtape", "vidmoly", "upvid"}
+        assert set(payload["upload"]) == {"doodstream", "streamtape", "upvid"}
 
         completed = client.post(
             "/api/worker/complete",
@@ -168,12 +168,11 @@ def test_remote_worker_claims_and_completes_over_http(wired, mock):
         assert body["uploads"] == {
             "doodstream": "ok",
             "streamtape": "ok",
-            "vidmoly": "ok",
             "upvid": "ok",
         }
         media_id = body["media_id"]
         rows = wired.db.hosts_for(media_id)
-        assert len(rows) == 4
+        assert len(rows) == 3
         assert wired.db.job(int(job["id"]))["status"] == "done"
 
 
@@ -223,8 +222,8 @@ def test_maintenance_refills_lost_upload_jobs(wired, mock):
 
     wired.db.execute("DELETE FROM jobs WHERE kind = 'upload'")
     queued = wired.maintenance.refill_uploads()
-    assert queued == 4
-    assert wired.db.job_counts()["upload"]["queued"] == 4
+    assert queued == 3
+    assert wired.db.job_counts()["upload"]["queued"] == 3
     assert wired.db.media(media_id)["status"] == "uploading"
 
 

@@ -223,7 +223,6 @@ def create_app(state: AppState | None = None) -> FastAPI:
             row.get("url") or "",
             (host_rows.get("streamtape") or {}).get("url") or "",
             (host_rows.get("upvid") or {}).get("url") or "",
-            (host_rows.get("vidmoly") or {}).get("url") or "",
         ]
         target = next((url for url in candidates if url), "")
         if not target:
@@ -241,7 +240,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/public/embed/{media_id}/{slot}")
     def public_embed(media_id: int, slot: int):
-        mapping = {1: "doodstream", 2: "streamtape", 3: "vidmoly", 4: "upvid"}
+        mapping = {1: "doodstream", 2: "streamtape", 3: "upvid", 4: "upvid"}
         host = mapping.get(int(slot))
         if not host:
             raise HTTPException(status_code=404, detail="bad slot")
@@ -718,9 +717,6 @@ def _public_item(media: dict[str, Any], host_rows: dict[str, dict[str, Any]]) ->
         item["hd3_type"] = "video"
         item["backup_stream"] = item["hd3_stream"]
         item["backup_type"] = "video"
-    if (host_rows.get("vidmoly") or {}).get("embed") or (host_rows.get("vidmoly") or {}).get("url"):
-        item["hd4_embed"] = f"/api/public/embed/{media_id}/3"
-        item["hd4_open"] = f"/api/public/embed/{media_id}/3"
     return item
 
 

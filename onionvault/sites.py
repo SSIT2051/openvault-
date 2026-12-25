@@ -29,6 +29,7 @@ class FoundMedia:
     page_url: str
     title: str = ""
     thumb: str = ""
+    tags: str = ""
 
 
 @dataclass
@@ -48,15 +49,20 @@ class SiteContext:
             data = raw
         return data.get(key, default)
 
-    def get(self, url: str, timeout: int | None = None) -> html_page.PageInfo:
-        status, body, final = html_request(self.http, url, timeout or self.settings.int("http_timeout"))
+    def get(self, url: str, timeout: int | None = None, referer: str = "") -> html_page.PageInfo:
+        status, body, final = html_request(
+            self.http, url, timeout or self.settings.int("http_timeout"), referer=referer
+        )
         info = html_page.parse(body, final)
         info.url = final
         return info
 
 
-def html_request(sess: requests.Session, url: str, timeout: int = 30) -> tuple[int, str, str]:
-    resp = sess.get(url, timeout=timeout, allow_redirects=True)
+def html_request(
+    sess: requests.Session, url: str, timeout: int = 30, referer: str = ""
+) -> tuple[int, str, str]:
+    headers = {"Referer": referer} if referer else None
+    resp = sess.get(url, timeout=timeout, allow_redirects=True, headers=headers)
     resp.encoding = resp.encoding or "utf-8"
     return resp.status_code, resp.text, str(resp.url)
 
@@ -86,6 +92,7 @@ class Adapter:
                     page_url=page.url,
                     title=page.meta("og:title") or page.title,
                     thumb=page.meta("og:image", "twitter:image"),
+                    tags=", ".join(page.tags()),
                 )
             ]
         if ctx.cfg("item_re") and not re.search(ctx.cfg("item_re"), page.url):
@@ -96,6 +103,7 @@ class Adapter:
                     page_url=page.url,
                     title=page.title,
                     thumb=page.meta("og:image", "twitter:image", "poster"),
+                    tags=", ".join(page.tags()),
                 )
             ]
         return []
@@ -112,14 +120,120 @@ class Adapter:
     def resolve(self, ctx: SiteContext, url: str, page: html_page.PageInfo | None = None) -> dict:
         info = page or ctx.get(url)
         streams = info.streams()
+        duration = _duration(info.meta("og:video:duration", "video:duration"))
+        headers: dict[str, str] = {}
+        if not streams:
+            streams, duration = self._follow_embeds(ctx, info, duration)
+        api = self._player_api(ctx, url, info)
+        if api.get("streams"):
+            streams = api["streams"] + [url for url in streams if url not in api["streams"]]
+            headers = api.get("headers") or {}
+            duration = duration or api.get("duration") or 0.0
         return {
             "stream_url": streams[0] if streams else "",
             "candidates": streams[:6],
             "title": info.title,
-            "thumb": info.meta("og:image", "twitter:image", "poster"),
-            "duration": _duration(info.meta("og:video:duration", "video:duration")),
+            "thumb": info.meta("og:image", "twitter:image", "poster") or info.meta("poster"),
+            "duration": duration,
             "referer": url,
+            "headers": headers,
         }
+
+    def _player_api(self, ctx: SiteContext, url: str, info: html_page.PageInfo) -> dict:
+        """Sites whose player asks an API for signed manifests (config: player_api)."""
+        cfg = ctx.cfg("player_api") or {}
+        if not isinstance(cfg, dict) or not cfg.get("url"):
+            return {}
+        media_id = _player_id(cfg, url, info)
+        if not media_id:
+            return {}
+        endpoint = str(cfg["url"]).replace("{id}", str(media_id))
+        method = str(cfg.get("method") or "GET").upper()
+        try:
+            if method == "POST":
+                resp = ctx.http.post(endpoint, json=cfg.get("body") or {}, timeout=30,
+                                     headers={"Referer": url})
+            else:
+                resp = ctx.http.get(endpoint, timeout=30, headers={"Referer": url})
+            payload = resp.json()
+        except (requests.RequestException, ValueError):
+            return {}
+        node: Any = payload
+        for key in str(cfg.get("path") or "data.streams").split("."):
+            node = node.get(key) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            return {}
+        order = cfg.get("pick") or ["main", "h264", "hevc", "preview"]
+        streams = [str(node[key]) for key in order if isinstance(node.get(key), str) and node[key]]
+        streams += [str(v) for v in node.values() if isinstance(v, str) and v not in streams]
+        headers = {}
+        cdn_path = cfg.get("headers_from")
+        if cdn_path:
+            cdn: Any = payload
+            for key in str(cdn_path).split("."):
+                cdn = cdn.get(key) if isinstance(cdn, dict) else None
+            if isinstance(cdn, dict) and cdn.get("authKey") and cdn.get("authValue"):
+                headers[str(cdn["authKey"])] = str(cdn["authValue"])
+        return {"streams": streams, "headers": headers}
+
+    def _follow_embeds(
+        self, ctx: SiteContext, info: html_page.PageInfo, duration: float = 0.0, hops: int = 12
+    ) -> tuple[list[str], float]:
+        """Player pages hide the media behind one or two iframes; walk them."""
+        seen: set[str] = set()
+        home = html_page.site_host(info.url)
+        queue = sorted(
+            list(info.iframes) + list(info.embeds()),
+            key=lambda url: 0 if html_page.site_host(url) == home else 1,
+        )
+        streams: list[str] = []
+        while queue and hops > 0:
+            hops -= 1
+            embed = html_page.urljoin(info.url, queue.pop(0))
+            if embed in seen:
+                continue
+            seen.add(embed)
+            try:
+                inner = ctx.get(embed, referer=info.url)
+            except requests.RequestException:
+                continue
+            streams.extend(inner.streams())
+            if streams:
+                break
+            if not duration:
+                duration = _duration(inner.meta("og:video:duration", "video:duration"))
+            inner.iframes + inner.embeds()
+            queue.extend(
+                sorted(
+                    (link for link in inner.iframes + inner.embeds() if link not in seen),
+                    key=lambda url: 0 if html_page.site_host(url) == home else 1,
+                )
+            )
+        return _best(streams), duration
+
+
+def _player_id(cfg: dict[str, Any], url: str, info: html_page.PageInfo) -> str:
+    """Resolve the id a player API expects from the page URL, markup or a regex."""
+    source = str(cfg.get("id_from") or "query")
+    if source.startswith("query:"):
+        match = re.search(r"[?&]%s=([^&]+)" % re.escape(source.split(":", 1)[1]), url)
+        return match.group(1) if match else ""
+    if source.startswith("attr:"):
+        match = re.search(r"%s=['\"]([^'\"]+)['\"]" % re.escape(source.split(":", 1)[1]), info.html)
+        return match.group(1) if match else ""
+    if source.startswith("re:"):
+        match = re.search(source.split(":", 1)[1], info.html)
+        return match.group(1) if match and match.groups() else ""
+    return ""
+
+
+def _best(streams: list[str]) -> list[str]:
+    """Drop duplicate URLs and prefer real files over playlist-only duplicates."""
+    out: list[str] = []
+    for url in streams:
+        if url and url not in out:
+            out.append(url)
+    return out
 
 
 class SitemapAdapter(Adapter):
@@ -254,7 +368,7 @@ class XFileAdapter(Adapter):
             }
         for embed in info.embeds()[:4]:
             try:
-                inner = ctx.get(embed)
+                inner = ctx.get(embed, referer=info.url)
             except requests.RequestException:
                 continue
             inner_streams = inner.streams()

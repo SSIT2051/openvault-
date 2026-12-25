@@ -1,7 +1,7 @@
 """Hoster registry: which hosts exist, which are configured, audit and repair.
 
 Slot numbers match the public site: 1 = Doodstream (HD1), 2 = Streamtape (HD2),
-3 = Vidmoly (HD4), 4 = UpVid (HD3 / backup).
+3 = UpVid (HD3 / backup).
 """
 
 from __future__ import annotations
@@ -16,17 +16,16 @@ from ..db import Db
 from .base import HostClient, HostError, UploadResult
 from .doodstream import DoodstreamClient
 from .streamtape import StreamtapeClient
-from .vidmoly import UpVidClient, VidmolyClient
+from .upvid import UpVidClient
 
 HOST_CLASSES: dict[str, type[HostClient]] = {
     "doodstream": DoodstreamClient,
     "streamtape": StreamtapeClient,
-    "vidmoly": VidmolyClient,
     "upvid": UpVidClient,
 }
 
 # Public labels: hd3 is UpVid, hd4 is Vidmoly (matches the live website).
-PUBLIC_SLOTS = {"hd1": "doodstream", "hd2": "streamtape", "hd3": "upvid", "hd4": "vidmoly"}
+PUBLIC_SLOTS = {"hd1": "doodstream", "hd2": "streamtape", "hd3": "upvid"}
 
 
 @dataclass

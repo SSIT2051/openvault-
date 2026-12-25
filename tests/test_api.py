@@ -208,7 +208,7 @@ def test_events_endpoint(admin, state):
 def test_hosts_endpoints(admin, state, mock):
     state.settings.set_many(hoster_settings(mock))
     body = admin.get("/api/hosts").json()
-    assert body["configured"] == ["doodstream", "streamtape", "vidmoly", "upvid"]
+    assert body["configured"] == ["doodstream", "streamtape", "upvid"]
     assert body["hosts"]["doodstream"]["label"]
     assert body["paused"]["doodstream"] in {"", None}
 
@@ -280,7 +280,9 @@ def test_public_embed_and_stream(anon, state, mock):
     redirect = anon.get(f"/api/public/embed/{media_id}/2", follow_redirects=False)
     assert redirect.headers["location"] == "https://streamtape.com/e/s1"
 
-    assert anon.get(f"/api/public/embed/{media_id}/3", follow_redirects=False).status_code == 404
+    assert anon.get(f"/api/public/embed/{media_id}/3", follow_redirects=False).headers["location"] == (
+        "https://upvid.io/e/u1"
+    )
 
     stream = anon.get(f"/api/public/stream/{media_id}", follow_redirects=False)
     assert stream.status_code == 302

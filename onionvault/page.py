@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -21,8 +23,10 @@ class _Parser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.links: list[str] = []
         self.anchors: list[tuple[str, str]] = []
+        self.rel_tags: list[tuple[str, str]] = []
         self._anchor_href = ""
         self._anchor_text: list[str] = []
+        self._anchor_rel = ""
         self.videos: list[str] = []
         self.sources: list[str] = []
         self.iframes: list[str] = []
@@ -38,6 +42,7 @@ class _Parser(HTMLParser):
             self.links.append(attr["href"])
             self._anchor_href = attr["href"]
             self._anchor_text = []
+            self._anchor_rel = attr.get("rel", "")
         elif tag == "video":
             if attr.get("src"):
                 self.videos.append(attr["src"])
@@ -60,7 +65,10 @@ class _Parser(HTMLParser):
         if tag == "title":
             self._in_title = False
         elif tag == "a" and self._anchor_href:
-            self.anchors.append((self._anchor_href, " ".join(self._anchor_text).strip()))
+            text = " ".join(self._anchor_text).strip()
+            self.anchors.append((self._anchor_href, text))
+            if "tag" in self._anchor_rel.split() and text:
+                self.rel_tags.append((self._anchor_href, text))
             self._anchor_href = ""
             self._anchor_text = []
 
@@ -87,6 +95,7 @@ class PageInfo:
     text: str = ""
     html: str = ""
     anchors: list[tuple[str, str]] = field(default_factory=list)
+    rel_tags: list[tuple[str, str]] = field(default_factory=list)
 
     def meta(self, *keys: str) -> str:
         for key in keys:
@@ -94,6 +103,28 @@ class PageInfo:
             if value:
                 return value
         return ""
+
+    def tags(self, limit: int = 20) -> list[str]:
+        """Category/tag labels: rel=tag anchors, /tag/ links and the keywords meta."""
+        out: list[str] = []
+        for _href, text in self.rel_tags:
+            out.append(text)
+        for href, text in self.anchors:
+            if re.search(r"/(?:tag|tags|category|categories)/[^/?#]+", href) and text:
+                out.append(text)
+        for value in (self.meta("keywords"), self.meta("article:tag"), self.meta("video:tag")):
+            out.extend(part.strip() for part in value.split(","))
+        seen: set[str] = set()
+        tags: list[str] = []
+        for raw in out:
+            tag = re.sub(r"\s+", " ", raw).strip(" ,.")
+            key = tag.lower()
+            if tag and key not in seen and len(tag) <= 60:
+                seen.add(key)
+                tags.append(tag)
+            if len(tags) >= limit:
+                break
+        return tags
 
     def streams(self) -> list[str]:
         """Ordered direct-stream candidates found in markup."""
@@ -111,6 +142,7 @@ class PageInfo:
             if value:
                 out.append(value)
         out.extend(match.group(0) for match in _STREAM_RE.finditer(self.html))
+        out.extend(unpacked_urls(self.html))
         seen: set[str] = set()
         ordered: list[str] = []
         for url in out:
@@ -121,7 +153,14 @@ class PageInfo:
         return ordered
 
     def embeds(self) -> list[str]:
-        return [absolute(self.url, src) for src in self.iframes if absolute(self.url, src)]
+        out = [absolute(self.url, src) for src in self.iframes if absolute(self.url, src)]
+        out.extend(player_token_urls(self.html))
+        out.extend(decoded_iframes(self.html, self.url))
+        for url in unpacked_urls(self.html):
+            if not _STREAM_RE.match(url):
+                out.append(absolute(self.url, url))
+        seen: set[str] = set()
+        return [url for url in out if url and not (url in seen or seen.add(url))]
 
 
 def absolute(base: str, href: str) -> str:
@@ -204,3 +243,81 @@ def parse_sitemap(body: str, base: str) -> tuple[list[str], list[str]]:
     nested = [u for u in urls if u.lower().endswith(".xml") or "sitemap" in u.lower()]
     pages = [u for u in urls if u not in nested]
     return pages, nested
+
+
+def unpacked_urls(html: str) -> list[str]:
+    """Media URLs hidden in Dean Edwards packed JS (very common on tube players)."""
+    out: list[str] = []
+    for match in _PACKED_RE.finditer(html):
+        try:
+            source = _unpack_js(match.group(1), int(match.group(2)), int(match.group(3)), match.group(4))
+        except (ValueError, IndexError):
+            continue
+        out.extend(m.group(0) for m in _STREAM_RE.finditer(source))
+        out.extend(m.group(1) for m in _HLS_KEY_RE.finditer(source))
+    return out
+
+
+def decoded_iframes(html: str, base: str) -> list[str]:
+    """Stream buttons store their iframe URL base64-encoded (wp-btn-iframe plugin)."""
+    out: list[str] = []
+    for match in _IFRAME_B64_RE.finditer(html):
+        raw = match.group(1)
+        try:
+            url = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "replace")
+        except (binascii.Error, ValueError):
+            continue
+        if url.startswith("http"):
+            full = absolute(base, url)
+            if full and full not in out:
+                out.append(full)
+    return out
+
+
+def _unpack_js(payload: str, radix: int, count: int, words: str) -> str:
+    table = words.split("|")
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        try:
+            index = int(token, radix)
+        except ValueError:
+            return token
+        if 0 <= index < len(table) and table[index]:
+            return table[index]
+        return token
+
+    return _WORD_RE.sub(replace, payload)
+
+
+_PACKED_RE = re.compile(
+    r"eval\(function\(p,a,c,k,e,[dr]\)\{.*?\}\('((?:[^'\\]|\\.)*)',(\d+),(\d+),'((?:[^'\\]|\\.)*)'\.split\('\|'\)",
+    re.DOTALL,
+)
+_WORD_RE = re.compile(r"\b[0-9a-zA-Z]+\b")
+_HLS_KEY_RE = re.compile(r"""(?:file|src|source|url)\s*[:=]\s*['"]([^'"]+?\.(?:m3u8|mp4)[^'"]*)['"]""", re.IGNORECASE)
+_IFRAME_B64_RE = re.compile(r"""iframe_url['"]?\s*[:=]\s*['"]([A-Za-z0-9+/=]{16,})['"]""")
+
+
+def player_token_urls(html: str) -> list[str]:
+    """wp-btn-iframe style players build their URL from reversed data-* tokens."""
+    cfg = _PLAYER_CFG_RE.search(html)
+    if not cfg:
+        return []
+    cid, base, rtype, keys_raw = cfg.group(1), cfg.group(2), cfg.group(3), cfg.group(4)
+    keys = re.findall(r"""['"]([^'"]+)['"]""", keys_raw)
+    element = re.search(r"<[^>]*id=['\"]%s['\"][^>]*>" % re.escape(cid), html)
+    if not element or not keys:
+        return []
+    attrs = dict(re.findall(r"""([\w:.-]+)=["']([^"']*)["']""", element.group(0)))
+    token = "".join(attrs.get(key, "") for key in keys)
+    if not token:
+        return []
+    joiner = "" if base.endswith(("/", "?")) else "/"
+    return [f"{base}{joiner}?{rtype}r={token[::-1]}"]
+
+
+_PLAYER_CFG_RE = re.compile(
+    r"cid:\s*['\"]([^'\"]+)['\"].*?base:\s*['\"]([^'\"]+)['\"].*?rtype:\s*['\"]([^'\"]+)['\"].*?keys:\s*\[([^\]]+)\]",
+    re.DOTALL,
+)

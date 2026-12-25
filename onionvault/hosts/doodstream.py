@@ -45,13 +45,7 @@ class DoodstreamClient(HostClient):
             data={"api_key": self.key()},
             progress=progress,
         )
-        result = payload.get("result")
-        if isinstance(result, str) and result:
-            code = result
-        elif isinstance(result, dict):
-            code = result.get("filecode") or result.get("file_code") or ""
-        else:
-            code = payload.get("filecode") or payload.get("file_code") or ""
+        code, embed = _parse_upload(payload)
         if not code:
             raise HostError(self.host, f"upload rejected: {str(payload)[:200]}")
 
@@ -67,8 +61,8 @@ class DoodstreamClient(HostClient):
         return UploadResult(
             host=self.host,
             remote_id=code,
-            url=f"{self.domain()}/e/{code}",
-            embed=f"https://doodstream.com/e/{code}",
+            url=embed or f"{self.domain()}/e/{code}",
+            embed=embed or f"https://doodstream.com/e/{code}",
             page=f"{self.domain()}/d/{code}",
         )
 
@@ -112,3 +106,18 @@ class DoodstreamClient(HostClient):
         except HostError as exc:
             return {"configured": True, "ok": False, "detail": str(exc), "rate_limited": exc.rate_limited}
         return {"configured": True, "ok": True, "detail": "reachable", "sample": len(files)}
+
+
+def _parse_upload(payload: dict[str, Any]) -> tuple[str, str]:
+    """Dood answers either a dict or a one-item list, and may hand back a play domain."""
+    result = payload.get("result")
+    items = result if isinstance(result, list) else [result]
+    candidates = [item for item in items if isinstance(item, dict)]
+    if isinstance(result, str) and result:
+        return result, ""
+    for item in candidates:
+        code = item.get("filecode") or item.get("file_code") or ""
+        if code:
+            return code, str(item.get("protected_embed") or item.get("embed") or "")
+    fallback = payload.get("filecode") or payload.get("file_code") or ""
+    return str(fallback or ""), ""

@@ -149,6 +149,7 @@ class Crawler:
             title=found.title,
             source=html_page.site_host(site.get("url", "")),
             thumb_url=found.thumb,
+            tags=found.tags,
         )
         return media_id is not None
 

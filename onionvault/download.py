@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -13,6 +15,7 @@ from typing import Any, Callable
 
 import requests
 
+from . import http as http_mod
 from . import page as html_page
 from . import sites
 from .config import Settings
@@ -40,6 +43,11 @@ class DownloadResult:
     thumb: str = ""
     method: str = ""
     referer: str = ""
+    width: int = 0
+    height: int = 0
+    vcodec: str = ""
+    acodec: str = ""
+    tags: str = ""
 
 
 def slugify(value: str, fallback: str = "video") -> str:
@@ -109,27 +117,38 @@ class Downloader:
             resolution = {"stream_url": "", "candidates": []}
 
         referer = resolution.get("referer") or media["page_url"]
+        extra = dict(resolution.get("headers") or {})
         candidates = [url for url in [resolution.get("stream_url"), *resolution.get("candidates", [])] if url]
         ffmpeg = shutil.which("ffmpeg") is not None
 
+        if self._prefer_ytdlp(media, candidates):
+            stop_check()
+            try:
+                result = self._ytdlp(media["page_url"], base, referer, report, stop_check, max_bytes, extra)
+                self._check_duration(result, float(resolution.get("duration") or 0))
+                return self._decorate(result, resolution, media)
+            except DownloadError as exc:
+                errors.append(f"yt-dlp first: {exc}")
+
         for url in candidates[:3]:
             stop_check()
-            if url.endswith(".m3u8") and ffmpeg:
+            if re.search(r"\.m3u8(?:[?#]|$)", url) and ffmpeg:
                 try:
-                    result = self._ytdlp(url, base, referer, report, stop_check, max_bytes)
+                    result = self._ytdlp(url, base, referer, report, stop_check, max_bytes, extra)
                     return self._decorate(result, resolution, media)
                 except DownloadError as exc:
                     errors.append(f"hls {url}: {exc}")
                     continue
             try:
-                result = self._direct(url, base, referer, report, stop_check, max_bytes)
+                result = self._direct(url, base, referer, report, stop_check, max_bytes, extra)
                 return self._decorate(result, resolution, media)
             except DownloadError as exc:
                 errors.append(f"direct {url}: {exc}")
 
         stop_check()
         try:
-            result = self._ytdlp(media["page_url"], base, referer, report, stop_check, max_bytes)
+            result = self._ytdlp(media["page_url"], base, referer, report, stop_check, max_bytes, extra)
+            self._check_duration(result, float(resolution.get("duration") or 0))
             result.title = result.title or resolution.get("title") or media.get("title") or ""
             result.thumb = result.thumb or resolution.get("thumb", "")
             return result
@@ -138,6 +157,18 @@ class Downloader:
 
         raise DownloadError("; ".join(errors[-4:]) or "no downloadable stream found")
 
+    def _prefer_ytdlp(self, media: dict[str, Any], candidates: list[str]) -> bool:
+        """Tube sites serve a 360p file inline; yt-dlp negotiates the real ladder."""
+        site = self._site(media)
+        try:
+            config = json.loads(site.get("config") or "{}")
+        except json.JSONDecodeError:
+            config = {}
+        if config.get("prefer_ytdlp"):
+            return True
+        low = re.compile(r"_(?:240|360|480)p\.(?:mp4|m3u8)", re.IGNORECASE)
+        return any(low.search(url) for url in candidates)
+
     @staticmethod
     def _decorate(
         result: DownloadResult, resolution: dict[str, Any], media: dict[str, Any]
@@ -145,7 +176,9 @@ class Downloader:
         """Fill page metadata that the downloader itself does not know."""
         result.title = result.title or resolution.get("title") or media.get("title") or ""
         result.thumb = result.thumb or resolution.get("thumb") or media.get("thumb_url") or ""
-        result.duration = result.duration or float(resolution.get("duration") or 0)
+        # Site metadata is the reference duration: ffprobe rounds short clips and
+        # reports nothing at all for many streamed containers.
+        result.duration = float(resolution.get("duration") or 0) or result.duration
         result.referer = result.referer or resolution.get("referer") or media.get("page_url") or ""
         return result
 
@@ -159,6 +192,7 @@ class Downloader:
         report: ProgressFn,
         stop_check: Callable[[], None],
         max_bytes: int,
+        extra_headers: dict[str, str] | None = None,
     ) -> DownloadResult:
         try:
             import yt_dlp
@@ -205,9 +239,24 @@ class Downloader:
         }
         if ffmpeg:
             opts["format"] = "bv*+ba/b"
+            opts["format_sort"] = ["res", "vcodec:h264", "acodec:aac", "br", "size"]
             opts["merge_output_format"] = "mp4"
         else:
             opts["format"] = "b"
+        if extra_headers:
+            opts.setdefault("http_headers", {}).update(extra_headers)
+        opts["concurrent_fragment_downloads"] = 8
+        opts["continuedl"] = True
+        opts["retries"] = 10
+        opts["fragment_retries"] = 10
+        impersonate = http_mod.impersonation(self.settings)
+        if impersonate:
+            try:
+                from yt_dlp.networking.impersonate import ImpersonateTarget
+
+                opts["impersonate"] = ImpersonateTarget(impersonate)
+            except Exception:
+                pass
         proxy = self.settings.proxy_url()
         if proxy:
             opts["proxy"] = proxy
@@ -227,14 +276,25 @@ class Downloader:
         if max_bytes and size > max_bytes:
             path.unlink(missing_ok=True)
             raise DownloadCancelled(f"file exceeds max_file_gb ({human(size)})")
+        info = info or {}
+        expected = float(info.get("duration") or 0)
+        probe = self._verify(path, expected)
+        tags = info.get("tags") or []
+        if isinstance(tags, list):
+            tags = ", ".join(str(tag) for tag in tags[:20])
         return DownloadResult(
             path=path,
             size=size,
-            title=(info or {}).get("title") or "",
-            duration=float((info or {}).get("duration") or 0),
-            thumb=(info or {}).get("thumbnail") or "",
+            title=info.get("title") or "",
+            duration=probe.get("duration") or expected,
+            thumb=info.get("thumbnail") or "",
             method="yt-dlp",
             referer=referer,
+            width=int(probe.get("width") or 0),
+            height=int(probe.get("height") or 0),
+            vcodec=str(probe.get("vcodec") or ""),
+            acodec=str(probe.get("acodec") or ""),
+            tags=str(tags or ""),
         )
 
     # ------------------------------------------------------------------ direct
@@ -247,6 +307,7 @@ class Downloader:
         report: ProgressFn,
         stop_check: Callable[[], None],
         max_bytes: int,
+        extra_headers: dict[str, str] | None = None,
     ) -> DownloadResult:
         suffix = html_page.extension(url) or ".mp4"
         part = base.with_suffix(suffix + ".part")
@@ -255,6 +316,7 @@ class Downloader:
             "User-Agent": self.settings.str("user_agent"),
             "Referer": referer,
             "Accept": "*/*",
+            **(extra_headers or {}),
         }
         proxy = self.settings.proxy_url()
         proxies = {"http": proxy, "https": proxy} if proxy else None
@@ -310,10 +372,97 @@ class Downloader:
         if received == 0:
             part.unlink(missing_ok=True)
             raise DownloadError("empty response")
+        if total and received < total:
+            part.unlink(missing_ok=True)
+            raise DownloadError(f"truncated transfer {human(received)} of {human(total)}")
         part.replace(final)
+        probe = self._verify(final, 0.0)
         return DownloadResult(
-            path=final, size=received, method="direct", referer=referer
+            path=final,
+            size=received,
+            method="direct",
+            referer=referer,
+            duration=float(probe.get("duration") or 0),
+            width=int(probe.get("width") or 0),
+            height=int(probe.get("height") or 0),
+            vcodec=str(probe.get("vcodec") or ""),
+            acodec=str(probe.get("acodec") or ""),
         )
+
+    def _ffprobe(self, path: Path) -> dict[str, Any]:
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe:
+            return {}
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-print_format",
+                    "json",
+                    "-show_format",
+                    "-show_streams",
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return {}
+        if proc.returncode != 0:
+            return {"error": (proc.stderr or "ffprobe failed").strip()[:200]}
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError:
+            return {"error": "ffprobe json"}
+        video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {})
+        audio = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), {})
+        duration = 0.0
+        try:
+            duration = float((data.get("format") or {}).get("duration") or video.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        return {
+            "duration": duration,
+            "width": int(video.get("width") or 0),
+            "height": int(video.get("height") or 0),
+            "vcodec": str(video.get("codec_name") or ""),
+            "acodec": str(audio.get("codec_name") or ""),
+            "has_video": bool(video),
+        }
+
+    def _verify(self, path: Path, expected: float) -> dict[str, Any]:
+        """Reject corrupt or half-written files before they reach the hosters."""
+        if not self.settings.bool("validate_downloads"):
+            return {}
+        probe = self._ffprobe(path)
+        if probe.get("error"):
+            path.unlink(missing_ok=True)
+            raise DownloadError(f"corrupt download: {probe['error']}")
+        if probe and not probe.get("has_video"):
+            path.unlink(missing_ok=True)
+            raise DownloadError("downloaded file has no video stream")
+        self._check_duration(probe, expected, path)
+        return probe
+
+    def _check_duration(
+        self, result: DownloadResult | dict[str, Any], expected: float, path: Path | None = None
+    ) -> None:
+        probe = result if isinstance(result, dict) else {"duration": result.duration}
+        got = float(probe.get("duration") or 0)
+        if not expected or not got:
+            return
+        ratio = self.settings.float("min_duration_ratio") or 0.95
+        if got < expected * ratio:
+            target = path or (result.path if isinstance(result, DownloadResult) else None)
+            if target:
+                target.unlink(missing_ok=True)
+            raise DownloadError(
+                f"incomplete video: {got:.0f}s of {expected:.0f}s expected "
+                f"(min {ratio * 100:.0f}%)"
+            )
 
     def _locate(self, base: Path) -> Path | None:
         best: Path | None = None

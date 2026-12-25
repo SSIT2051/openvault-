@@ -5,7 +5,20 @@
       "assume_video": true,
       "item_re": "comic/index/detail\\?video_key=\\d+",
       "list_url": "https://91porna.com/comic/index/video?category=now_month_hot",
-      "pages": 1
+      "pages": 1,
+      "player_api": {
+        "headers_from": "data.cdn",
+        "id_from": "query:video_key",
+        "method": "POST",
+        "path": "data.streams",
+        "pick": [
+          "main",
+          "hevc",
+          "preview"
+        ],
+        "url": "https://91porna.com/api/videos/{id}/playback"
+      },
+      "prefer_ytdlp": false
     },
     "depth": 1,
     "enabled": true,
@@ -156,7 +169,8 @@
       "assume_video": true,
       "item_re": "view_video\\.php\\?viewkey=",
       "list_url": "https://www.pornhub.com/",
-      "pages": 1
+      "pages": 1,
+      "prefer_ytdlp": true
     },
     "depth": 1,
     "enabled": true,
@@ -179,7 +193,8 @@
       "assume_video": true,
       "item_re": "/video-[a-z0-9]+/",
       "list_url": "https://www.xnxx.com/",
-      "pages": 1
+      "pages": 1,
+      "prefer_ytdlp": true
     },
     "depth": 1,
     "enabled": true,
@@ -193,7 +208,8 @@
       "assume_video": true,
       "item_re": "/video\\.[a-z0-9]+/",
       "list_url": "https://www.xvideos.com/",
-      "pages": 1
+      "pages": 1,
+      "prefer_ytdlp": true
     },
     "depth": 1,
     "enabled": true,
@@ -207,7 +223,8 @@
       "assume_video": true,
       "item_re": "/videos/[a-z0-9-]+-\\d+$",
       "list_url": "https://xhamster.com/",
-      "pages": 1
+      "pages": 1,
+      "prefer_ytdlp": true
     },
     "depth": 1,
     "enabled": true,
@@ -221,7 +238,8 @@
       "assume_video": true,
       "item_re": "/videos/[a-z0-9-]+-\\d+$",
       "list_url": "https://xhamster.desi/",
-      "pages": 1
+      "pages": 1,
+      "prefer_ytdlp": true
     },
     "depth": 1,
     "enabled": true,

@@ -26,9 +26,6 @@ CLOUD_ROW = {
     "upvid_url": "https://upvid.io/e/uv7001",
     "upvid_page": "https://upvid.io/e/uv7001",
     "upvid_thumb": "https://upvid.io/thumb.jpg",
-    "vidmoly_id": None,
-    "vidmoly_url": None,
-    "vidmoly_embed": None,
     "thumb_url": "https://source.example/thumb.jpg",
     "thumb_splash": False,
     "duration": 61,
@@ -62,7 +59,6 @@ def test_cloud_row_maps_every_host_column(state):
     state.db.set_host(media_id, "doodstream", remote_id="d1", url="https://doodstream.com/e/d1")
     state.db.set_host(media_id, "streamtape", remote_id="s1", url="https://streamtape.com/v/s1/x.mp4")
     state.db.set_host(media_id, "upvid", remote_id="u1", url="https://upvid.io/e/u1", page="https://upvid.io/e/u1", thumb="https://upvid.io/t.jpg")
-    state.db.set_host(media_id, "vidmoly", remote_id="v1", url="https://vidmoly.to/e/v1", embed="https://vidmoly.to/embed-v1.html")
 
     media = state.db.media(media_id)
     row = _sync(state).cloud_row(media, state.db.hosts_for(media_id))
@@ -73,7 +69,6 @@ def test_cloud_row_maps_every_host_column(state):
     assert row["upvid_id"] == "u1"
     assert row["upvid_page"] == "https://upvid.io/e/u1"
     assert row["upvid_thumb"] == "https://upvid.io/t.jpg"
-    assert row["vidmoly_embed"] == "https://vidmoly.to/embed-v1.html"
     assert row["local_path"] == ""
 
 

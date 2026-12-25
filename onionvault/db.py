@@ -751,7 +751,7 @@ class Db:
             "hd1": per_host.get("doodstream", 0),
             "hd2": per_host.get("streamtape", 0),
             "hd3": per_host.get("upvid", 0),
-            "hd4": per_host.get("vidmoly", 0),
+            "hd4": 0,
             "backup": per_host.get("upvid", 0),
             "both": both,
             "all_hosts": all_hosts,
