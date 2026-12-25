@@ -54,9 +54,10 @@ class Storage:
             )
         )
 
-    def can_admit(self, size: int) -> tuple[bool, str]:
+    def can_admit(self, size: int, *, pending: int = 0) -> tuple[bool, str]:
+        """May a download of ``size`` bytes start, given ``pending`` reservations?"""
         budget = self.settings.budget_bytes()
-        used = self.used_bytes()
+        used = self.used_bytes() + max(0, pending)
         if used >= budget:
             return False, f"storage budget {human(budget)} reached"
         if size > 0 and used + size > budget:
@@ -129,6 +130,10 @@ class Storage:
         out: list[Path] = []
         for path in self.media_dir.rglob("*"):
             if not path.is_file() or str(path) in known:
+                continue
+            # yt-dlp leaves .temp/.part residues behind a merged or killed run
+            if ".temp." in path.name or path.suffix in (".part", ".ytdl"):
+                out.append(path)
                 continue
             try:
                 if now - path.stat().st_mtime >= older_than_seconds:

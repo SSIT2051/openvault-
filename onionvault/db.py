@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     reserved_bytes INTEGER NOT NULL DEFAULT 0,
     error TEXT NOT NULL DEFAULT '',
     heartbeat_at TEXT NOT NULL DEFAULT '',
+    run_after TEXT NOT NULL DEFAULT '',
     payload TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -157,6 +158,11 @@ class Db:
     def init_schema(self) -> None:
         with self._write_lock:
             self.conn().executescript(SCHEMA)
+            columns = {
+                row["name"] for row in self.query("PRAGMA table_info(jobs)")
+            }
+            if "run_after" not in columns:
+                self.execute("ALTER TABLE jobs ADD COLUMN run_after TEXT NOT NULL DEFAULT ''")
 
     def close(self) -> None:
         conn = getattr(self._local, "conn", None)
@@ -498,9 +504,10 @@ class Db:
         row = self.one(
             "UPDATE jobs SET status = 'running', node = ?, lease_id = ?, heartbeat_at = ?, "
             "attempts = attempts + 1, updated_at = ?, error = '' "
-            "WHERE id = (SELECT id FROM jobs WHERE kind = ? AND status = 'queued' ORDER BY id LIMIT 1) "
+            "WHERE id = (SELECT id FROM jobs WHERE kind = ? AND status = 'queued' "
+            "AND (run_after = '' OR run_after <= ?) ORDER BY id LIMIT 1) "
             "RETURNING *",
-            (node, lease, now, now, kind),
+            (node, lease, now, now, kind, now),
         )
         return row
 
@@ -573,28 +580,52 @@ class Db:
         self.execute(sql, args)
 
     def job_fail(
-        self, job_id: int, error: str, *, lease_id: str = "", retry: bool = True, max_attempts: int = 3
+        self,
+        job_id: int,
+        error: str,
+        *,
+        lease_id: str = "",
+        retry: bool = True,
+        max_attempts: int = 3,
+        backoff_seconds: int = 120,
     ) -> str:
         job = self.job(job_id)
         if not job:
             return "missing"
         status = "queued" if (retry and int(job["attempts"]) < max_attempts) else "failed"
+        wait = min(3600, backoff_seconds * max(1, int(job["attempts"]))) if status == "queued" else 0
+        run_after = (
+            (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat(timespec="seconds")
+            if wait
+            else ""
+        )
         sql = (
             "UPDATE jobs SET status = ?, error = ?, updated_at = ?, node = '', lease_id = '', "
-            "heartbeat_at = '' WHERE id = ?"
+            "heartbeat_at = '', run_after = ? WHERE id = ?"
         )
-        args: list[Any] = [status, (error or "")[:500], utcnow(), job_id]
+        args: list[Any] = [status, (error or "")[:500], utcnow(), run_after, job_id]
         if lease_id:
             sql += " AND lease_id = ?"
             args.append(lease_id)
         self.execute(sql, args)
         return status
 
-    def job_defer(self, job_id: int, reason: str) -> None:
+    def job_defer(self, job_id: int, reason: str, backoff_seconds: int = 300) -> None:
+        """Put the job back with a growing wait.
+
+        Re-queueing without a delay makes the worker claim the same job in a
+        tight loop, which starves every other job and spins a CPU core.
+        """
+        if backoff_seconds <= 0:
+            until = ""
+        else:
+            attempts = int(self.scalar("SELECT attempts FROM jobs WHERE id = ?", (job_id,), default=1))
+            wait = max(30, min(3600, backoff_seconds * max(1, attempts)))
+            until = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat(timespec="seconds")
         self.execute(
             "UPDATE jobs SET status = 'queued', node = '', lease_id = '', heartbeat_at = '', "
-            "error = ?, updated_at = ? WHERE id = ?",
-            ((reason or "")[:500], utcnow(), job_id),
+            "run_after = ?, error = ?, updated_at = ? WHERE id = ?",
+            (until, (reason or "")[:500], utcnow(), job_id),
         )
 
     def job_counts(self) -> dict[str, dict[str, int]]:
@@ -626,7 +657,8 @@ class Db:
             if ts < cutoff:
                 stale.append(job)
         for job in stale:
-            self.job_defer(job["id"], "lease expired")
+            # The node died; another one should pick the work up at once.
+            self.job_defer(job["id"], "lease expired", backoff_seconds=0)
         return len(stale)
 
     def reset_all_running(self, reason: str = "control restart") -> int:
@@ -634,6 +666,16 @@ class Db:
         for job in jobs:
             self.job_defer(job["id"], reason)
         return len(jobs)
+
+    def job_fail_pending(self, media_id: int, reason: str) -> int:
+        """Cancel queued or running jobs for a row that will never be usable."""
+        rows = self.query(
+            "SELECT id FROM jobs WHERE media_id = ? AND status IN ('queued', 'running')",
+            (media_id,),
+        )
+        for row in rows:
+            self.job_fail(int(row["id"]), reason, retry=False)
+        return len(rows)
 
     def trim_jobs(self, kind: str, keep: int) -> int:
         """Trim the queued tail beyond ``keep`` for a kind. Returns removed count."""

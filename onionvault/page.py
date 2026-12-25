@@ -126,6 +126,36 @@ class PageInfo:
                 break
         return tags
 
+    def duration(self) -> float:
+        """Page duration in seconds: meta tags first, then the player JSON."""
+        for key in ("og:video:duration", "video:duration"):
+            value = self.metas.get(key) or ""
+            try:
+                if float(value) > 0:
+                    return float(value)
+            except ValueError:
+                pass
+        match = re.search(r'"duration"\s*:\s*"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?"', self.html)
+        if match:
+            hours, minutes, seconds = (int(part or 0) for part in match.groups())
+            return float(hours * 3600 + minutes * 60 + seconds)
+        match = re.search(r'"duration"\s*:\s*(\d+(?:\.\d+)?)\s*[,}]', self.html)
+        if match:
+            return float(match.group(1))
+        return 0.0
+
+    def own_ids(self) -> set[str]:
+        """Identifiers the page claims as its own video, as strings."""
+        ids: set[str] = set()
+        for key in ("video_id", "videoId", "vid"):
+            match = re.search(rf'"{key}"\s*:\s*"?(\d{{4,}})"?', self.html)
+            if match:
+                ids.add(match.group(1))
+        canonical = self.meta("og:url") or ""
+        for match in re.finditer(r"/(\d{5,})(?:[/?]|$)", canonical):
+            ids.add(match.group(1))
+        return ids
+
     def streams(self) -> list[str]:
         """Ordered direct-stream candidates found in markup."""
         out: list[str] = []
@@ -161,6 +191,44 @@ class PageInfo:
                 out.append(absolute(self.url, url))
         seen: set[str] = set()
         return [url for url in out if url and not (url in seen or seen.add(url))]
+
+
+_HEIGHT_RE = re.compile(r"(?:^|[^0-9])(1080|720|540|480|360|270|240|180)\s*[pP](?:[^a-z]|$)")
+_TAG_HEIGHTS = {"uhd": 2160, "4k": 2160, "fhd": 1080, "hd": 720, "sd": 480, "low": 270}
+
+
+def stream_height(url: str) -> int:
+    """Best guess at the rendition a stream URL names, 0 when it says nothing."""
+    tail = url.split("?")[0]
+    match = _HEIGHT_RE.search(tail)
+    if match:
+        return int(match.group(1))
+    lowered = tail.lower()
+    for tag, height in _TAG_HEIGHTS.items():
+        if re.search(rf"[._-]{tag}[._-]", lowered):
+            return height
+    return 0
+
+
+def rank_streams(urls: list[str]) -> list[str]:
+    """Order candidates so the highest quality comes first.
+
+    A master playlist carries every rendition and lets the downloader negotiate,
+    so it beats a fixed file; between files the height in the name decides.
+    Ties keep their original order, which preserves the site's own preference.
+    """
+    def score(item: tuple[int, str]) -> tuple[int, int, int]:
+        index, url = item
+        lowered = url.split("?")[0].lower()
+        playlist = lowered.endswith((".m3u8", ".mpd")) or ".m3u8/" in lowered
+        master = playlist and any(tag in lowered for tag in ("master", "urlset", "/m3u8-v", "playlist"))
+        return (
+            3 if master else 2 if playlist else 1,
+            stream_height(url),
+            -index,
+        )
+
+    return [url for _index, url in sorted(enumerate(urls), key=score, reverse=True)]
 
 
 def absolute(base: str, href: str) -> str:

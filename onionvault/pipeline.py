@@ -28,6 +28,7 @@ class Pipeline:
         media_dir: str | Path,
         *,
         stop_event: threading.Event | None = None,
+        host_clients: dict[str, Any] | None = None,
     ):
         self.db = db
         self.settings = settings
@@ -38,10 +39,20 @@ class Pipeline:
         self.crawler = Crawler(db, settings, stop_event=self.stop_event)
         self._threads: list[threading.Thread] = []
         self._crawl_lock = threading.Lock()
+        self._upload_lock = threading.Lock()
         self._host_probe_lock = threading.Lock()
         self._last_probe: dict[str, Any] = {}
         self._last_probe_at = 0.0
         self.started_at = ""
+        self._host_clients = host_clients
+
+    def clients(self) -> dict[str, Any]:
+        return self._host_clients if self._host_clients is not None else hosts.clients(self.settings)
+
+    def targets(self, *, only: list[str] | None = None) -> list[str]:
+        if self._host_clients is None:
+            return hosts.upload_targets(self.settings, only=only)
+        return hosts.upload_targets(self.settings, self._host_clients, only=only)
 
     # ------------------------------------------------------------- lifecycle
 
@@ -164,10 +175,16 @@ class Pipeline:
         self.db.heartbeat(job_id, job.get("lease_id", ""), "download")
 
         size_hint = int(media.get("size") or 0)
-        admitted, reason = self.storage.can_admit(size_hint)
+        # Space for this file plus room for the next one, so a second worker
+        # cannot start something that will not fit and thrash the disk.
+        reserve = int(self.settings.float("download_reserve_gb") * 1024 ** 3)
+        if self.storage.settings.budget_bytes() < 4 * 1024 ** 3:
+            reserve = 0  # a small budget cannot spare headroom
+        need = size_hint + reserve
+        admitted, reason = self.storage.can_admit(need, pending=self._inflight_bytes(job_id))
         if not admitted:
-            freed = self.storage.evict_to_fit(size_hint or self.settings.max_file_bytes())
-            admitted, reason = self.storage.can_admit(size_hint)
+            freed = self.storage.evict_to_fit(need or self.settings.max_file_bytes())
+            admitted, reason = self.storage.can_admit(need, pending=self._inflight_bytes(job_id))
             if not admitted:
                 self.db.job_defer(job_id, reason)
                 self.db.set_status(media_id, "downloaded" if media.get("local_path") else "pending", reason)
@@ -252,6 +269,11 @@ class Pipeline:
         return "done"
 
     def run_upload_job(self, job: dict[str, Any]) -> str:
+        """Upload one file to one hoster. Only one runs at a time, by design."""
+        with self._upload_lock:
+            return self._run_upload_job(job)
+
+    def _run_upload_job(self, job: dict[str, Any]) -> str:
         job_id = int(job["id"])
         payload = _payload(job)
         host = payload.get("host") or ""
@@ -260,21 +282,42 @@ class Pipeline:
             self.db.job_done(job_id)
             return "missing"
 
-        client = hosts.clients(self.settings).get(host)
+        media_id = int(media["id"])
+        client = self.clients().get(host)
         if client is None or not client.configured():
             self.db.job_fail(job_id, f"{host} not configured", retry=False)
             return "skipped"
         if hosts.is_paused(self.settings, host):
-            self.db.job_defer(job_id, f"{host} paused")
+            self.db.set_host(media_id, host, status="deferred", error=f"{host} paused")
+            self.db.job_defer(job_id, f"{host} paused", backoff_seconds=900)
+            return "deferred"
+        if hosts.is_down(self.settings, host):
+            self.db.set_host(media_id, host, status="deferred", error=f"{host} is down")
+            self.db.job_defer(job_id, f"{host} is down", backoff_seconds=900)
             return "deferred"
 
-        media_id = int(media["id"])
         path = media.get("local_path") or ""
         if not path or not Path(path).exists():
             self.db.job_fail(job_id, "local file missing", retry=False)
             self.db.event("upload", f"#{media_id}: local file missing for {host}", level="warn")
             self.db.set_host(media_id, host, status="failed", error="local file missing")
             return "failed"
+
+        ceiling = client.max_upload_bytes()
+        if ceiling:
+            size = Path(path).stat().st_size
+            if size > ceiling:
+                self.db.set_host(
+                    media_id, host, status="skipped",
+                    error=f"{human(size)} is over the {human(ceiling)} limit",
+                )
+                self.db.job_done(job_id)
+                self.db.event(
+                    "upload", f"#{media_id}: {host} skipped, {human(size)} over the limit",
+                    meta={"media_id": media_id, "host": host, "bytes": size},
+                )
+                self._maybe_purge(media_id)
+                return "skipped"
 
         self.db.heartbeat(job_id, job.get("lease_id", ""), "upload")
         try:
@@ -294,18 +337,38 @@ class Pipeline:
                 self.db.set_status(media_id, "downloaded", str(exc))
             return status
 
+        verdict = client.verify(result)
+        if verdict is None:
+            self.db.event(
+                "upload", f"#{media_id} -> {host} uploaded, verification was inconclusive",
+                level="warn", meta={"media_id": media_id, "host": host},
+            )
+        if verdict is False:
+            message = "upload could not be read back from the hoster"
+            hosts.note_failure(self.settings, host, RuntimeError(message))
+            self.db.set_host(media_id, host, status="failed", error=message)
+            status = self.db.job_fail(job_id, message)
+            self.db.event(
+                "upload", f"#{media_id} -> {host} uploaded but unreadable: {message}",
+                level="warn", meta={"media_id": media_id, "host": host},
+            )
+            if status == "failed":
+                self.db.set_status(media_id, "downloaded", message)
+            return status
+
+        hosts.note_success(self.settings, host)
         self._record_upload(media_id, host, result)
         self.db.job_done(job_id)
         self._maybe_purge(media_id)
         return "done"
 
     def queue_uploads(self, media_id: int, *, only: list[str] | None = None) -> list[str]:
-        targets = hosts.upload_targets(self.settings, only=only)
+        targets = self.targets(only=only)
         existing = self.db.hosts_for(media_id)
         queued: list[str] = []
         for host in targets:
             row = existing.get(host)
-            if row and row.get("status") == "uploaded":
+            if row and row.get("status") in ("uploaded", "skipped"):
                 continue
             if self.db.enqueue("upload", media_id, {"host": host}):
                 queued.append(host)
@@ -318,8 +381,8 @@ class Pipeline:
     def upload_to_hosts(self, media_id: int, path: str | Path, *, only: list[str] | None = None) -> dict[str, str]:
         """Upload one local file now (used by the remote-worker completion path)."""
         out: dict[str, str] = {}
-        for host in hosts.upload_targets(self.settings, only=only):
-            client = hosts.clients(self.settings)[host]
+        for host in self.targets(only=only):
+            client = self.clients()[host]
             if hosts.is_paused(self.settings, host):
                 out[host] = "paused"
                 continue
@@ -330,6 +393,7 @@ class Pipeline:
                 self.db.set_host(media_id, host, status="failed", error=str(exc))
                 out[host] = f"failed: {exc}"
                 continue
+            hosts.note_success(self.settings, host)
             self._record_upload(media_id, host, result)
             out[host] = "ok"
         self._maybe_purge(media_id)
@@ -353,13 +417,39 @@ class Pipeline:
             meta={"media_id": media_id, "host": host, "remote_id": result.remote_id},
         )
 
-    def media_mirror_state(self, media_id: int) -> tuple[bool, dict[str, Any]]:
-        targets = hosts.upload_targets(self.settings)
-        rows = self.db.hosts_for(media_id)
-        complete = bool(targets) and all(
-            rows.get(host, {}).get("status") == "uploaded" for host in targets
+    def _inflight_bytes(self, job_id: int) -> int:
+        """Bytes already promised to downloads that are running right now."""
+        rows = self.db.query(
+            "SELECT m.size FROM jobs j JOIN media m ON m.id = j.media_id "
+            "WHERE j.kind = 'download' AND j.status = 'running' AND j.id != ?",
+            (job_id,),
         )
-        return complete, rows
+        return sum(int(row.get("size") or 0) for row in rows)
+
+    def media_mirror_state(self, media_id: int) -> tuple[bool, dict[str, Any]]:
+        """Is the row safe to purge?
+
+        Every target must hold a verified copy. A hoster that is down, paused or
+        over its size limit does not block the disk: once the minimum number of
+        copies exists, the row is purged and the missing mirror is queued by the
+        repair pass, which re-downloads from a live hoster later.
+        """
+        targets = self.targets()
+        rows = self.db.hosts_for(media_id)
+        held = [host for host in targets if rows.get(host, {}).get("status") in ("uploaded", "skipped")]
+        if not targets:
+            return False, rows
+        if len(held) == len(targets):
+            return True, rows
+        missing = [host for host in targets if host not in held]
+        excused = all(
+            hosts.is_down(self.settings, host)
+            or hosts.is_paused(self.settings, host)
+            or rows.get(host, {}).get("status") in ("deferred", "skipped")
+            for host in missing
+        )
+        floor = max(1, self.settings.int("min_mirror_copies"))
+        return bool(excused and len(held) >= floor), rows
 
     def _maybe_purge(self, media_id: int) -> None:
         complete, rows = self.media_mirror_state(media_id)

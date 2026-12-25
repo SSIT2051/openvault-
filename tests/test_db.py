@@ -59,7 +59,7 @@ def test_jobs_claim_lease_and_fail_retry(tmp_path):
     assert db.job(job_id)["status"] == "queued"
 
     claimed = db.claim_job("download", "node-a")
-    status = db.job_fail(int(claimed["id"]), "temporary", retry=True, max_attempts=3)
+    status = db.job_fail(int(claimed["id"]), "temporary", retry=True, max_attempts=3, backoff_seconds=0)
     assert status == "queued"
     claimed = db.claim_job("download", "node-a")
     assert claimed["attempts"] == 3
@@ -76,7 +76,10 @@ def test_job_defer_and_done(tmp_path):
     db.job_defer(int(claimed["id"]), "deferred for tests")
     row = db.job(job_id)
     assert row["status"] == "queued" and row["lease_id"] == ""
+    assert row["run_after"], "a deferral must back off, not re-queue instantly"
+    assert db.claim_job("upload", "sandbox") is None
 
+    db.job_defer(int(claimed["id"]), "ready again", backoff_seconds=0)
     claimed = db.claim_job("upload", "sandbox")
     db.job_done(int(claimed["id"]))
     assert db.job(job_id)["status"] == "done"

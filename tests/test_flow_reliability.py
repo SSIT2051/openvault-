@@ -1,0 +1,367 @@
+"""The upload march: one file at a time, verified, purged, next video.
+
+These tests drive the real pipeline with stand-in hoster clients, so the
+bookkeeping (verification, deferral, purge, repair, reaping) is exercised
+without any network traffic.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from onionvault import hosts
+from onionvault.hosts.base import HostClient, HostError, UploadResult
+from onionvault.pipeline import Pipeline
+
+
+class StandingHost(HostClient):
+    """A hoster that keeps its files in a dict."""
+
+    def __init__(self, settings, host, *, reachable=True, fail_times=0, ceiling=0, delay=0.0):
+        super().__init__(settings)
+        self.host = host
+        self.reachable = reachable
+        self.fail_times = fail_times
+        self.ceiling = ceiling
+        self.delay = delay
+        self.files: dict[str, int] = {}
+        self.uploads = 0
+        self.active = 0
+        self.peak = 0
+        self._lock = threading.Lock()
+
+    def configured(self) -> bool:
+        return True
+
+    def max_upload_bytes(self) -> int:
+        return self.ceiling
+
+    def upload(self, path, *, title="", progress=None):
+        with self._lock:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+        try:
+            if self.delay:
+                time.sleep(self.delay)
+            if self.fail_times:
+                self.fail_times -= 1
+                raise HostError(self.host, "upload endpoint refused")
+            data = open(path, "rb").read()
+            code = f"{self.host}-{len(self.files) + 1}"
+            self.files[code] = len(data)
+            self.uploads += 1
+            return UploadResult(
+                host=self.host,
+                remote_id=code,
+                url=f"https://{self.host}.example/e/{code}",
+                embed=f"https://{self.host}.example/e/{code}",
+                page=f"https://{self.host}.example/d/{code}",
+            )
+        finally:
+            with self._lock:
+                self.active -= 1
+
+    def verify(self, result, *, timeout: int = 30):
+        code = result.remote_id
+        if not self.reachable:
+            return None
+        return code in self.files
+
+
+def _pipeline(state, clients=None):
+    return Pipeline(
+        state.db, state.settings, state.storage, state.home / "media",
+        host_clients=clients,
+    )
+
+
+def _clients(state, **kwargs):
+    return {key: StandingHost(state.settings, key, **kwargs) for key in ("doodstream", "streamtape")}
+
+
+def _media_with_file(state, media_id, size=2048):
+    path = state.home / f"{media_id:06d}__clip.mp4"
+    path.write_bytes(b"v" * size)
+    state.db.update_media(media_id, local_path=str(path), status="downloaded")
+    return path
+
+
+def test_one_video_uploads_to_every_hoster_before_the_next(state):
+    clients = _clients(state, delay=0.01)
+    for client in clients.values():
+        client.peak = 0
+    pipe = _pipeline(state, clients)
+    paths = {}
+    for _ in range(4):
+        media_id = state.db.add_media(page_url=f"https://site.example/v/{_}", title="clip")
+        paths[media_id] = _media_with_file(state, media_id)
+
+    jobs = []
+    for media_id in paths:
+        pipe.queue_uploads(media_id)
+    while True:
+        job = state.db.claim_job("upload", "sandbox")
+        if not job:
+            break
+        jobs.append(job)
+
+    threads = [
+        threading.Thread(target=pipe.run_upload_job, args=(job,))
+        for job in jobs
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert max(client.peak for client in clients.values()) == 1, "two uploads overlapped"
+    assert all(state.db.media(mid)["status"] == "uploaded" for mid in paths)
+    assert not any(path.exists() for path in paths.values()), "files must be purged"
+
+
+def test_an_inconclusive_verification_is_not_a_failure(state):
+    """A network hiccup while checking must not send a good upload back."""
+    clients = _clients(state)
+    pipe = _pipeline(state, clients)
+    media_id = state.db.add_media(page_url="https://site.example/v/1", title="clip")
+    path = _media_with_file(state, media_id)
+
+    pipe.queue_uploads(media_id)
+    job = state.db.claim_job("upload", "sandbox")
+    clients["doodstream"].reachable = False  # the check cannot see the hoster
+    pipe.run_upload_job(job)
+
+    rows = state.db.hosts_for(media_id)
+    assert rows["doodstream"]["status"] == "uploaded"
+    assert path.exists(), "the other hoster has not taken the file yet"
+    warnings = state.db.query("SELECT message FROM events WHERE level = 'warn' AND kind = 'upload'")
+    assert any("inconclusive" in row["message"] for row in warnings)
+
+
+def test_verification_says_missing_and_the_row_stays(state):
+    class Liar(StandingHost):
+        def upload(self, path, *, title="", progress=None):
+            result = super().upload(path, title=title, progress=progress)
+            self.files.pop(result.remote_id, None)
+            return result
+
+    clients = {"doodstream": Liar(state.settings, "doodstream"), "streamtape": StandingHost(state.settings, "streamtape")}
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    pipe = _pipeline(state, clients)
+    media_id = state.db.add_media(page_url="https://site.example/v/2", title="clip")
+    path = _media_with_file(state, media_id)
+    pipe.queue_uploads(media_id)
+
+    while True:
+        job = state.db.claim_job("upload", "sandbox")
+        if not job:
+            break
+        pipe.run_upload_job(job)
+
+    dood = state.db.hosts_for(media_id)["doodstream"]
+    assert dood["status"] == "failed"
+    assert "read back" in dood["error"]
+    assert path.exists()
+
+
+def test_a_dead_hoster_does_not_hold_the_disk_hostage(state):
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    clients = _clients(state)
+    pipe = _pipeline(state, clients)
+    media_id = state.db.add_media(page_url="https://site.example/v/3", title="clip")
+    path = _media_with_file(state, media_id)
+    state.db.set_host(media_id, "doodstream", status="uploaded", url="https://d1/e/1")
+    state.db.set_host(media_id, "streamtape", status="deferred", error="down")
+    hosts.pause_host(state.settings, "streamtape", minutes=5)
+
+    state.settings.set("delete_after_upload", "true")
+    pipe.settle_local_files()
+    assert not path.exists(), "two good copies are enough while the third is down"
+    assert state.db.media(media_id)["status"] == "uploaded"
+
+
+def test_the_repair_pass_brings_the_missing_mirror_back(state):
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k", "upvid_key": "k"})
+    media_id = state.db.add_media(page_url="https://site.example/v/4", title="clip")
+    state.db.update_media(media_id, status="uploaded", local_path="")
+    state.db.set_host(media_id, "doodstream", status="uploaded", url="https://d1/e/1")
+
+    queued = hosts.queue_repairs(state.db, state.settings)
+    assert queued.get("streamtape", 0) >= 1
+    jobs = state.db.job_counts()
+    assert sum(jobs.get(kind, {}).get("queued", 0) for kind in ("download", "upload")) >= 1
+
+
+def test_reservations_stop_a_second_download_that_cannot_fit(state, monkeypatch):
+    state.settings.set_many({"storage_budget_gb": "10.0", "download_reserve_gb": "1.5"})
+    state.storage.settings.set("storage_budget_gb", "10.0")
+    monkeypatch.setattr(type(state.storage), "used_bytes", lambda self: int(7.3 * 1024 ** 3))
+    pipe = _pipeline(state, _clients(state))
+
+    running = state.db.add_media(page_url="https://site.example/v/5", title="big")
+    state.db.update_media(running, size=int(4.5 * 1024 ** 3))
+    state.db.enqueue("download", running)
+    job = state.db.claim_job("download", "sandbox")
+
+    # A second download asks whether it fits; the first one already promised
+    # 4.5 GiB of the 10 GiB budget.
+    admitted, reason = state.storage.can_admit(
+        int(1 * 1024 ** 3) + int(1.5 * 1024 ** 3),
+        pending=pipe._inflight_bytes(job["id"] + 1),
+    )
+    assert admitted is False and "budget" in reason
+
+
+def test_stale_partials_and_listing_rows_are_reaped(state):
+    from onionvault.maintenance import Maintenance
+
+    media_dir = state.storage.media_dir
+    media_dir.mkdir(parents=True, exist_ok=True)
+    old = media_dir / "000042__gone.mp4.part"
+    old.write_bytes(b"x" * 512)
+    stale = time.time() - 8 * 3600
+    import os
+
+    os.utime(old, (stale, stale))
+    fresh = media_dir / "000043__live.mp4.part"
+    fresh.write_bytes(b"x" * 512)
+
+    junk = state.db.add_media(page_url="https://site.example/", title="home")
+    keep = state.db.add_media(page_url="https://site.example/v/9", title="real")
+
+    dream = Maintenance(state.db, state.settings, state.storage)
+    report = dream.reap_ghosts()
+    assert report["bytes"] >= 512
+    assert not old.exists() and fresh.exists()
+
+    assert dream.drop_invalid_rows() == 1
+    assert state.db.media(junk)["status"] == "invalid"
+    assert state.db.media(keep)["status"] != "invalid"
+
+
+def test_crawler_refuses_to_treat_a_listing_as_media(state):
+    from onionvault.crawler import Crawler
+    from onionvault.sites import FoundMedia
+
+    crawler = Crawler(state.db, state.settings)
+    site = {"id": state.db.add_site("https://site.example/", adapter="generic", config={}), "url": "https://site.example/"}
+    assert crawler._store(site, FoundMedia(page_url="https://site.example/")) is False
+    assert crawler._store(site, FoundMedia(page_url="https://site.example/page/3/")) is False
+    assert crawler._store(site, FoundMedia(page_url="https://site.example/v/11")) is True
+
+
+def test_a_burst_of_rows_completes_without_leaks(state):
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    clients = _clients(state)
+    pipe = _pipeline(state, clients)
+    media = []
+    for index in range(40):
+        media_id = state.db.add_media(page_url=f"https://site.example/burst/{index}", title="clip")
+        _media_with_file(state, media_id, size=1024 + index)
+        media.append(media_id)
+        pipe.queue_uploads(media_id)
+
+    for _ in range(400):
+        job = state.db.claim_job("upload", "sandbox")
+        if not job:
+            break
+        pipe.run_upload_job(job)
+
+    assert all(state.db.media(mid)["status"] == "uploaded" for mid in media)
+    assert not list((state.home).glob("*__clip.mp4")), "every file must be cleaned up"
+    assert sum(client.uploads for client in clients.values()) == len(media) * len(clients)
+
+
+def test_an_oversized_file_skips_only_the_small_hoster(state):
+    clients = _clients(state)
+    clients["doodstream"].ceiling = 1024 * 1024
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    pipe = _pipeline(state, clients)
+    media_id = state.db.add_media(page_url="https://site.example/v/big", title="huge")
+    path = _media_with_file(state, media_id, size=2 * 1024 * 1024)
+    pipe.queue_uploads(media_id)
+
+    while True:
+        job = state.db.claim_job("upload", "sandbox")
+        if not job:
+            break
+        pipe.run_upload_job(job)
+
+    rows = state.db.hosts_for(media_id)
+    assert rows["doodstream"]["status"] == "skipped"
+    assert rows["streamtape"]["status"] == "uploaded"
+    assert state.db.media(media_id)["status"] == "uploaded"
+    assert not path.exists()
+
+
+def test_a_flaky_hoster_eventually_takes_the_file(state):
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    clients = _clients(state)
+    clients["doodstream"].fail_times = 2  # two refusals, then it works
+    pipe = _pipeline(state, clients)
+    media_id = state.db.add_media(page_url="https://site.example/flaky", title="clip")
+    _media_with_file(state, media_id)
+    pipe.queue_uploads(media_id)
+
+    for _ in range(30):
+        state.db.execute("UPDATE jobs SET run_after = ''")
+        job = state.db.claim_job("upload", "sandbox")
+        if not job:
+            break
+        pipe.run_upload_job(job)
+
+    rows = state.db.hosts_for(media_id)
+    assert rows["doodstream"]["status"] == "uploaded"
+    assert rows["streamtape"]["status"] == "uploaded"
+    assert state.db.media(media_id)["status"] == "uploaded"
+
+
+def test_parallel_downloads_keep_the_disk_under_the_budget(state, monkeypatch):
+    """Many rows in flight must never push the volume past the storage budget."""
+    from onionvault import storage as storage_mod
+
+    budget = 3 * 1024 ** 3
+    monkeypatch.setattr(type(state.storage), "used_bytes", lambda self: 0)
+    state.settings.set("storage_budget_gb", "3.0")
+    state.storage.settings.set("storage_budget_gb", "3.0")
+
+    admitted = []
+    for size_gib in (1.2, 1.2, 1.2, 1.2):
+        pending = sum(admitted)
+        ok, _reason = state.storage.can_admit(int(size_gib * 1024 ** 3), pending=pending)
+        if ok:
+            admitted.append(int(size_gib * 1024 ** 3))
+    assert len(admitted) == 2, "the third 1.2 GiB file cannot fit in 3 GiB"
+    assert sum(admitted) <= budget
+
+
+def test_a_long_burst_stays_bounded_and_clean(state):
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    clients = _clients(state)
+    pipe = _pipeline(state, clients)
+    media = []
+    for index in range(120):
+        media_id = state.db.add_media(page_url=f"https://site.example/long/{index}", title="clip")
+        _media_with_file(state, media_id, size=512)
+        media.append(media_id)
+        pipe.queue_uploads(media_id)
+
+    def run():
+        while True:
+            job = state.db.claim_job("upload", "sandbox")
+            if not job:
+                return
+            pipe.run_upload_job(job)
+
+    threads = [threading.Thread(target=run) for _ in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert all(state.db.media(mid)["status"] == "uploaded" for mid in media)
+    assert max(client.peak for client in clients.values()) == 1
+    assert not list(state.home.glob("*__clip.mp4"))

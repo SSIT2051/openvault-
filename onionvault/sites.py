@@ -16,7 +16,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import logging
 
@@ -126,7 +126,7 @@ class Adapter:
     def resolve(self, ctx: SiteContext, url: str, page: html_page.PageInfo | None = None) -> dict:
         info = page or ctx.get(url)
         streams = info.streams()
-        duration = _duration(info.meta("og:video:duration", "video:duration"))
+        duration = _duration(info.meta("og:video:duration", "video:duration")) or info.duration()
         headers: dict[str, str] = {}
         if not streams:
             streams, duration = self._follow_embeds(ctx, info, duration)
@@ -155,6 +155,7 @@ class Adapter:
                         if not streams:
                             info_error = found.get("error") or ""
                             logger.info("offsite %s: %s", url, info_error)
+        streams = html_page.rank_streams(_drop_page_candidates(info.url, streams))
         return {
             "stream_url": streams[0] if streams else "",
             "candidates": streams[:6],
@@ -254,13 +255,31 @@ def _player_id(cfg: dict[str, Any], url: str, info: html_page.PageInfo) -> str:
     return ""
 
 
+def _drop_page_candidates(page_url: str, streams: list[str]) -> list[str]:
+    """Remove links back into the site itself, which are pages rather than media.
+
+    A detail page often repeats its own embed URL; downloading that yields an
+    HTML file, and the real manifest is already in the candidate list.
+    """
+    host = urlparse(page_url).hostname or ""
+    kept = [
+        url
+        for url in streams
+        if not (
+            (urlparse(url).hostname or "") == host
+            and re.search(r"/embed(?:\?|$)|/embed/|/e/[A-Za-z0-9]+/?$", url)
+        )
+    ]
+    return kept or streams
+
+
 def _best(streams: list[str]) -> list[str]:
-    """Drop duplicate URLs and prefer real files over playlist-only duplicates."""
+    """Drop duplicate URLs, then put the highest quality first."""
     out: list[str] = []
     for url in streams:
         if url and url not in out:
             out.append(url)
-    return out
+    return html_page.rank_streams(out)
 
 
 class SitemapAdapter(Adapter):

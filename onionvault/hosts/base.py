@@ -76,6 +76,41 @@ class HostClient:
     def configured(self) -> bool:
         return False
 
+    def max_upload_bytes(self) -> int:
+        """Largest file this hoster accepts from us, 0 when there is no limit."""
+        return 0
+
+    def verify(self, result: UploadResult, *, timeout: int = 30) -> bool | None:
+        """Re-read the upload before the local copy is dropped.
+
+        True means the file answers; False means the hoster says it is not
+        there; None means the check could not decide (network, proxy, timeout)
+        and the upload must not be punished for it.
+        """
+        target = result.url or result.page or result.embed
+        if not target:
+            return False
+        try:
+            probe = self.http.head(target, timeout=timeout, allow_redirects=True)
+            if probe.status_code in (200, 206):
+                return True
+            if probe.status_code in (404, 410):
+                return False
+            probe = self.http.get(
+                target, timeout=timeout, allow_redirects=True, stream=True,
+                headers={"Range": "bytes=0-1023"},
+            )
+            try:
+                if probe.status_code in (404, 410):
+                    return False
+                if probe.status_code in (200, 206):
+                    return bool(probe.headers.get("content-length") or probe.raw.read(1))
+                return None
+            finally:
+                probe.close()
+        except requests.RequestException:
+            return None
+
     def upload(
         self,
         path: str | Path,

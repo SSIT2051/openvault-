@@ -143,6 +143,10 @@ class Crawler:
         return result
 
     def _store(self, site: dict, found: sites.FoundMedia) -> bool:
+        from .maintenance import _listing_url
+
+        if _listing_url(found.page_url):
+            return False
         media_id = self.db.add_media(
             found.page_url,
             site_id=int(site["id"]),

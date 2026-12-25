@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+import requests
+
 from ..config import Settings
 from ..db import Db
 from .base import HostClient, HostError, UploadResult
@@ -254,8 +256,30 @@ def clear_down(settings: Settings, host: str) -> None:
 
 
 def note_failure(settings: Settings, host: str, exc: Exception) -> None:
+    """Pause a hoster we cannot talk to and let the next job skip it.
+
+    A dead hoster used to keep taking upload slots, so the queue sat waiting on
+    a host that would never answer; a bounded down-window moves the work on.
+    """
     if isinstance(exc, HostError) and exc.rate_limited:
         pause_host(settings, host)
+        return
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, (requests.ConnectionError, requests.Timeout, ConnectionError, TimeoutError)):
+            mark_down(settings, host, str(exc)[:200])
+            return
+        cause = cause.__cause__
+    text = str(exc).lower()
+    if any(token in text for token in ("max retries exceeded", "connection refused", "timed out",
+                                       "name or service not known", "temporary failure in name resolution",
+                                       "connection reset", "no route to host")):
+        mark_down(settings, host, str(exc)[:200])
+
+
+def note_success(settings: Settings, host: str) -> None:
+    if down_until(settings, host):
+        clear_down(settings, host)
 
 
 # --------------------------------------------------------------------- audit

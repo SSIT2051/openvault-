@@ -61,7 +61,7 @@ class MockHTTP:
             def log_message(self, *args):  # keep test output clean
                 pass
 
-            def _handle(self, method: str) -> None:
+            def _handle(self, method: str, head_only: bool = False) -> None:
                 parsed = urlparse(self.path)
                 length = int(self.headers.get("content-length") or 0)
                 body = self.rfile.read(length) if length else b""
@@ -96,7 +96,16 @@ class MockHTTP:
                     self.send_header(key, value)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
-                self.wfile.write(data)
+                if not head_only:
+                    self.wfile.write(data)
+
+            def do_HEAD(self):  # noqa: N802
+                # Upload verification reads back what it just sent; answer HEAD
+                # from the same route table so hosts look reachable.
+                self._handle("GET", head_only=True)
+
+            def do_PUT(self):  # noqa: N802
+                self._handle("PUT")
 
             def do_GET(self):  # noqa: N802
                 self._handle("GET")

@@ -65,6 +65,16 @@ def slugify(value: str, fallback: str = "video") -> str:
     return (text[:120] or fallback)
 
 
+def _looks_like_a_page(path: Path) -> bool:
+    """A CDN that answers with HTML has rotated, expired or blocked the link."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(512).lstrip()
+    except OSError:
+        return False
+    return head[:1] == b"<" or head[:5].lower() in (b"<?xml", b"<!doc")
+
+
 class Downloader:
     def __init__(self, db: Db, settings: Settings, media_dir: str | Path):
         self.db = db
@@ -149,9 +159,13 @@ class Downloader:
 
         for url in candidates[:3]:
             stop_check()
+            if re.search(r"\.m3u8(?:[?#]|$)", url) and not ffmpeg:
+                errors.append(f"hls {url[:60]}: ffmpeg missing, a playlist is not a video")
+                continue
             if re.search(r"\.m3u8(?:[?#]|$)", url) and ffmpeg:
                 try:
                     result = self._ytdlp(url, base, referer, report, stop_check, max_bytes, extra)
+                    self._check_duration(result, float(resolution.get("duration") or 0))
                     return self._decorate(result, resolution, media)
                 except DownloadError as exc:
                     errors.append(f"hls {url}: {exc}")
@@ -159,6 +173,7 @@ class Downloader:
             try:
                 result = self._direct(url, base, referer, report, stop_check, max_bytes, extra)
                 self._reject_preview(result, resolution, media)
+                self._check_duration(result, float(resolution.get("duration") or 0))
                 return self._decorate(result, resolution, media)
             except DownloadError as exc:
                 errors.append(f"direct {url}: {exc}")
@@ -227,8 +242,10 @@ class Downloader:
             config = {}
         if config.get("prefer_ytdlp"):
             return True
-        low = re.compile(r"_(?:240|360|480)p\.(?:mp4|m3u8)", re.IGNORECASE)
-        return any(low.search(url) for url in candidates)
+        # A fixed rendition below 720p is a compromise: let yt-dlp ask the site
+        # for the real ladder instead of shipping what the markup happened to hold.
+        low = re.compile(r"(?:^|[._/-])(?:180|240|270|360|480|540)\s*p(?:[._/-]|$)", re.IGNORECASE)
+        return any(low.search(url.split("?")[0]) for url in candidates)
 
     @staticmethod
     def _reject_preview(
@@ -447,6 +464,9 @@ class Downloader:
         if received == 0:
             part.unlink(missing_ok=True)
             raise DownloadError("empty response")
+        if _looks_like_a_page(part):
+            part.unlink(missing_ok=True)
+            raise DownloadError("the link served a web page, not a video")
         if total and received < total:
             part.unlink(missing_ok=True)
             raise DownloadError(f"truncated transfer {human(received)} of {human(total)}")

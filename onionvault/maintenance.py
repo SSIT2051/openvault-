@@ -2,14 +2,74 @@
 
 from __future__ import annotations
 
+import json
+import os
+import re
+import signal
 import threading
 import time
 from typing import Any
+
+from pathlib import Path
+from urllib.parse import urlparse
 
 from . import backup, hosts
 from .config import Settings
 from .db import Db, utcnow
 from .storage import human
+
+
+_DOWNLOAD_HELPERS = ("yt-dlp", "ffmpeg", "ffprobe")
+
+
+def _proc_age_seconds(pid: int) -> float:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        started = float(stat.rsplit(")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        return max(0.0, uptime - started / 100.0)
+    except (OSError, ValueError, IndexError):
+        return 0.0
+
+
+def _stray_download_pids(older_than: float = 7200.0) -> list[int]:
+    """Helper processes that no live job can be using."""
+    found: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode(errors="ignore")
+        except OSError:
+            continue
+        if not any(name in cmdline for name in _DOWNLOAD_HELPERS):
+            continue
+        if _proc_age_seconds(pid) < older_than:
+            continue
+        found.append(pid)
+    return found
+
+
+def _pid_media_id(pid: int) -> int:
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="ignore")
+    except OSError:
+        return 0
+    match = re.search(r"(\d{6})__", cmdline)
+    return int(match.group(1)) if match else 0
+
+
+def _listing_url(url: str) -> bool:
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    if path == "/" and not parsed.query:
+        return True
+    if re.search(r"/(?:page|p)/\d+/?$", path):
+        return True
+    if re.search(r"^/(?:category|categories|tag|tags|search|author|feed)(?:/|$)", path) and not parsed.query:
+        return True
+    return False
 
 
 class Maintenance:
@@ -58,13 +118,39 @@ class Maintenance:
         out["settled"] = self.settle_files()
         out["purged"] = self.purge_uploads()
         out["trimmed"] = self.db.trim_jobs("download", self.settings.int("max_download_queue"))
+        out["stale_hosts"] = self.cancel_jobs_for_dead_hosts()
         out["orphans"] = self.clean_orphans()
+        out["ghosts"] = self.reap_ghosts()
+        out["invalid"] = self.drop_invalid_rows()
         out["storage"] = self.storage_pressure()
         out["repair"] = self.repair(force=force)
         out["backup"] = self.backup()
         out["sync"] = self.sync(force=force)
         self.db.prune_events(5000)
         return out
+
+    def cancel_jobs_for_dead_hosts(self) -> int:
+        """Drop upload jobs for a hoster that is not a target any more.
+
+        UpVid stayed in the queue after it went down, so every pass spent a
+        slot on a connection that could never succeed.
+        """
+        targets = set(hosts.upload_targets(self.settings))
+        cancelled = 0
+        for job in self.db.query(
+            "SELECT id, payload FROM jobs WHERE kind = 'upload' AND status IN ('queued', 'running')"
+        ):
+            try:
+                host = (json.loads(job.get("payload") or "{}") or {}).get("host") or ""
+            except json.JSONDecodeError:
+                host = ""
+            if host and host not in targets:
+                self.db.job_fail(int(job["id"]), f"{host} is not a target any more", retry=False)
+                cancelled += 1
+        if cancelled:
+            self.db.event("maintenance", f"Cancelled {cancelled} jobs for dead hosters",
+                          meta={"cancelled": cancelled})
+        return cancelled
 
     def backup(self) -> dict[str, Any]:
         """Hourly encrypted snapshot; the interval is enforced by backup.due()."""
@@ -137,6 +223,79 @@ class Maintenance:
         if freed:
             self.db.event("purge", f"Removed orphan files ({human(freed)})")
         return freed
+
+    def reap_ghosts(self) -> dict[str, int]:
+        """Kill download helpers nobody is waiting for and drop their leftovers.
+
+        A crash leaves yt-dlp/ffmpeg running against a dead job, plus .part
+        files that will never be finished; both keep eating the disk and CPU.
+        """
+        running = {
+            int(row["media_id"])
+            for row in self.db.query(
+                "SELECT media_id FROM jobs WHERE kind = 'download' AND status = 'running'"
+            )
+            if row.get("media_id")
+        }
+        killed = 0
+        for pid in _stray_download_pids():
+            media_id = _pid_media_id(pid)
+            if media_id and media_id in running:
+                continue
+            try:
+                os.kill(pid, signal.SIGTERM)
+                killed += 1
+            except OSError:
+                pass
+        freed = 0
+        cutoff = time.time() - self.settings.int("ghost_part_hours") * 3600
+        for path in self.storage.media_dir.glob("*.part"):
+            try:
+                if path.stat().st_mtime > cutoff:
+                    continue
+                media_id = int(path.name.split("__")[0].split(".")[0] or 0)
+            except (OSError, ValueError):
+                continue
+            if media_id in running:
+                continue
+            freed += self.storage.purge(path)
+        if killed or freed:
+            self.db.event(
+                "maintenance",
+                f"Reaped {killed} stray download process(es), freed {human(freed)}",
+                level="warn",
+                meta={"killed": killed, "bytes": freed},
+            )
+        return {"killed": killed, "bytes": freed}
+
+    def drop_invalid_rows(self) -> int:
+        """Retire rows that point at a listing page instead of a video.
+
+        A crawl that saves the site root or a /page/2/ index has nothing to
+        download, and the queue otherwise keeps retrying it forever.
+        """
+        dropped = 0
+        for row in self.db.query(
+            "SELECT id, local_path, page_url FROM media WHERE status NOT IN "
+            "('purged', 'invalid', 'uploaded') AND page_url != '' "
+            "AND id NOT IN (SELECT media_id FROM media_hosts "
+            "WHERE status IN ('uploaded', 'skipped'))"
+        ):
+            if not _listing_url(row["page_url"]):
+                continue
+            media_id = int(row["id"])
+            if row.get("local_path"):
+                self.storage.purge(row["local_path"])
+            self.db.update_media(
+                media_id, status="invalid", local_path="", filename="",
+                error="listing page, not a video",
+            )
+            self.db.job_fail_pending(media_id, "listing page, not a video")
+            dropped += 1
+        if dropped:
+            self.db.event("maintenance", f"Retired {dropped} listing rows",
+                          meta={"dropped": dropped})
+        return dropped
 
     # --------------------------------------------------------------- storage
 

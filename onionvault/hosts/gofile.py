@@ -32,6 +32,14 @@ class GofileClient(HostClient):
     def configured(self) -> bool:
         return True
 
+    def max_upload_bytes(self) -> int:
+        """Anonymous GoFile drops multi-gigabyte writes, so the slot bows out.
+
+        The file still reaches Doodstream and Streamtape; marking the slot
+        skipped (instead of failing it) keeps the row purgeable.
+        """
+        return self.settings.int("hoster3_max_mb") * 1024 * 1024
+
     def token(self) -> str:
         return self.settings.str("gofile_token")
 
