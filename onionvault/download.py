@@ -30,6 +30,41 @@ class DownloadError(RuntimeError):
     pass
 
 
+def probe_video(path: Path) -> dict[str, Any]:
+    """What the file really is, according to ffprobe.
+
+    Empty when ffprobe is not installed: the pipeline then trusts the download
+    rather than blocking every job on a missing tool.
+    """
+    exe = shutil.which("ffprobe")
+    if not exe:
+        return {}
+    try:
+        proc = subprocess.run(
+            [exe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if proc.returncode != 0:
+        return {"ok": False, "format": "", "duration": 0.0, "height": 0}
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except ValueError:
+        return {}
+    streams = data.get("streams") or []
+    video = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
+    fmt = data.get("format") or {}
+    return {
+        "ok": video is not None,
+        "format": fmt.get("format_name") or "",
+        "duration": float(fmt.get("duration") or 0),
+        "height": int(video.get("height") or 0) if video else 0,
+    }
+
+
 class DownloadCancelled(DownloadError):
     pass
 

@@ -88,3 +88,18 @@ def test_a_blob_filename_never_overwrites_the_crawled_title():
     assert _best_title(blob, "你的小辣椒震撼直播 - 91短视频") == "你的小辣椒震撼直播 - 91短视频"
     assert _best_title("Real Video Title", "crawled") == "Real Video Title"
     assert _best_title("", "crawled") == "crawled"
+
+
+def test_a_non_video_download_is_refused_before_the_hosters(tmp_path):
+    import shutil
+
+    import pytest
+
+    from onionvault.download import probe_video
+
+    if shutil.which("ffprobe") is None:
+        pytest.skip("ffprobe not installed")
+    page = tmp_path / "error-page.mp4"
+    page.write_text("<html><body>404 not found</body></html>")
+    verdict = probe_video(page)
+    assert verdict["ok"] is False

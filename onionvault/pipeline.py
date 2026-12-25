@@ -13,7 +13,7 @@ from . import hosts
 from .config import Settings
 from .crawler import Crawler, CrawlResult
 from .db import Db, utcnow
-from .download import DownloadCancelled, DownloadError, Downloader, OffsiteOnly
+from .download import DownloadCancelled, DownloadError, Downloader, OffsiteOnly, probe_video
 from .storage import human
 
 NODE_LOCAL = "sandbox"
@@ -207,6 +207,16 @@ class Pipeline:
                 should_stop=self.stop_event.is_set,
                 mirrors=mirrors,
             )
+            # Doodstream answers "not a video file" for anything else, so an
+            # error page or image bundle must never reach the hosters.
+            probe = probe_video(Path(result.path))
+            if probe and not probe.get("ok"):
+                Path(result.path).unlink(missing_ok=True)
+                raise DownloadError(f"not a video file ({probe.get('format') or 'unreadable'})")
+            if probe.get("duration") and not result.duration:
+                result.duration = probe["duration"]
+            if probe.get("height") and not getattr(result, "height", 0):
+                result.height = probe["height"]
         except DownloadCancelled as exc:
             self.db.job_defer(job_id, str(exc))
             self.db.set_status(media_id, "pending", str(exc))
