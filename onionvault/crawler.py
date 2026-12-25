@@ -10,6 +10,7 @@ from typing import Callable
 
 import requests
 
+from . import clearance
 from . import page as html_page
 from . import sites
 from .config import Settings
@@ -123,15 +124,7 @@ class Crawler:
                 if self._store(site, found):
                     result.new_media += 1
 
-            for link in adapter.next_links(ctx, info):
-                if link in visited:
-                    continue
-                if same_host_only and html_page.site_host(link) != root_host:
-                    continue
-                if html_page.extension(link) and not html_page.is_stream_url(link):
-                    continue
-                if deny and re.search(deny, link):
-                    continue
+            for link in self.follow_urls(ctx, adapter, info, root_host, deny, same_host_only, visited):
                 frontier.append((link, level + 1))
 
         self.db.update_site(int(site["id"]), last_crawl_at=_now())
@@ -141,6 +134,98 @@ class Crawler:
             meta={"site_id": site["id"], "stopped": result.stopped},
         )
         return result
+
+    def follow_urls(
+        self,
+        ctx: sites.SiteContext,
+        adapter: sites.Adapter,
+        info: html_page.PageInfo,
+        root_host: str,
+        deny: str,
+        same_host_only: bool,
+        visited: set[str],
+    ) -> list[str]:
+        """Links worth queueing from a page, with the site's own filters applied."""
+        out: list[str] = []
+        for link in adapter.next_links(ctx, info):
+            if link in visited or link in out:
+                continue
+            if same_host_only and html_page.site_host(link) != root_host:
+                continue
+            if html_page.extension(link) and not html_page.is_stream_url(link):
+                continue
+            if deny and re.search(deny, link):
+                continue
+            out.append(link)
+        return out
+
+    def discover_items(
+        self,
+        site: dict,
+        *,
+        max_pages: int = 3,
+        depth: int = 1,
+    ) -> dict:
+        """Walk a site without writing to the database and report what it finds."""
+        from .maintenance import _listing_url
+
+        adapter = sites.get(site.get("adapter") or "generic")
+        http = session(self.settings)
+        ctx = sites.SiteContext(settings=self.settings, http=http, site=site)
+        same_host_only = not bool(_cfg(ctx, "any_host", False))
+        deny = _cfg(ctx, "deny") or r"(?:/(tag|tags|category|categories|author|page)/|\.(?:css|js|json|png|jpe?g|gif|webp|svg|zip|rar|txt)$)"
+        root_host = html_page.site_host(site.get("url", ""))
+        frontier: list[tuple[str, int]] = [(url, 0) for url in adapter.seeds(ctx) if url]
+        visited: set[str] = set()
+        items: list[sites.FoundMedia] = []
+        pages = 0
+        listings = 0
+        prefetched = 0
+        errors: list[str] = []
+        challenge = ""
+        try:
+            for found in adapter.prefetch(ctx):
+                prefetched += 1
+                if _listing_url(found.page_url):
+                    listings += 1
+                    continue
+                if all(found.page_url != seen.page_url for seen in items):
+                    items.append(found)
+        except Exception as exc:
+            errors.append(f"prefetch: {exc}"[:160])
+        while frontier and pages < max_pages:
+            url, level = frontier.pop(0)
+            if url in visited:
+                continue
+            visited.add(url)
+            try:
+                info = ctx.get(url)
+            except Exception as exc:
+                errors.append(f"{url}: {exc}"[:160])
+                continue
+            if challenge_marker(info):
+                challenge = info.title or "challenge"
+                break
+            pages += 1
+            for found in adapter.discover(ctx, info):
+                if _listing_url(found.page_url):
+                    listings += 1
+                    continue
+                if all(found.page_url != seen.page_url for seen in items):
+                    items.append(found)
+            if level >= depth:
+                continue
+            for link in self.follow_urls(ctx, adapter, info, root_host, deny, same_host_only, visited):
+                frontier.append((link, level + 1))
+        return {
+            "items": items,
+            "pages": pages,
+            "prefetched": prefetched,
+            "listings_skipped": listings,
+            "errors": errors,
+            "challenge": challenge,
+            "visited": sorted(visited),
+        }
 
     def _store(self, site: dict, found: sites.FoundMedia) -> bool:
         from .maintenance import _listing_url
@@ -156,6 +241,13 @@ class Crawler:
             tags=found.tags,
         )
         return media_id is not None
+
+
+def challenge_marker(info: html_page.PageInfo) -> bool:
+    """True when the page is a Cloudflare challenge, not content."""
+    return clearance.challenged_title(info.title) or clearance.is_challenge(
+        int(info.status or 200), info.html
+    )
 
 
 def _cfg(ctx: sites.SiteContext, key: str, default=None):

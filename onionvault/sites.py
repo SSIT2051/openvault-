@@ -61,6 +61,7 @@ class SiteContext:
         )
         info = html_page.parse(body, final)
         info.url = final
+        info.status = status
         return info
 
 

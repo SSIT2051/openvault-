@@ -86,6 +86,7 @@ class _Parser(HTMLParser):
 @dataclass
 class PageInfo:
     url: str
+    status: int = 200
     title: str = ""
     links: list[str] = field(default_factory=list)
     videos: list[str] = field(default_factory=list)
