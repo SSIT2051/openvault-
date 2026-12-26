@@ -81,6 +81,18 @@ def probe_video(path: Path) -> dict[str, Any]:
     }
 
 
+# A master playlist carries every rendition, so yt-dlp can pick the best one.
+# The page's own `stream_url` is often the cheapest thing its player offered
+# (pornhub hands out 180p), so a master is always tried before it.
+MASTER_HINT = re.compile(r"(master|_TPL_|index\.m3u8|playlist\.m3u8|manifest)", re.IGNORECASE)
+
+
+def rank_candidates(urls: list[str]) -> list[str]:
+    """Master playlists first, everything else in the order the page gave it."""
+    unique = list(dict.fromkeys(url for url in urls if url))
+    return sorted(unique, key=lambda url: 0 if MASTER_HINT.search(url) else 1)
+
+
 class DownloadCancelled(DownloadError):
     pass
 
@@ -190,10 +202,11 @@ class Downloader:
         progress: ProgressFn | None = None,
         should_stop: Callable[[], bool] | None = None,
         mirrors: list[str] | None = None,
+        max_bytes: int | None = None,
     ) -> DownloadResult:
         media_id = int(media["id"])
         base = self.media_dir / f"{media_id:06d}__{slugify(media.get('title') or '')}"
-        max_bytes = self.settings.max_file_bytes()
+        max_bytes = max_bytes or self.settings.max_file_bytes()
         resolution: dict[str, Any] = {}
         errors: list[str] = []
 
@@ -219,16 +232,29 @@ class Downloader:
             errors.append(str(exc))
             resolution = {"stream_url": "", "candidates": []}
 
-        if resolution.get("login_required") and not self.settings.str("ytdlp_cookies").strip():
-            # The page itself says anonymous visitors get nothing; fetching the
-            # link anyway only burns bandwidth on a 403.
-            raise LoginRequired(
-                "account needed: the site hides its stream from anonymous visitors"
-            )
+        # A login-gated page often still plays its stream to a visitor; only the
+        # download link needs the account, which is exactly what xhamster does.
+        # So the browser gets one chance before the row is parked as "account".
+        needed_account = bool(resolution.get("login_required")) and not self.settings.str(
+            "ytdlp_cookies"
+        ).strip()
+        if needed_account:
+            sniffed = self._sniff(media, report, stop_check, ignore_cache=True)
+            if sniffed.get("urls"):
+                resolution["stream_url"] = ""
+                resolution["candidates"] = sniffed["urls"]
+                needed_account = False
+            else:
+                raise LoginRequired(
+                    "account needed: the site hides its stream from anonymous visitors"
+                    + (", and the player is behind a browser check" if sniffed.get("challenge") else "")
+                )
 
         referer = resolution.get("referer") or media["page_url"]
         extra = dict(resolution.get("headers") or {})
-        candidates = [url for url in [resolution.get("stream_url"), *resolution.get("candidates", [])] if url]
+        candidates = rank_candidates(
+            [resolution.get("stream_url"), *resolution.get("candidates", [])]
+        )
         ffmpeg = shutil.which("ffmpeg") is not None
 
         if self._prefer_ytdlp(media, candidates):
@@ -261,7 +287,7 @@ class Downloader:
             except DownloadError as exc:
                 errors.append(f"direct {url}: {exc}")
 
-        if resolution.get("login_required") and not candidates:
+        if needed_account and not candidates:
             raise LoginRequired(
                 "account needed: the site hides its stream from anonymous visitors"
             )
@@ -303,6 +329,8 @@ class Downloader:
         media: dict[str, Any],
         report: ProgressFn,
         stop_check: Callable[[], None],
+        *,
+        ignore_cache: bool = False,
     ) -> dict[str, Any]:
         """Ask a browser for the manifest when every static path came up empty.
 
@@ -316,7 +344,9 @@ class Downloader:
         # browser start per row, so remember the last empty answer per host.
         marker = f"sniff_empty_{host}"
         last = self.settings.str(marker)
-        if last and _fresh(last, self.settings.int("sniffer_retry_hours") * 3600):
+        # The account-gated path asks directly: an empty answer cached for a page
+        # that was never really tried must not block it for hours.
+        if not ignore_cache and last and _fresh(last, self.settings.int("sniffer_retry_hours") * 3600):
             return {"urls": [], "challenge": False, "skipped": True}
         stop_check()
         report({"status": "sniffing", "page": media["page_url"]})

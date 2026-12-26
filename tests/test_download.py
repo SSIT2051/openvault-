@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from onionvault.download import DownloadCancelled, DownloadError, Downloader
+from onionvault.download import DownloadCancelled, DownloadError, Downloader, rank_candidates
 
 from .helpers import MP4_BYTES, MockHTTP, install_site
 
@@ -165,3 +165,64 @@ def test_clean_title_drops_a_stream_file_name():
     assert clean_title("Index", "https://cdn.example/a/index.m3u8") == ""
     assert clean_title("index.m3u8", "https://cdn.example/a/index.m3u8") == ""
     assert clean_title("[C-3006] Dimly lit sex", "https://cdn.example/master.m3u8") == "[C-3006] Dimly lit sex"
+
+
+def _initials_page(mock, *, verified: bool) -> str:
+    """A page shaped like xhamster: player JSON, account-only download link."""
+    model = {"downloadFile": f"{mock.url}/site/media/1.mp4", "title": "Heels", "duration": "00:08:52"}
+    blob = {"videoModel": model, "isAgeVerified": verified}
+    html = (
+        "<html><head><title>Heels</title></head><body>"
+        f"<script>window.initials={__import__('json').dumps(blob)};</script>"
+        "</body></html>"
+    )
+    mock.route("GET", "/gate/page", lambda req: (200, html, {"Content-Type": "text/html"}))
+    return html
+
+
+def test_a_login_gated_page_still_plays_for_the_browser(state, mock, monkeypatch):
+    """xhamster hides the download link behind an account but plays anonymously."""
+    _initials_page(mock, verified=False)
+    site_id = state.db.add_site(mock.url, adapter="initials", depth=-1, max_pages=5)
+    media_id = state.db.add_media(f"{mock.url}/gate/page", site_id=site_id, title="Heels")
+    media = state.db.media(media_id)
+    state.settings.set_many({"sniffer_enabled": "true"})
+    monkeypatch.setattr(
+        "onionvault.sniffer.available", lambda: True
+    )
+    monkeypatch.setattr(
+        "onionvault.sniffer.sniff",
+        lambda url, **kw: {"urls": [f"{mock.url}/site/media/2.mp4"], "challenge": False},
+    )
+
+    downloader = Downloader(state.db, state.settings, state.home / "media")
+    result = downloader.download(media)
+
+    assert result.size == len(MP4_BYTES)
+    assert result.method in {"direct", "yt-dlp"}
+
+
+def test_a_login_gated_page_without_a_player_is_parked_as_account(state, mock, monkeypatch):
+    _initials_page(mock, verified=False)
+    site_id = state.db.add_site(mock.url, adapter="initials", depth=-1, max_pages=5)
+    media_id = state.db.add_media(f"{mock.url}/gate/page", site_id=site_id, title="Heels")
+    media = state.db.media(media_id)
+    state.settings.set_many({"sniffer_enabled": "true"})
+    monkeypatch.setattr("onionvault.sniffer.available", lambda: True)
+    monkeypatch.setattr("onionvault.sniffer.sniff", lambda url, **kw: {"urls": [], "challenge": True})
+
+    downloader = Downloader(state.db, state.settings, state.home / "media")
+    from onionvault.download import LoginRequired
+
+    with pytest.raises(LoginRequired) as excinfo:
+        downloader.download(media)
+    assert "account" in str(excinfo.value)
+    assert "browser check" in str(excinfo.value)
+
+
+def test_a_master_playlist_outranks_the_page_players_own_copy():
+    urls = [
+        "https://ew.phncdn.com/c6251/180P_225K.webm?hash=1",
+        "https://hv-h.phncdn.com/hls/c6251/master.m3u8?h=1",
+    ]
+    assert rank_candidates(urls)[0].endswith("master.m3u8?h=1")
