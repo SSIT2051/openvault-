@@ -362,6 +362,7 @@ class Db:
             "content_type",
             "remote_views",
             "bytes_done",
+            "page_url",
             "raw",
             "synced_at",
         }
@@ -793,18 +794,34 @@ class Db:
         for url, group in groups.items():
             if len(group) < 2 or not url:
                 continue
-            group.sort(key=lambda r: (-int(r["mirrors"] or 0), str(r["created_at"] or ""), int(r["id"])))
+            # A live row wins over one already retired, then the row that
+            # already carries the canonical URL, then the one with mirrors.
+            group.sort(
+                key=lambda r: (
+                    str(r["status"]) in ("duplicate", "invalid"),
+                    str(r["page_url"]) != url,
+                    -int(r["mirrors"] or 0),
+                    str(r["created_at"] or ""),
+                    int(r["id"]),
+                )
+            )
             keep = group[0]
-            if str(keep["page_url"]) != url:
-                self.update_media(int(keep["id"]), page_url=url)
             for row in group[1:]:
                 media_id = int(row["id"])
-                if str(row["status"]) in ("invalid", "duplicate"):
-                    continue
-                self.job_fail_pending(media_id, "duplicate")
-                self.clear_hosts(media_id)
-                self.set_status(media_id, "duplicate", f"duplicate of #{keep['id']}")
-                folded += 1
+                if str(row["status"]) not in ("invalid", "duplicate"):
+                    self.job_fail_pending(media_id, "duplicate")
+                    self.clear_hosts(media_id)
+                    folded += 1
+                # page_url is unique, so a loser has to let go of the canonical
+                # URL before the winner can take it.
+                self.update_media(
+                    media_id,
+                    page_url=f"{url}#dup-{media_id}",
+                    status="duplicate",
+                    error=f"duplicate of #{keep['id']}",
+                )
+            if str(keep["page_url"]) != url:
+                self.update_media(int(keep["id"]), page_url=url)
         return folded
 
     def job_fail_pending(self, media_id: int, reason: str) -> int:

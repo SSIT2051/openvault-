@@ -244,3 +244,18 @@ def test_dedupe_folds_rows_that_differ_only_by_a_token(state, mock):
     assert folded == 1
     assert state.db.media(int(second))["status"] == "duplicate"
     assert state.db.media(int(first))["status"] == "pending"
+
+
+def test_dedupe_keeps_a_live_row_over_a_retired_one(state, mock):
+    """A retired row must not win just because it already holds the clean URL."""
+    site = _site(state, mock.url_site, strip_query=["c"])  # type: ignore[attr-defined]
+    base = f"{mock.url_site}v/1"  # type: ignore[attr-defined]
+    retired = state.db.add_media(base, site_id=int(site["id"]), title="Clip")
+    state.db.set_status(int(retired), "duplicate", "duplicate of #1")
+    live = state.db.add_media(f"{base}?c=abc", site_id=int(site["id"]), title="Clip")
+
+    assert state.maintenance.dedupe(force=True) == 0
+
+    assert state.db.media(int(live))["status"] == "pending"
+    assert state.db.media(int(live))["page_url"] == base
+    assert state.db.media(int(retired))["page_url"].endswith(f"#dup-{retired}")
