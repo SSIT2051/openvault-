@@ -291,6 +291,28 @@ def test_the_queue_serves_a_live_site_before_the_imported_backlog(tmp_path):
     assert int(legacy) != int(live)
 
 
+def test_the_queue_takes_one_row_from_each_site_in_turn(tmp_path):
+    from onionvault.db import Db
+
+    db = Db(tmp_path / "queue3.db")
+    first = db.add_site("https://a.example/", adapter="html-list", depth=1, max_pages=5)
+    second = db.add_site("https://b.example/", adapter="html-list", depth=1, max_pages=5)
+    for index in range(3):
+        db.add_media(f"https://a.example/v/{index}", site_id=first, title=f"a{index}")
+    for index in range(6):
+        db.add_media(f"https://b.example/v/{index}", site_id=second, title=f"b{index}")
+
+    assert db.queue_downloads(4) == 4
+    titles = [
+        row["title"]
+        for row in db.query(
+            "SELECT m.title FROM jobs j JOIN media m ON m.id = j.media_id "
+            "WHERE j.kind = 'download' ORDER BY j.id"
+        )
+    ]
+    assert titles == ["a0", "b0", "a1", "b1"]
+
+
 def test_a_retired_import_is_not_queued_twice(tmp_path):
     from onionvault.db import Db
 

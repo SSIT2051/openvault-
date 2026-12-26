@@ -462,10 +462,16 @@ class Db:
         # backlog is fifteen thousand rows that mostly fail, and ordering by id
         # alone let it hold every download slot while the live sites starved.
         live = "m.site_id IN (SELECT id FROM sites WHERE enabled = 1)"
+        # Every crawl's rows wait at the same queue, so the order is by each
+        # row's place inside its own site: the first item of every site, then
+        # the second of every site. Ordering by id alone let one site with a
+        # thousand import rows hold every slot while the others never started.
         sql = (
             "INSERT INTO jobs(kind, media_id, payload, created_at, updated_at) "
-            "SELECT 'download', m.id, '{}', ?, ? FROM media "
-            "m WHERE m.status = 'pending' AND NOT EXISTS ("
+            "SELECT 'download', m.id, '{}', ?, ? FROM ("
+            "  SELECT id, status, site_id, ROW_NUMBER() OVER ("
+            "    PARTITION BY COALESCE(site_id, -1) ORDER BY id) AS place FROM media"
+            ") m WHERE m.status = 'pending' AND NOT EXISTS ("
             "  SELECT 1 FROM jobs j WHERE j.media_id = m.id AND j.kind = 'download' "
             "  AND j.status IN ('queued', 'running')) "
             "AND (SELECT COUNT(*) FROM jobs r WHERE r.kind = 'download' AND r.status = 'queued' "
@@ -474,7 +480,7 @@ class Db:
             "AND (" + live + " OR NOT EXISTS ("
             "  SELECT 1 FROM jobs f WHERE f.media_id = m.id AND f.kind = 'download' "
             "  AND f.status = 'failed')) "
-            "ORDER BY " + live + " DESC, m.id LIMIT ?"
+            "ORDER BY " + live + " DESC, m.place, m.id LIMIT ?"
         )
         cur = self.execute(sql, (now, now, now, limit, limit * 4, limit))
         return int(cur.rowcount or 0)
