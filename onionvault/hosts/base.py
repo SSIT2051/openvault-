@@ -164,7 +164,8 @@ class HostClient:
         with ProgressReader(path, size, progress) as reader:
             files = {field_name: (filename, reader, "video/mp4")}
             try:
-                resp = self.http.post(url, data=data or {}, files=files, timeout=max(self.timeout, 120))
+                floor = max(self.timeout, 120, self.settings.int("upload_timeout_seconds"))
+                resp = self.http.post(url, data=data or {}, files=files, timeout=floor)
             except requests.RequestException as exc:
                 raise HostError(self.host, str(exc)[:200]) from exc
         if resp.status_code == 429:

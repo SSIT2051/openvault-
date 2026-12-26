@@ -17,6 +17,9 @@ DEFAULTS: dict[str, Any] = {
         "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
     ),
     "http_timeout": 30,
+    # A multi-gigabyte upload to a slow hoster needs more than the request
+    # timeout: the socket must stay quiet this long before giving up.
+    "upload_timeout_seconds": 300,
     "proxy": "",
     "clearnet_via_tor": False,
     "tor_socks": "socks5://127.0.0.1:9050",

@@ -80,6 +80,20 @@ def test_rate_limit_pauses_the_host(configured, mock, tmp_path):
     assert hosts.is_paused(configured.settings, "doodstream") is False
 
 
+def test_a_stalled_upload_does_not_close_the_host(configured):
+    """A slow copy is a retry, not a dead hoster: it took Streamtape out for a night."""
+    stalled = HostError("streamtape", "('Connection aborted.', TimeoutError('The write operation timed out'))")
+    hosts.note_failure(configured.settings, "streamtape", stalled)
+    assert hosts.is_down(configured.settings, "streamtape") is False
+
+
+def test_a_refused_connection_closes_the_host(configured):
+    dead = HostError("streamtape", "Connection refused")
+    dead.__cause__ = ConnectionRefusedError("Connection refused")
+    hosts.note_failure(configured.settings, "streamtape", dead)
+    assert hosts.is_down(configured.settings, "streamtape") is True
+
+
 def test_upload_order_prefers_primary(configured):
     assert hosts.upload_order(configured.settings)[0] == "doodstream"
     targets = hosts.upload_targets(configured.settings, only=["upvid", "doodstream"])

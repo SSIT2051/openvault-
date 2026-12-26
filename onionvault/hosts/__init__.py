@@ -297,14 +297,26 @@ def note_failure(settings: Settings, host: str, exc: Exception) -> None:
     if isinstance(exc, HostError) and exc.rate_limited:
         pause_host(settings, host)
         return
+    text = str(exc).lower()
+    # A write timeout means the transfer stalled, not that the hoster is gone:
+    # a few gigabyte copy over a thin uplink does that every so often, and
+    # closing the host for 15 minutes over it lost a whole night of uploads.
+    soft = any(
+        token in text
+        for token in ("write operation timed out", "read timed out", "timed out", "timeout")
+    )
     cause: BaseException | None = exc
     while cause is not None:
-        if isinstance(cause, (requests.ConnectionError, requests.Timeout, ConnectionError, TimeoutError)):
+        if isinstance(cause, (requests.ConnectionError, ConnectionError)):
+            mark_down(settings, host, str(exc)[:200])
+            return
+        if isinstance(cause, TimeoutError) and not soft:
             mark_down(settings, host, str(exc)[:200])
             return
         cause = cause.__cause__
-    text = str(exc).lower()
-    if any(token in text for token in ("max retries exceeded", "connection refused", "timed out",
+    if soft:
+        return
+    if any(token in text for token in ("max retries exceeded", "connection refused",
                                        "name or service not known", "temporary failure in name resolution",
                                        "connection reset", "no route to host")):
         mark_down(settings, host, str(exc)[:200])

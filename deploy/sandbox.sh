@@ -18,13 +18,28 @@ LOG="$OV_HOME/server.log"
 VENV="$ROOT/.venv/bin"
 
 running() {
-  [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+  local pid
+  pid="$(server_pid)"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null
+}
+
+server_pid() {
+  # The pidfile is the fast path, but a copy made by hand, a `kill -9` or a
+  # restart from another shell leaves it stale while the server keeps serving.
+  # Trusting it alone made `stop` report "not running" with the port busy.
+  if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+    cat "$PIDFILE"
+    return 0
+  fi
+  pgrep -f "python -m onionvault --port $OV_PORT" 2>/dev/null | head -1
 }
 
 start() {
   mkdir -p "$OV_HOME"
   if running; then
-    echo "already running (pid $(cat "$PIDFILE"))"
+    echo "already running (pid $(server_pid))"
+    server_pid >"$PIDFILE"
+    start_watchdog
     return 0
   fi
   # setsid puts the server in its own session so a tool killing this shell does
@@ -32,7 +47,7 @@ start() {
   # so the pidfile names the server itself.
   ( cd "$ROOT" && OV_HOME="$OV_HOME" OV_PORT="$OV_PORT" setsid bash -c \
       'echo $$ >"$1"; shift; exec "$@"' _ "$PIDFILE" "$VENV/python" -m onionvault --port "$OV_PORT" \
-      >>"$LOG" 2>&1 & )
+      </dev/null >>"$LOG" 2>&1 & )
   sleep 3
   if ! running; then
     echo "failed to start; last lines of $LOG:" >&2
@@ -40,6 +55,26 @@ start() {
     return 1
   fi
   echo "started pid $(cat "$PIDFILE") on port $OV_PORT"
+  start_watchdog
+}
+
+WATCHDOG_PID="$OV_HOME/watchdog.pid"
+
+watchdog_running() {
+  [[ -f "$WATCHDOG_PID" ]] && kill -0 "$(cat "$WATCHDOG_PID")" 2>/dev/null
+}
+
+start_watchdog() {
+  # The image has no cron daemon, so the check runs as its own detached loop and
+  # brings back the server, the node and the console after a kill or a reboot.
+  watchdog_running && return 0
+  # </dev/null and a closed stdout: the loop outlives this shell, and a child
+  # holding the terminal's pipe is what makes a restart look hung.
+  ( OV_HOME="$OV_HOME" OV_PORT="$OV_PORT" setsid bash -c \
+      'echo $$ >"$1"; shift; exec "$@"' _ "$WATCHDOG_PID" "$ROOT/deploy/watchdog.sh" --loop 120 \
+      </dev/null >>"$OV_HOME/watchdog.log" 2>&1 & )
+  sleep 1
+  watchdog_running && echo "watchdog up (pid $(cat "$WATCHDOG_PID"))"
 }
 
 stop() {
@@ -49,7 +84,8 @@ stop() {
     return 0
   fi
   local pid
-  pid="$(cat "$PIDFILE")"
+  pid="$(server_pid)"
+  [[ -n "$pid" ]] || pid="$(cat "$PIDFILE" 2>/dev/null || echo "")"
   kill "$pid" 2>/dev/null
   for _ in $(seq 1 40); do
     kill -0 "$pid" 2>/dev/null || break
@@ -65,7 +101,10 @@ status() {
   code="$(curl -s -o /tmp/ov-health.$$ -w '%{http_code}' -m 10 "http://127.0.0.1:$OV_PORT/api/health" || true)"
   echo "health $code: $(cat /tmp/ov-health.$$ 2>/dev/null)"
   rm -f /tmp/ov-health.$$
-  if running; then echo "pid $(cat "$PIDFILE")"; else echo "process not tracked by $PIDFILE"; fi
+  local pid
+  pid="$(server_pid)"
+  if [[ -n "$pid" ]]; then echo "pid $pid"; else echo "process not tracked by $PIDFILE"; fi
+  if watchdog_running; then echo "watchdog pid $(cat "$WATCHDOG_PID")"; else echo "watchdog not running"; fi
 }
 
 case "${1:-status}" in

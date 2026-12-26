@@ -183,13 +183,16 @@ class Pipeline:
         self.db.heartbeat(job_id, job.get("lease_id", ""), "download")
 
         size_hint = int(media.get("size") or 0)
-        # Space for this file plus room for the next one, so a second worker
-        # cannot start something that will not fit and thrash the disk.
-        reserve = int(self.settings.float("download_reserve_gb") * 1024 ** 3)
-        if self.storage.settings.budget_bytes() < 4 * 1024 ** 3:
-            reserve = 0  # a small budget cannot spare headroom
-        need = size_hint + reserve
-        if size_hint and need > self.storage.settings.budget_bytes():
+        budget = self.storage.settings.budget_bytes()
+        inflight = self._inflight_bytes(job_id)
+        # A big file is legal on its own: the headroom is only insisted on when
+        # somebody else is already downloading, so a 9 GB row can still run when
+        # the disk is otherwise empty instead of waiting for a space that never
+        # appears.
+        headroom = int(self.settings.float("download_reserve_gb") * 1024 ** 3)
+        if budget < 4 * 1024 ** 3 or not inflight:
+            headroom = 0
+        if size_hint and size_hint > min(budget, self.settings.max_file_bytes()):
             # No amount of waiting makes this file fit in the budget.
             self.db.set_status(media_id, "failed", "file is larger than the storage budget")
             self.db.job_fail(job_id, "file is larger than the storage budget", retry=False)
@@ -199,130 +202,131 @@ class Pipeline:
                 level="warn", meta={"media_id": media_id, "bytes": size_hint},
             )
             return "failed"
-        # Unknown sizes still reserve the floor, otherwise every worker in the
-        # pool is admitted against the same free space.
+        need = size_hint + headroom
+        # The reservation is held until the file is on disk: a download whose
+        # size is not known yet still occupies a slot, so the pool cannot all
+        # start against the same free space.
         hold = max(need, self.storage.reservation_floor())
-        self.storage.reserve(hold)
-        try:
-            admitted, reason = self.storage.can_admit(need, pending=self._inflight_bytes(job_id))
-            if not admitted:
-                freed = self.storage.evict_to_fit(need or self.settings.max_file_bytes())
-                admitted, reason = self.storage.can_admit(need, pending=self._inflight_bytes(job_id))
-        finally:
-            self.storage.release(hold)
+        admitted, reason = self.storage.try_reserve(hold, pending=inflight)
+        if not admitted:
+            self.storage.evict_to_fit(hold or self.settings.max_file_bytes())
+            admitted, reason = self.storage.try_reserve(hold, pending=inflight)
         if not admitted:
             self.db.job_defer(job_id, reason)
             self.db.set_status(media_id, "downloaded" if media.get("local_path") else "pending", reason)
             return "deferred"
 
-        def on_progress(info: dict[str, Any]) -> None:
-            self.db.heartbeat(job_id, job.get("lease_id", ""), info.get("status", "download"))
-            if info.get("downloaded_bytes"):
-                self.db.update_media(media_id, bytes_done=int(info["downloaded_bytes"]))
-            if progress:
-                progress(info)
-
-        mirrors: list[str] = []
-        if payload.get("reason") == "repair":
-            mirrors = hosts.mirror_sources(self.db, self.settings, media, self.clients())
         try:
-            result = self.downloader.download(
-                media,
-                progress=on_progress,
-                should_stop=self.stop_event.is_set,
-                mirrors=mirrors,
-            )
-            # Doodstream answers "not a video file" for anything else, so an
-            # error page or image bundle must never reach the hosters.
-            probe = probe_video(Path(result.path))
-            if probe and not probe.get("ok"):
-                Path(result.path).unlink(missing_ok=True)
-                raise DownloadError(f"not a video file ({probe.get('format') or 'unreadable'})")
-            if probe.get("duration") and not result.duration:
-                result.duration = probe["duration"]
-            if probe.get("height") and not getattr(result, "height", 0):
-                result.height = probe["height"]
-        except DownloadCancelled as exc:
-            self.db.job_defer(job_id, str(exc))
-            self.db.set_status(media_id, "pending", str(exc))
-            return "cancelled"
-        except LoginRequired as exc:
-            self.db.job_done(job_id)
-            self.db.set_status(media_id, "account", str(exc)[:300])
-            self.db.event(
-                "download",
-                f"#{media_id} needs an account on the source site",
-                level="warn",
-                meta={"media_id": media_id},
-            )
-            return "account"
-        except OffsiteOnly as exc:
-            self.db.job_done(job_id)
-            self.db.set_status(media_id, "external", str(exc)[:300])
-            self.db.event(
-                "download",
-                f"#{media_id} lives on an off-site host ({exc})",
-                level="warn",
-                meta={"media_id": media_id, "links": exc.links[:5]},
-            )
-            return "external"
-        except DownloadError as exc:
-            attempts = int(job.get("attempts") or 1)
-            max_attempts = self.settings.int("max_download_attempts")
-            status = self.db.job_fail(job_id, str(exc), retry=attempts < max_attempts, max_attempts=max_attempts)
-            if status == "failed":
-                self.db.set_status(media_id, "failed", str(exc))
-                self.db.event("download", f"#{media_id} failed: {exc}", level="error", meta={"media_id": media_id})
-            return status
+            def on_progress(info: dict[str, Any]) -> None:
+                self.db.heartbeat(job_id, job.get("lease_id", ""), info.get("status", "download"))
+                if info.get("downloaded_bytes"):
+                    self.db.update_media(media_id, bytes_done=int(info["downloaded_bytes"]))
+                if progress:
+                    progress(info)
 
-        if self.storage.used_bytes() > self.settings.budget_bytes():
-            freed = self.storage.purge(str(result.path))
-            self.db.update_media(media_id, local_path="", filename="", status="pending", error="storage budget")
-            self.db.job_defer(job_id, "storage budget reached")
-            self.db.event(
-                "storage",
-                f"#{media_id} discarded, budget reached ({human(freed)} freed)",
-                level="warn",
-                meta={"media_id": media_id, "bytes": freed},
-            )
-            return "deferred"
+            mirrors: list[str] = []
+            if payload.get("reason") == "repair":
+                mirrors = hosts.mirror_sources(self.db, self.settings, media, self.clients())
+            try:
+                result = self.downloader.download(
+                    media,
+                    progress=on_progress,
+                    should_stop=self.stop_event.is_set,
+                    mirrors=mirrors,
+                )
+                # Doodstream answers "not a video file" for anything else, so an
+                # error page or image bundle must never reach the hosters.
+                probe = probe_video(Path(result.path))
+                if probe and not probe.get("ok"):
+                    Path(result.path).unlink(missing_ok=True)
+                    raise DownloadError(f"not a video file ({probe.get('format') or 'unreadable'})")
+                if probe.get("duration") and not result.duration:
+                    result.duration = probe["duration"]
+                if probe.get("height") and not getattr(result, "height", 0):
+                    result.height = probe["height"]
+            except DownloadCancelled as exc:
+                self.db.job_defer(job_id, str(exc))
+                self.db.set_status(media_id, "pending", str(exc))
+                return "cancelled"
+            except LoginRequired as exc:
+                self.db.job_done(job_id)
+                self.db.set_status(media_id, "account", str(exc)[:300])
+                self.db.event(
+                    "download",
+                    f"#{media_id} needs an account on the source site",
+                    level="warn",
+                    meta={"media_id": media_id},
+                )
+                return "account"
+            except OffsiteOnly as exc:
+                self.db.job_done(job_id)
+                self.db.set_status(media_id, "external", str(exc)[:300])
+                self.db.event(
+                    "download",
+                    f"#{media_id} lives on an off-site host ({exc})",
+                    level="warn",
+                    meta={"media_id": media_id, "links": exc.links[:5]},
+                )
+                return "external"
+            except DownloadError as exc:
+                attempts = int(job.get("attempts") or 1)
+                max_attempts = self.settings.int("max_download_attempts")
+                status = self.db.job_fail(job_id, str(exc), retry=attempts < max_attempts, max_attempts=max_attempts)
+                if status == "failed":
+                    self.db.set_status(media_id, "failed", str(exc))
+                    self.db.event("download", f"#{media_id} failed: {exc}", level="error", meta={"media_id": media_id})
+                return status
 
-        # A fresh file invalidates whatever the previous copy of this row
-        # produced; keeping those rows would let _maybe_purge drop the new file
-        # before a single byte was uploaded. A repair is the exception: it
-        # downloads *from* a mirror, so the surviving mirrors must stay.
-        dropped = 0 if payload.get("reason") == "repair" else self.db.clear_hosts(media_id)
-        if dropped:
+            if self.storage.used_bytes() > self.settings.budget_bytes():
+                freed = self.storage.purge(str(result.path))
+                self.db.update_media(media_id, local_path="", filename="", status="pending", error="storage budget")
+                self.db.job_defer(job_id, "storage budget reached")
+                self.db.event(
+                    "storage",
+                    f"#{media_id} discarded, budget reached ({human(freed)} freed)",
+                    level="warn",
+                    meta={"media_id": media_id, "bytes": freed},
+                )
+                return "deferred"
+
+            # A fresh file invalidates whatever the previous copy of this row
+            # produced; keeping those rows would let _maybe_purge drop the new file
+            # before a single byte was uploaded. A repair is the exception: it
+            # downloads *from* a mirror, so the surviving mirrors must stay.
+            dropped = 0 if payload.get("reason") == "repair" else self.db.clear_hosts(media_id)
+            if dropped:
+                self.db.event(
+                    "download",
+                    f"#{media_id} re-downloaded, {dropped} stale mirror row(s) forgotten",
+                    meta={"media_id": media_id, "rows": dropped},
+                )
+            filename = Path(result.path).name
+            self.db.update_media(
+                media_id,
+                local_path=str(result.path),
+                filename=filename,
+                size=int(result.size),
+                bytes_done=int(result.size),
+                duration=float(result.duration or media.get("duration") or 0),
+                title=_best_title(result.title, media.get("title") or "")[:300],
+                thumb_url=result.thumb or media.get("thumb_url") or "",
+                url=(result.referer and media.get("url")) or media.get("url") or "",
+                tags=media.get("tags") or result.tags or "",
+                raw=json.dumps(_quality(result), ensure_ascii=False),
+                status="uploading",
+                error="",
+            )
             self.db.event(
                 "download",
-                f"#{media_id} re-downloaded, {dropped} stale mirror row(s) forgotten",
-                meta={"media_id": media_id, "rows": dropped},
+                f"#{media_id} downloaded {human(result.size)} via {result.method}",
+                meta={"media_id": media_id, "size": result.size, "method": result.method},
             )
-        filename = Path(result.path).name
-        self.db.update_media(
-            media_id,
-            local_path=str(result.path),
-            filename=filename,
-            size=int(result.size),
-            bytes_done=int(result.size),
-            duration=float(result.duration or media.get("duration") or 0),
-            title=_best_title(result.title, media.get("title") or "")[:300],
-            thumb_url=result.thumb or media.get("thumb_url") or "",
-            url=(result.referer and media.get("url")) or media.get("url") or "",
-            tags=media.get("tags") or result.tags or "",
-            raw=json.dumps(_quality(result), ensure_ascii=False),
-            status="uploading",
-            error="",
-        )
-        self.db.event(
-            "download",
-            f"#{media_id} downloaded {human(result.size)} via {result.method}",
-            meta={"media_id": media_id, "size": result.size, "method": result.method},
-        )
-        self.queue_uploads(media_id, only=[payload["host"]] if payload.get("host") else None)
-        self.db.job_done(job_id)
-        self._maybe_purge(media_id)
-        return "done"
+            self.queue_uploads(media_id, only=[payload["host"]] if payload.get("host") else None)
+            self.db.job_done(job_id)
+            self._maybe_purge(media_id)
+            return "done"
+        finally:
+            self.storage.release(hold)
 
     def run_upload_job(self, job: dict[str, Any]) -> str:
         """Upload one file to one hoster, one at a time per hoster.

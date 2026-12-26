@@ -30,11 +30,15 @@ class Storage:
         # complete yet. Without it two workers both see free space, both start,
         # and the pair overshoots the budget by a whole file each.
         self._reserved = 0
-        self._reserve_lock = threading.Lock()
+        self._reserve_lock = threading.RLock()
 
-    def reserve(self, size: int) -> None:
+    def try_reserve(self, size: int, *, pending: int = 0) -> tuple[bool, str]:
+        """Admit and hold in one step, so two workers cannot both pass the check."""
         with self._reserve_lock:
-            self._reserved += max(0, int(size))
+            admitted, reason = self.can_admit(size, pending=pending)
+            if admitted:
+                self._reserved += max(0, int(size))
+            return admitted, reason
 
     def release(self, size: int) -> None:
         with self._reserve_lock:

@@ -151,3 +151,39 @@ def test_catalog_survives_parallel_readers(state, mock, client):
     _run(read, 8)
 
     assert statuses and set(statuses) == {200}
+
+def _run_one(state, row: dict) -> str:
+    job_id = state.db.enqueue("download", int(row["id"]))
+    assert job_id
+    job = state.db.claim_job("download", node="w")
+    assert job
+    return state.pipeline.run_download_job(job)
+
+
+def test_a_large_row_is_admitted_when_the_disk_is_empty(state, mock):
+    """A file that fits the budget alone must not wait for headroom."""
+    row = _pending_rows(state, mock, 1)[0]
+    budget = 2 * GB
+    state.settings.set_many(
+        {
+            "min_free_gb": 0,
+            "download_reserve_gb": 1.5,
+            "max_file_gb": 10,
+            "storage_budget_gb": budget / GB,
+        }
+    )
+    state.db.update_media(int(row["id"]), size=int(1.5 * GB))
+
+    assert _run_one(state, row) == "done"
+
+
+def test_a_row_over_the_size_limit_fails_instead_of_waiting_forever(state, mock):
+    row = _pending_rows(state, mock, 1)[0]
+    state.settings.set_many({"min_free_gb": 0, "max_file_gb": 1, "storage_budget_gb": 11})
+    state.db.update_media(int(row["id"]), size=2 * GB)
+
+    assert _run_one(state, row) == "failed"
+    media = state.db.media(int(row["id"]))
+    assert media["status"] == "failed"
+    counts = state.db.job_counts()["download"]
+    assert counts["failed"] == 1 and counts["queued"] == 0
