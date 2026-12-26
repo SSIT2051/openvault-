@@ -552,11 +552,17 @@ class Pipeline:
         )
 
     def _inflight_bytes(self, job_id: int) -> int:
-        """Bytes already promised to downloads that are running right now."""
+        """Bytes promised to downloads running somewhere else right now.
+
+        Local workers hold a reservation for the same bytes, so counting their
+        hints here as well made the pass refuse work on a half-empty disk: three
+        2 GB rows read as 4 GB of promise each.
+        """
         rows = self.db.query(
             "SELECT m.size FROM jobs j JOIN media m ON m.id = j.media_id "
-            "WHERE j.kind = 'download' AND j.status = 'running' AND j.id != ?",
-            (job_id,),
+            "WHERE j.kind = 'download' AND j.status = 'running' AND j.id != ? "
+            "AND j.node != ?",
+            (job_id, NODE_LOCAL),
         )
         return sum(int(row.get("size") or 0) for row in rows)
 

@@ -209,15 +209,30 @@ def test_reservations_stop_a_second_download_that_cannot_fit(state, monkeypatch)
     running = state.db.add_media(page_url="https://site.example/v/5", title="big")
     state.db.update_media(running, size=int(4.5 * 1024 ** 3))
     state.db.enqueue("download", running)
-    job = state.db.claim_job("download", "sandbox")
+    job = state.db.claim_job("download", "vps-eeee")
 
-    # A second download asks whether it fits; the first one already promised
-    # 4.5 GiB of the 10 GiB budget.
+    # A second download asks whether it fits; the remote node already promised
+    # 4.5 GiB of the 10 GiB budget and holds no reservation here.
     admitted, reason = state.storage.can_admit(
         int(1 * 1024 ** 3) + int(1.5 * 1024 ** 3),
         pending=pipe._inflight_bytes(job["id"] + 1),
     )
     assert admitted is False and "budget" in reason
+
+
+def test_a_local_download_is_counted_once(state, monkeypatch):
+    """Its reservation is the promise; adding its size hint again doubled it."""
+    state.settings.set_many({"storage_budget_gb": "10.0"})
+    monkeypatch.setattr(type(state.storage), "used_bytes", lambda self: int(7.3 * 1024 ** 3))
+    pipe = _pipeline(state, _clients(state))
+
+    media_id = state.db.add_media(page_url="https://site.example/v/6", title="local")
+    state.db.update_media(media_id, size=int(4.5 * 1024 ** 3))
+    state.db.enqueue("download", media_id)
+    job = state.db.claim_job("download", "sandbox")
+
+    assert pipe._inflight_bytes(int(job["id"])) == 0
+    assert state.storage.try_reserve(int(4.5 * 1024 ** 3), pending=pipe._inflight_bytes(int(job["id"])))[0] is False
 
 
 def test_stale_partials_and_listing_rows_are_reaped(state):
