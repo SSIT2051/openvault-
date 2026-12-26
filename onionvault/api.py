@@ -29,7 +29,7 @@ from .config import (
 )
 from .db import Db, utcnow
 from .maintenance import Maintenance
-from .pipeline import Pipeline
+from .pipeline import NODE_LOCAL, Pipeline
 from .storage import Storage, human
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -125,6 +125,14 @@ def create_app(state: AppState | None = None) -> FastAPI:
             return JSONResponse({"detail": "not authenticated"}, status_code=401)
         return RedirectResponse("/login", status_code=303)
 
+    @app.middleware("http")
+    async def asset_freshness(request: Request, call_next):
+        """The dashboard is updated in place, so a cached app.js hides new panels."""
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers["cache-control"] = "no-cache"
+        return response
+
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
     @app.get(botauth.DIRECTORY_PATH)
@@ -205,6 +213,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
             "media": state.db.media_total(),
             "pipeline": state.pipeline.running,
             "keepalive_at": state.settings.str("keepalive_at"),
+            "tools": _tools(),
         }
 
     @app.get("/api/public/catalog")
@@ -328,6 +337,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         payload["cloud"] = state.cloud.status()
         payload["maintenance"] = state.maintenance.last_run
         payload["worker_token_set"] = bool(state.worker_token)
+        payload["tools"] = _tools()
         return payload
 
     # -------------------------------------------------------------- settings
@@ -518,12 +528,27 @@ def create_app(state: AppState | None = None) -> FastAPI:
             row["last_seen"] = row["last_seen"] or activity.get(row["name"], "")
             row["running"] = running.get(row["name"], 0)
             row["online"] = _fresh(row["last_seen"], 180)
+            row["state"] = "online" if row["online"] else ("stale" if _fresh(row["last_seen"], 3600) else "offline")
         known = {row["name"] for row in nodes}
         for name, count in running.items():
             if name not in known:
                 seen = activity.get(name, "")
+                online = _fresh(seen, 180)
                 nodes.append({"name": name, "kind": "worker", "last_seen": seen, "running": count,
-                              "online": _fresh(seen, 180), "detail": {}})
+                              "online": online, "detail": {},
+                              "state": "online" if online else ("stale" if _fresh(seen, 3600) else "offline")})
+        if NODE_LOCAL not in {row["name"] for row in nodes}:
+            seen = activity.get(NODE_LOCAL, "")
+            online = bool(state.pipeline.running) or _fresh(seen, 180)
+            nodes.append({
+                "name": NODE_LOCAL,
+                "kind": "local",
+                "last_seen": seen or (utcnow() if online else ""),
+                "running": running.get(NODE_LOCAL, 0),
+                "online": online,
+                "state": "online" if online else "offline",
+                "detail": {},
+            })
         return {
             "nodes": nodes,
             "local_workers": state.settings.bool("local_workers_enabled"),
@@ -533,6 +558,13 @@ def create_app(state: AppState | None = None) -> FastAPI:
             },
             "control_url": state.settings.str("public_base_url"),
         }
+
+    @app.delete("/api/nodes/{name}")
+    def forget_node(name: str):
+        """Drop a node row: retired machines should not clutter the worker list."""
+        state.db.node_forget(name)
+        state.db.event("nodes", f"forgot node {name}", meta={"name": name})
+        return {"ok": True, "removed": name}
 
     @app.get("/api/vps/status")
     def vps_status():
@@ -679,6 +711,35 @@ def create_app(state: AppState | None = None) -> FastAPI:
         payload = await _json(request)
         state.db.job_defer(int(payload["job_id"]), str(payload.get("reason") or "deferred"))
         return {"ok": True}
+
+    @app.post("/api/worker/resolve")
+    async def worker_resolve(request: Request):
+        """Hand a node the stream links for a page the site adapters own.
+
+        Nodes without the site resolvers (the compiled worker speaks yt-dlp and
+        plain links only) ask the plane rather than giving up on the row.
+        """
+        _worker_auth(request)
+        payload = await _json(request)
+        media_id = int(payload.get("media_id") or 0)
+        media = state.db.media(media_id) if media_id else None
+        if not media:
+            raise HTTPException(status_code=404, detail="no such media")
+        try:
+            found = state.pipeline.downloader.resolve(media)
+        except Exception as exc:  # a page that refuses is an answer, not a 500
+            return {"ok": False, "error": str(exc)[:200], "candidates": [], "stream_url": ""}
+        candidates = [url for url in [found.get("stream_url"), *(found.get("candidates") or [])] if url]
+        return {
+            "ok": bool(candidates),
+            "stream_url": found.get("stream_url") or "",
+            "candidates": candidates,
+            "referer": found.get("referer") or media["page_url"],
+            "headers": found.get("headers") or {},
+            "duration": float(found.get("duration") or 0),
+            "title": found.get("title") or "",
+            "thumb": found.get("thumb") or "",
+        }
 
     @app.post("/api/worker/fail")
     async def worker_fail(request: Request):
@@ -933,6 +994,11 @@ def _fresh(stamp: str, seconds: int) -> bool:
     if when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
     return (datetime.now(timezone.utc) - when).total_seconds() <= seconds
+
+
+def _tools() -> dict[str, str]:
+    """Programs the pipeline shells out to; a missing one silently ruins quality."""
+    return {name: shutil.which(name) or "" for name in ("ffmpeg", "ffprobe", "yt-dlp")}
 
 
 def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:

@@ -143,6 +143,29 @@ func (c *Control) Fail(ctx context.Context, jobID int64, mediaID int64, reason s
 	}, nil)
 }
 
+// Resolved is what the control plane found on a page its site adapters own.
+type Resolved struct {
+	OK         bool              `json:"ok"`
+	StreamURL  string            `json:"stream_url"`
+	Candidates []string          `json:"candidates"`
+	Referer    string            `json:"referer"`
+	Headers    map[string]string `json:"headers"`
+	Duration   float64           `json:"duration"`
+	Error      string            `json:"error"`
+}
+
+// Resolve asks the control plane for the stream links of one media row. The
+// plane holds the site adapters; this node only speaks yt-dlp and plain links.
+func (c *Control) Resolve(ctx context.Context, mediaID int64) (*Resolved, error) {
+	out := &Resolved{}
+	if err := c.do(ctx, http.MethodPost, "/api/worker/resolve", map[string]any{
+		"media_id": mediaID,
+	}, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *Control) Defer(ctx context.Context, jobID int64, reason string) error {
 	return c.do(ctx, http.MethodPost, "/api/worker/defer", map[string]any{
 		"job_id": jobID, "reason": reason,

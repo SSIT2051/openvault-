@@ -3,12 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -167,5 +169,32 @@ func TestSafeNameKeepsItReadable(t *testing.T) {
 	}
 	if got := safeName("   "); got != "video" {
 		t.Fatalf("empty title = %q", got)
+	}
+}
+
+func TestNeedsSiteResolverSeparatesAMissingExtractorFromANetworkError(t *testing.T) {
+	unsupported := errors.New("yt-dlp: exit status 1: ERROR: Unsupported URL: https://jav.guru/1093475/aarm-047/")
+	if !needsSiteResolver(unsupported) {
+		t.Fatalf("an unsupported page must go back to the resolver")
+	}
+	network := errors.New("yt-dlp: exit status 1: ERROR: unable to download: connection reset by peer")
+	if needsSiteResolver(network) {
+		t.Fatalf("a network error is this node's own failure")
+	}
+}
+
+func TestBestCandidatePrefersTheManifestOverThePagesRendition(t *testing.T) {
+	resolved := &Resolved{
+		StreamURL: "https://cdn.example.com/hls2/01/15356/x_240p.m3u8",
+		Candidates: []string{
+			"https://cdn.example.com/hls2/01/15356/x_240p.m3u8",
+			"https://cdn.example.com/hls2/01/15356/x_,l,n,h,.urlset/master.m3u8",
+		},
+	}
+	if got := bestCandidate(resolved); !strings.Contains(got, "master.m3u8") {
+		t.Fatalf("bestCandidate = %q, want the master manifest", got)
+	}
+	if got := bestCandidate(&Resolved{StreamURL: "https://cdn.example.com/a.mp4"}); got != "https://cdn.example.com/a.mp4" {
+		t.Fatalf("bestCandidate = %q, want the page stream", got)
 	}
 }

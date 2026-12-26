@@ -343,3 +343,57 @@ def test_retry_failed_requeues_only_the_named_site(admin, state):
     assert response.status_code == 200 and response.json()["requeued"] == 1
     assert state.db.media(broken)["status"] == "pending"
     assert state.db.media(other)["status"] == "failed"
+
+
+def test_a_node_asks_the_plane_for_stream_links(anon, state):
+    """The compiled worker speaks yt-dlp only, so jav.guru rows need this."""
+    media_id = state.db.add_media("https://jav.guru/1093471/aczd-210/", title="ACZD-210")
+
+    def fake_resolve(media):
+        return {
+            "stream_url": "https://cdn.example.com/hls2/01/15356/x_240p.m3u8",
+            "candidates": [
+                "https://cdn.example.com/hls2/01/15356/x_240p.m3u8",
+                "https://cdn.example.com/hls2/01/15356/x_,l,n,h,.urlset/master.m3u8",
+            ],
+            "referer": media["page_url"],
+            "duration": 5400.0,
+        }
+
+    state.pipeline.downloader.resolve = fake_resolve
+    payload = anon.post(
+        "/api/worker/resolve",
+        json={"media_id": media_id},
+        headers={"x-worker-token": state.worker_token},
+    ).json()
+
+    assert payload["ok"] is True
+    assert payload["referer"] == "https://jav.guru/1093471/aczd-210/"
+    assert any("master.m3u8" in url for url in payload["candidates"])
+
+    missing = anon.post(
+        "/api/worker/resolve",
+        json={"media_id": 999999},
+        headers={"x-worker-token": state.worker_token},
+    )
+    assert missing.status_code == 404
+
+
+def test_a_retired_node_can_be_forgotten(admin, state):
+    """Dead machines would otherwise sit in the worker list forever."""
+    state.db.execute(
+        "INSERT OR REPLACE INTO nodes (name, kind, last_seen, detail) VALUES (?, ?, ?, ?)",
+        ("old-box", "worker", "2020-01-01T00:00:00+00:00", "{}"),
+    )
+    client = admin
+    rows = {row["name"]: row for row in client.get("/api/nodes").json()["nodes"]}
+    assert rows["old-box"]["state"] == "offline"
+
+    assert client.delete("/api/nodes/old-box").json()["ok"] is True
+    remaining = {row["name"] for row in client.get("/api/nodes").json()["nodes"]}
+    assert "old-box" not in remaining
+
+
+def test_status_names_the_tools_the_pipeline_shells_out_to(admin):
+    tools = admin.get("/api/status").json()["tools"]
+    assert set(tools) == {"ffmpeg", "ffprobe", "yt-dlp"}

@@ -58,13 +58,21 @@ def test_jobs_claim_lease_and_fail_retry(tmp_path):
     assert db.reset_stale_jobs(60) == 1
     assert db.job(job_id)["status"] == "queued"
 
-    claimed = db.claim_job("download", "node-a")
-    status = db.job_fail(int(claimed["id"]), "temporary", retry=True, max_attempts=3, backoff_seconds=0)
-    assert status == "queued"
+    # A dead node is not the job's fault: the lease reset did not spend an attempt.
+    assert db.job(job_id)["attempts"] == 0
+
+    for expected in (1, 2):
+        claimed = db.claim_job("download", "node-a")
+        status = db.job_fail(
+            int(claimed["id"]), "temporary", retry=True, max_attempts=3, backoff_seconds=0
+        )
+        assert status == "queued"
+        assert db.job(job_id)["attempts"] == expected
+
     claimed = db.claim_job("download", "node-a")
     assert claimed["attempts"] == 3
-    status = db.job_fail(int(claimed["id"]), "permanent", retry=False)
-    assert status == "failed"
+    status = db.job_fail(int(claimed["id"]), "temporary", retry=True, max_attempts=3, backoff_seconds=0)
+    assert status == "failed", "the third failure is the last retry"
     assert db.job_counts()["download"]["failed"] == 1
 
 
@@ -253,3 +261,17 @@ def test_orphaned_downloads_skips_rows_with_a_live_job(tmp_path):
     db.enqueue("download", live, {"reason": "repair"})
 
     assert [row["id"] for row in db.orphaned_downloads(10)] == [stranded]
+
+
+def test_waiting_for_space_does_not_spend_attempts(tmp_path):
+    """A full disk defers a job; it must not exhaust the retries it needs later."""
+    db = Db(tmp_path / "jobs.db")
+    media_id = db.add_media("https://example.com/v/1")
+    db.enqueue("download", media_id)
+    for _ in range(4):
+        claimed = db.claim_job("download", "sandbox")
+        db.job_defer(int(claimed["id"]), "storage budget reached", backoff_seconds=0)
+
+    row = db.one("SELECT status, attempts, run_after FROM jobs WHERE id = ?", (claimed["id"],))
+    assert row["status"] == "queued"
+    assert row["attempts"] == 0

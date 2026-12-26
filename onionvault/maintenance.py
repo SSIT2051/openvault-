@@ -339,7 +339,8 @@ class Maintenance:
         # job, so a short grace is enough; otherwise fragments of failed
         # downloads hold the storage budget for hours.
         idle_cutoff = time.time() - 900
-        for path in self.storage.media_dir.glob("*.part"):
+        leftovers = list(self.storage.media_dir.glob("*.part")) + list(self.storage.media_dir.glob("*.ytdl"))
+        for path in leftovers:
             try:
                 media_id = int(path.name.split("__")[0].split(".")[0] or 0)
                 mtime = path.stat().st_mtime

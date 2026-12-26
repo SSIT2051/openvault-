@@ -240,6 +240,14 @@ class Pipeline:
                 if probe and not probe.get("ok"):
                     Path(result.path).unlink(missing_ok=True)
                     raise DownloadError(f"not a video file ({probe.get('format') or 'unreadable'})")
+                # Without ffprobe the file is the only witness. A CDN that hangs up
+                # after the init segment leaves a container that looks intact, so the
+                # size the page promised is what catches it.
+                if not probe and size_hint > 20 * 1024 ** 2 and result.size < size_hint * 0.25:
+                    Path(result.path).unlink(missing_ok=True)
+                    raise DownloadError(
+                        f"truncated download: {human(result.size)} of the {human(size_hint)} promised"
+                    )
                 if probe.get("duration") and not result.duration:
                     result.duration = probe["duration"]
                 if probe.get("height") and not getattr(result, "height", 0):

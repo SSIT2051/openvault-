@@ -35,6 +35,18 @@
       (sub ? `<div class="sub">${sub}</div>` : '') + '</div>';
   }
 
+  // A missing ffmpeg looks exactly like a broken site until the card says so.
+  function toolsCard(tools) {
+    const entries = Object.entries(tools);
+    const missing = entries.filter(([, path]) => !path).map(([name]) => name);
+    const value = entries.length ? `${entries.length - missing.length} / ${entries.length}` : '—';
+    const sub = entries.length
+      ? (missing.length ? `missing ${missing.join(', ')}` : 'all present')
+      : 'unknown';
+    return `<div class="card"><div class="label">Tools</div><div class="value">${value}</div>` +
+      `<div class="sub"><span class="badge ${missing.length ? 'warn' : 'ok'}">${sub}</span></div></div>`;
+  }
+
   function renderStatus(status) {
     state.status = status;
     const pipeline = status.pipeline || {};
@@ -50,6 +62,7 @@
       card('Queue', `${(status.queues?.download?.queued || 0).toLocaleString()} dl`, `${(status.queues?.upload?.queued || 0).toLocaleString()} up queued`),
       card('Pending media', Number(media.pending || 0).toLocaleString(), `${Number(media.failed || 0).toLocaleString()} failed`),
       card('Hosters', Object.values(status.targets || {}).filter(Boolean).length + ' / 4', pipeline.upload_blocked || 'configured'),
+      toolsCard(status.tools || {}),
     ].join('');
 
     const tbody = el('queue-table').querySelector('tbody');
@@ -157,11 +170,21 @@
   async function loadNodes() {
     const data = await api('/api/nodes');
     const rows = data.nodes || [];
+    const badge = { online: 'ok', stale: 'warn', offline: 'bad' };
     el('nodes-table').querySelector('tbody').innerHTML = rows.length
-      ? rows.map((row) => `<tr><td>${row.name}</td><td>${row.kind}</td>
-          <td><span class="badge ${row.online ? 'ok' : 'warn'}">${row.online ? 'online' : 'idle'}</span></td>
-          <td>${row.running}</td><td>${(row.last_seen || '—').replace('T', ' ').replace('Z', '')}</td></tr>`).join('')
-      : '<tr><td colspan="5" class="muted">no worker has claimed a job yet</td></tr>';
+      ? rows.map((row) => {
+        const status = row.state || (row.online ? 'online' : 'stale');
+        const forget = status === 'offline'
+          ? `<button class="ghost small" data-forget="${row.name}">forget</button>` : '';
+        return `<tr><td>${row.name}</td><td>${row.kind}</td>
+          <td><span class="badge ${badge[status] || 'warn'}">${status}</span></td>
+          <td>${row.running}</td><td>${(row.last_seen || '—').replace('T', ' ').replace('Z', '')}</td>
+          <td>${forget}</td></tr>`;
+      }).join('')
+      : '<tr><td colspan="6" class="muted">no worker has claimed a job yet</td></tr>';
+    document.querySelectorAll('[data-forget]').forEach((button) => {
+      button.addEventListener('click', () => forgetNode(button.dataset.forget).catch((err) => alert(err.message)));
+    });
     const local = data.local_workers ? 'local workers on' : 'local workers off (sandbox paused)';
     el('nodes-summary').textContent = `${rows.length} known node(s), ${local}`;
     const link = el('novnc-link');
@@ -172,6 +195,11 @@
     } else {
       link.hidden = true;
     }
+  }
+
+  async function forgetNode(name) {
+    await api(`/api/nodes/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    await loadNodes();
   }
 
   function checkRow(label, probe) {
@@ -191,16 +219,21 @@
       el('vps-summary').textContent = `probe failed: ${err.message}`;
       return;
     }
-    const alive = (data.remote || []).filter((node) => node.alive).length;
-    el('vps-summary').textContent = data.configured
-      ? `${data.label}: ${data.ok ? 'answering' : 'not answering'}; ${alive}/${(data.remote || []).length} remote worker(s) reporting`
-      : 'no VPS endpoint configured yet';
+    const remote = data.remote || [];
+    const alive = remote.filter((node) => node.alive).length;
+    el('vps-summary').textContent = data.configured || remote.length
+      ? `${data.label}: ${data.ok ? 'answering' : 'not answering'}; ${alive} of ${remote.length} worker node(s) reporting`
+      : 'no worker node has checked in yet';
     el('vps-table').querySelector('tbody').innerHTML = [
       checkRow('control API', data.control),
       checkRow('console page', data.page),
       checkRow('noVNC websocket', data.websocket),
-      checkRow('worker heartbeat', data.worker),
-    ].join('');
+    ].concat(remote.map((node) => {
+      const age = node.age_seconds == null ? 'never' : `${node.age_seconds}s ago`;
+      return `<tr><td>${node.name}</td>
+        <td><span class="badge ${node.alive ? 'ok' : 'bad'}">${node.alive ? 'reporting' : 'silent'}</span></td>
+        <td>${age}</td></tr>`;
+    })).join('');
   }
 
   async function loadBackupStatus() {

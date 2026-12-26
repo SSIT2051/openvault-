@@ -641,6 +641,9 @@ class Db:
                 row["detail"] = {}
         return rows
 
+    def node_forget(self, name: str) -> None:
+        self.execute("DELETE FROM nodes WHERE name = ?", (name,))
+
     def node_last_activity(self) -> dict[str, str]:
         """Latest job timestamp per node, for nodes that never send heartbeats."""
         return {
@@ -698,20 +701,22 @@ class Db:
         return status
 
     def job_defer(self, job_id: int, reason: str, backoff_seconds: int = 300) -> None:
-        """Put the job back with a growing wait.
+        """Put the job back to wait, without spending one of its attempts.
+
+        Waiting for free space is not a failure: a job that is deferred ten
+        times must still get its attempts when the disk frees up. The claim that
+        set the lease is refunded here, so only real errors consume the budget.
 
         Re-queueing without a delay makes the worker claim the same job in a
         tight loop, which starves every other job and spins a CPU core.
         """
-        if backoff_seconds <= 0:
-            until = ""
-        else:
-            attempts = int(self.scalar("SELECT attempts FROM jobs WHERE id = ?", (job_id,), default=1))
-            wait = max(30, min(3600, backoff_seconds * max(1, attempts)))
+        until = ""
+        if backoff_seconds > 0:
+            wait = max(30, min(3600, backoff_seconds))
             until = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat(timespec="seconds")
         self.execute(
             "UPDATE jobs SET status = 'queued', node = '', lease_id = '', heartbeat_at = '', "
-            "run_after = ?, error = ?, updated_at = ? WHERE id = ?",
+            "attempts = MAX(0, attempts - 1), run_after = ?, error = ?, updated_at = ? WHERE id = ?",
             (until, (reason or "")[:500], utcnow(), job_id),
         )
 

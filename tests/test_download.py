@@ -2,7 +2,13 @@ from __future__ import annotations
 
 import pytest
 
-from onionvault.download import DownloadCancelled, DownloadError, Downloader, rank_candidates
+from onionvault.download import (
+    DownloadCancelled,
+    DownloadError,
+    Downloader,
+    StallWatch,
+    rank_candidates,
+)
 
 from .helpers import MP4_BYTES, MockHTTP, install_site
 
@@ -226,3 +232,89 @@ def test_a_master_playlist_outranks_the_page_players_own_copy():
         "https://hv-h.phncdn.com/hls/c6251/master.m3u8?h=1",
     ]
     assert rank_candidates(urls)[0].endswith("master.m3u8?h=1")
+
+def test_ytdlp_is_pointed_at_the_master_before_the_page(state, mock, monkeypatch):
+    """jav.guru's markup carries a 240p rendition; the manifest carries the ladder."""
+
+    def fake_resolve(media):
+        return {
+            "stream_url": "https://media-hls.example.com/b-hls-33/84739822/84739822_240p.m3u8",
+            "candidates": ["https://hl.example.com/hls2/01/84739822_,l,n,h,.urlset/master.m3u8?t=1"],
+            "referer": media["page_url"],
+        }
+
+    called: list[str] = []
+
+    def fake_ytdlp(self, url, base, referer, report, stop_check, max_bytes, extra=None, *rest):
+        called.append(url)
+        raise DownloadError("stop after the first attempt")
+
+    monkeypatch.setattr(Downloader, "resolve", lambda self, media: fake_resolve(media))
+    monkeypatch.setattr(Downloader, "_ytdlp", fake_ytdlp)
+    monkeypatch.setattr("onionvault.download.shutil.which", lambda name: "/usr/bin/ffmpeg")
+
+    media = _media(state, mock)
+    downloader = Downloader(state.db, state.settings, state.home / "media")
+    with pytest.raises(DownloadError):
+        downloader.download(media)
+
+    assert called[0].endswith("master.m3u8?t=1"), called
+    assert "240p" not in called[0]
+
+
+def test_a_stalled_transfer_is_given_up_on():
+    """The HLS hosts hold the socket open after a few fragments."""
+    clock = {"now": 1000.0}
+    watch = StallWatch(300, clock=lambda: clock["now"])
+
+    watch.check(5_000_000)          # first sight of the transfer
+    clock["now"] += 120
+    watch.check(5_000_000)          # still inside the grace window
+    clock["now"] += 400
+    with pytest.raises(DownloadError) as excinfo:
+        watch.check(5_000_000)
+    assert "stalled" in str(excinfo.value)
+
+    clock["now"] += 10
+    watch.check(6_000_000)          # new bytes prove it is alive again
+
+
+class _StubResponse:
+    def __init__(self, text, status_code=200):
+        self.text = text
+        self.status_code = status_code
+
+
+class _StubSession:
+    """Serves a master playlist and its best rendition without any network."""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.calls = []
+
+    def get(self, url, headers=None, timeout=None):
+        self.calls.append(url)
+        body = self.pages.get(url)
+        return _StubResponse(body or "", 200 if body else 404)
+
+
+def test_hls_playlist_duration_reads_the_best_rendition():
+    """A bare m3u8 gives no duration, so the file length had nothing to check."""
+    from onionvault.download import hls_playlist_duration
+
+    master = (
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=640x360\nlow/index.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\nhigh/index.m3u8\n"
+    )
+    rendition = "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.0,\nseg1.ts\n#EXTINF:10.0,\nseg2.ts\n#EXT-X-ENDLIST\n"
+    http = _StubSession(
+        {
+            "https://cdn.example.com/v/master.m3u8": master,
+            "https://cdn.example.com/v/high/index.m3u8": rendition,
+        }
+    )
+
+    assert hls_playlist_duration("https://cdn.example.com/v/master.m3u8", http, {}) == 20.0
+    assert "https://cdn.example.com/v/high/index.m3u8" in http.calls
+    assert hls_playlist_duration("https://cdn.example.com/v/movie.mp4", http, {}) == 0.0

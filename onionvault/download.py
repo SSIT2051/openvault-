@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import requests
 
@@ -85,6 +85,39 @@ def probe_video(path: Path) -> dict[str, Any]:
 # The page's own `stream_url` is often the cheapest thing its player offered
 # (pornhub hands out 180p), so a master is always tried before it.
 MASTER_HINT = re.compile(r"(master|_TPL_|index\.m3u8|playlist\.m3u8|manifest)", re.IGNORECASE)
+
+
+def hls_playlist_duration(url: str, http: requests.Session, headers: dict[str, str],
+                          depth: int = 0) -> float:
+    """Seconds of video an HLS playlist promises, or 0 when it is not HLS.
+
+    A generic extractor reports no duration for a bare `.m3u8`, which used to
+    leave the completeness check with nothing to compare against: a CDN that
+    hung up after nine seconds still looked like a finished download.
+    """
+    if depth > 1 or ".m3u8" not in url:
+        return 0.0
+    try:
+        response = http.get(url, headers=headers, timeout=15)
+    except requests.RequestException:
+        return 0.0
+    body = response.text if response.status_code == 200 else ""
+    if "#EXTM3U" not in body[:200]:
+        return 0.0
+    total = sum(float(value) for value in re.findall(r"#EXTINF:\s*([0-9.]+)", body))
+    if total:
+        return total
+    lines = body.splitlines()
+    best, best_bandwidth = "", -1
+    for index, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF"):
+            continue
+        match = re.search(r"BANDWIDTH=(\d+)", line)
+        bandwidth = int(match.group(1)) if match else 0
+        target = next((row.strip() for row in lines[index + 1:] if row.strip() and not row.startswith("#")), "")
+        if target and bandwidth > best_bandwidth:
+            best, best_bandwidth = target, bandwidth
+    return hls_playlist_duration(urljoin(url, best), http, headers, depth + 1) if best else 0.0
 
 
 def rank_candidates(urls: list[str]) -> list[str]:
@@ -161,6 +194,28 @@ def _looks_like_a_page(path: Path) -> bool:
     except OSError:
         return False
     return head[:1] == b"<" or head[:5].lower() in (b"<?xml", b"<!doc")
+
+
+class StallWatch:
+    """A transfer that stops moving is a dead transfer, not a slow one.
+
+    The HLS hosts hand out a manifest, send a few fragments and then hold the
+    socket open forever; without this the job occupies a worker for hours.
+    """
+
+    def __init__(self, seconds: int, clock: Callable[[], float] = time.monotonic):
+        self.seconds = max(30, int(seconds or 0))
+        self.clock = clock
+        self._last = -1
+        self._moved_at = 0.0
+
+    def check(self, downloaded: int) -> None:
+        now = self.clock()
+        if downloaded != self._last:
+            self._last, self._moved_at = downloaded, now
+            return
+        if self._moved_at and now - self._moved_at > self.seconds:
+            raise DownloadError(f"stalled at {human(downloaded)} for {self.seconds}s")
 
 
 class Downloader:
@@ -256,6 +311,21 @@ class Downloader:
             [resolution.get("stream_url"), *resolution.get("candidates", [])]
         )
         ffmpeg = shutil.which("ffmpeg") is not None
+
+        # A master manifest lists every rendition, so it outranks whatever the
+        # page's own player offered (jav.guru hands out a 240p rendition of a
+        # four-hour film). Sending yt-dlp to the manifest itself keeps the
+        # page-level guess from locking the job onto the cheap stream.
+        master = next((url for url in candidates if MASTER_HINT.search(url)), "")
+        if master and ffmpeg:
+            stop_check()
+            try:
+                result = self._ytdlp(master, base, referer, report, stop_check, max_bytes, extra)
+                self._reject_preview(result, resolution, media)
+                self._check_duration(result, float(resolution.get("duration") or 0))
+                return self._decorate(result, resolution, media)
+            except DownloadError as exc:
+                errors.append(f"master: {exc}")
 
         if self._prefer_ytdlp(media, candidates):
             stop_check()
@@ -464,10 +534,12 @@ class Downloader:
             raise DownloadError("yt-dlp not installed") from exc
 
         ffmpeg = shutil.which("ffmpeg") is not None
+        watch = StallWatch(self.settings.int("download_stall_seconds"))
 
         def hook(data: dict[str, Any]) -> None:
             stop_check()
             if data.get("status") == "downloading":
+                watch.check(int(data.get("downloaded_bytes") or 0))
                 total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
                 if total and total > max_bytes:
                     raise DownloadCancelled(f"file exceeds max_file_gb ({human(total)})")
@@ -544,7 +616,9 @@ class Downloader:
             path.unlink(missing_ok=True)
             raise DownloadCancelled(f"file exceeds max_file_gb ({human(size)})")
         info = info or {}
-        expected = float(info.get("duration") or 0)
+        expected = float(info.get("duration") or 0) or hls_playlist_duration(
+            url, session(self.settings), {"Referer": referer}
+        )
         probe = self._verify(path, expected)
         tags = info.get("tags") or []
         if isinstance(tags, list):

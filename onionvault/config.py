@@ -17,6 +17,7 @@ DEFAULTS: dict[str, Any] = {
         "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
     ),
     "http_timeout": 30,
+    "download_stall_seconds": 300,
     # A multi-gigabyte upload to a slow hoster needs more than the request
     # timeout: the socket must stay quiet this long before giving up.
     "upload_timeout_seconds": 300,

@@ -45,7 +45,7 @@ func directURL(media *Media) bool {
 }
 
 // Download fetches the media to dir and returns the written file.
-func Download(ctx context.Context, media *Media, dir string, maxBytes int64) (string, error) {
+func Download(ctx context.Context, control *Control, media *Media, dir string, maxBytes int64) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -56,7 +56,21 @@ func Download(ctx context.Context, media *Media, dir string, maxBytes int64) (st
 		}
 		return target, nil
 	}
-	if err := ytdlp(ctx, media.PageURL, target, maxBytes); err != nil {
+	if err := ytdlp(ctx, media.PageURL, target, maxBytes, ""); err != nil {
+		// yt-dlp has no extractor for this page; the plane does.
+		if needsSiteResolver(err) && control != nil {
+			resolved, rerr := control.Resolve(ctx, media.ID)
+			if rerr == nil && resolved.OK {
+				if source := bestCandidate(resolved); source != "" {
+					log.Printf("media %d: no yt-dlp extractor, downloading the plane's stream %s", media.ID, shortURL(source))
+					if ferr := ytdlp(ctx, source, target, maxBytes, resolved.Referer); ferr == nil {
+						return producedFile(target)
+					} else {
+						err = ferr
+					}
+				}
+			}
+		}
 		return "", err
 	}
 	found, err := producedFile(target)
@@ -112,7 +126,7 @@ func fetchFile(ctx context.Context, source, target string, maxBytes int64) error
 	return nil
 }
 
-func ytdlp(ctx context.Context, page, target string, maxBytes int64) error {
+func ytdlp(ctx context.Context, page, target string, maxBytes int64, referer string) error {
 	limit := ""
 	if maxBytes > 0 {
 		limit = strconv.FormatInt(maxBytes, 10)
@@ -127,6 +141,9 @@ func ytdlp(ctx context.Context, page, target string, maxBytes int64) error {
 	}
 	if limit != "" {
 		args = append(args, "--max-filesize", limit)
+	}
+	if referer != "" {
+		args = append(args, "--referer", referer)
 	}
 	args = append(args, page)
 	cmd := exec.CommandContext(ctx, "yt-dlp", args...)
@@ -211,6 +228,55 @@ func ProbeFile(ctx context.Context, path string) (Probe, error) {
 	return out, nil
 }
 
+// masterHints marks a manifest that lists every rendition, which is what a
+// viewer's best quality comes from.
+var masterHints = regexp.MustCompile(`(?i)(master|_TPL_|index\.m3u8|playlist\.m3u8|manifest)`)
+
+// shortURL keeps a long signed manifest readable in the log.
+func shortURL(url string) string {
+	if len(url) > 120 {
+		return url[:120] + "..."
+	}
+	return url
+}
+
+// bestCandidate picks the manifest first, otherwise the page's own stream.
+func bestCandidate(resolved *Resolved) string {
+	if resolved == nil {
+		return ""
+	}
+	for _, url := range resolved.Candidates {
+		if masterHints.MatchString(url) {
+			return url
+		}
+	}
+	if resolved.StreamURL != "" {
+		return resolved.StreamURL
+	}
+	for _, url := range resolved.Candidates {
+		if url != "" {
+			return url
+		}
+	}
+	return ""
+}
+
+// needsSiteResolver tells a site this node cannot read from a transient error.
+// yt-dlp has no extractor for the page, so retrying here would only burn the
+// job's attempts; the Python control plane has an adapter for it.
+func needsSiteResolver(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	for _, hint := range []string{"unsupported url", "no video formats found", "is not a valid url"} {
+		if strings.Contains(message, hint) {
+			return true
+		}
+	}
+	return false
+}
+
 // RunJob handles one claimed download job from end to end.
 func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) error {
 	media, job := claim.Media, claim.Job
@@ -221,9 +287,16 @@ func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) err
 		return err
 	}
 	log.Printf("job %d: fetching %s", job.ID, media.PageURL)
-	path, err := Download(ctx, media, dir, claim.Limits.MaxFileBytes)
+	path, err := Download(ctx, control, media, dir, claim.Limits.MaxFileBytes)
 	if err != nil {
 		log.Printf("job %d: download failed: %v", job.ID, err)
+		if needsSiteResolver(err) {
+			// This node only speaks yt-dlp and plain links. A site the control
+			// plane resolves itself has to go back to the queue for a node
+			// that runs the resolvers, and deferring leaves its attempts alone.
+			_ = control.Defer(ctx, job.ID, "needs the site resolver: "+err.Error())
+			return nil
+		}
 		_ = control.Fail(ctx, job.ID, media.ID, err.Error(), true)
 		return err
 	}
