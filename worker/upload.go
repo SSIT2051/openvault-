@@ -275,3 +275,12 @@ func uploadGofile(ctx context.Context, cfg HostConfig, path string) (Uploaded, e
 		Page:     answer.Data.DownloadPage,
 	}, nil
 }
+
+// excerpt keeps an error readable: hosters answer a 404 with a whole ad page.
+func excerpt(body []byte) string {
+	text := strings.Join(strings.Fields(string(body)), " ")
+	if len(text) > 160 {
+		text = text[:160] + "..."
+	}
+	return text
+}

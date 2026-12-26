@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -219,8 +220,10 @@ func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) err
 	if err := control.Heartbeat(ctx, job.ID, job.LeaseID, "download"); err != nil {
 		return err
 	}
+	log.Printf("job %d: fetching %s", job.ID, media.PageURL)
 	path, err := Download(ctx, media, dir, claim.Limits.MaxFileBytes)
 	if err != nil {
+		log.Printf("job %d: download failed: %v", job.ID, err)
 		_ = control.Fail(ctx, job.ID, media.ID, err.Error(), true)
 		return err
 	}
@@ -228,9 +231,11 @@ func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) err
 
 	probe, err := ProbeFile(ctx, path)
 	if err != nil {
+		log.Printf("job %d: probe failed: %v", job.ID, err)
 		_ = control.Fail(ctx, job.ID, media.ID, err.Error(), false)
 		return err
 	}
+	log.Printf("job %d: %d bytes, %.1fs, %dp", job.ID, probe.Size, probe.Duration, probe.Height)
 	if err := control.Heartbeat(ctx, job.ID, job.LeaseID, "upload"); err != nil {
 		return err
 	}
@@ -243,16 +248,23 @@ func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) err
 		}
 		mirror, err := UploadTo(ctx, host, cfg, path, media.Title)
 		if err != nil {
+			log.Printf("job %d: %s rejected the file: %v", job.ID, host, err)
 			mirror = Uploaded{Error: err.Error()}
+		} else {
+			log.Printf("job %d: %s accepted it as %s", job.ID, host, mirror.RemoteID)
 		}
 		hosts[host] = mirror
 	}
-	return control.RemoteComplete(ctx, RemoteResult{
+	err = control.RemoteComplete(ctx, RemoteResult{
 		JobID:    job.ID,
 		Size:     probe.Size,
 		Duration: probe.Duration,
 		Hosts:    hosts,
 	})
+	if err != nil {
+		log.Printf("job %d: complete failed: %v", job.ID, err)
+	}
+	return err
 }
 
 // RunLoop keeps claiming jobs until ctx is cancelled.

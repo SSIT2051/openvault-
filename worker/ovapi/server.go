@@ -23,6 +23,9 @@ type Options struct {
 	Domains     map[string]string // hoster -> embed domain a viewer needs
 	BudgetBytes int64
 	Now         func() time.Time
+	// Ops turns on the worker protocol; nil keeps the server read-only.
+	Ops   *Ops
+	Hosts []string // hoster names a node may report a mirror for
 }
 
 // Server answers the read-only API. Any state it needs (DNS answers, directory
@@ -51,6 +54,9 @@ func NewServer(opts Options) *Server {
 	mux.HandleFunc("/api/public/status", s.status)
 	mux.HandleFunc("/api/public/embed/", s.embed)
 	mux.HandleFunc("/api/public/pull/", s.pull)
+	if opts.Ops != nil {
+		s.workerAPI(mux)
+	}
 	s.handler = logRequests(mux)
 	return s
 }
