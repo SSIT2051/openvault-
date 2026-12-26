@@ -155,6 +155,9 @@ class ByseClient(HostClient):
             raise HostError(self.host, "no API key")
         path = Path(path)
         problems: list[str] = []
+        existing = self.existing(title=title, size=path.stat().st_size if path.exists() else 0)
+        if existing:
+            return existing
         if path.exists():
             try:
                 return self._multipart(path, title=title, progress=progress)
@@ -170,6 +173,30 @@ class ByseClient(HostClient):
             except HostError as exc:
                 problems.append(f"{str(exc)[:120]} ({source[:50]})")
         raise HostError(self.host, "; ".join(problems) or "nothing to upload")
+
+    def existing(self, *, title: str, size: int) -> UploadResult | None:
+        """The code this file already has on the account, if any.
+
+        A retry used to make a second copy of the same video, so a title that
+        the account already holds at the same byte size is this file.
+        """
+        needle = (title or "").strip()
+        # A size of zero means the file is already gone, and a title alone is
+        # too weak a match: only the same bytes under the same name count.
+        if not needle or needle.startswith("http") or size <= 0:
+            return None
+        try:
+            answer = self._call("GET", f"/files?limit=100&search={requests.utils.quote(needle[:80])}")
+        except HostError:
+            return None
+        for row in answer.get("data") or []:
+            if int(row.get("size_bytes") or 0) != int(size):
+                continue
+            code = str(row.get("code") or "")
+            if not code or str(row.get("status") or "") in ("failed", "deleted"):
+                continue
+            return self._result(code, row, title=title)
+        return None
 
     def _multipart(
         self,

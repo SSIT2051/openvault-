@@ -78,3 +78,16 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "real_liveness: exercise the real hoster certificate probe"
     )
+
+@pytest.fixture(autouse=True)
+def no_media_tools(monkeypatch):
+    """Behave like the image: no ffmpeg, ffprobe or yt-dlp on PATH.
+
+    Whether the machine running the tests happens to have ffmpeg decides
+    whether a fake MP4 is validated, which made results depend on the host.
+    A test that needs a tool patches ``onionvault.tools.which`` itself.
+    """
+    from onionvault import tools
+
+    monkeypatch.setattr(tools, "which", lambda name: "")
+    yield

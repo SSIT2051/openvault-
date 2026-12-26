@@ -17,7 +17,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth as auth_mod, backup, botauth, console, hosts, links, sites, vps
+from . import __version__, auth as auth_mod, backup, botauth, console, hosts, links, sites, tools, vps
 from .cloud import CloudSync
 from .config import (
     SECRET_KEYS,
@@ -998,7 +998,7 @@ def _fresh(stamp: str, seconds: int) -> bool:
 
 def _tools() -> dict[str, str]:
     """Programs the pipeline shells out to; a missing one silently ruins quality."""
-    return {name: shutil.which(name) or "" for name in ("ffmpeg", "ffprobe", "yt-dlp")}
+    return {name: tools.which(name) for name in tools.TOOLS}
 
 
 def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:
@@ -1020,7 +1020,7 @@ def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:
             "storage": storage,
             "queue": jobs,
             "workers": pipeline["workers"],
-            "hls": {"ffmpeg": shutil.which("ffmpeg") is not None},
+            "hls": {"ffmpeg": bool(tools.which("ffmpeg"))},
             "mode": "control",
         },
         "media": media,

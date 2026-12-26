@@ -86,6 +86,19 @@
       <td>${job.node || ''}</td><td>${job.phase || ''}</td><td>${job.attempts}</td></tr>`).join('');
   }
 
+  const MIRRORS = {
+    doodstream: 'HD1', streamtape: 'HD2', upvid: 'HD3', hoster3: 'HD3',
+    byse: 'HD4', byse_backup: 'HD5',
+  };
+  const STATUS_BADGE = {
+    uploaded: 'ok', downloaded: 'warn', uploading: 'warn', downloading: 'warn',
+    failed: 'bad', deferred: 'warn', purged: 'muted',
+  };
+
+  function escapeHtml(text) {
+    return String(text).replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+  }
+
   async function loadMedia() {
     const params = new URLSearchParams({
       q: el('media-search').value.trim(),
@@ -94,12 +107,14 @@
     });
     const data = await api('/api/media?' + params.toString());
     el('media-table').querySelector('tbody').innerHTML = (data.media || []).map((row) => {
+      // UpVid is dead and Hoster3 replaces it, so their empty chips are noise.
       const mirrors = Object.entries(row.mirrors || {})
-        .map(([host, ok]) => `<span class="badge ${ok ? 'ok' : ''}">${host.slice(0, 2).toUpperCase()}</span>`).join(' ');
-      const title = (row.title || row.page_url || '').slice(0, 80);
+        .filter(([host, ok]) => ok || !(host === 'upvid' || host === 'hoster3'))
+        .map(([host, ok]) => `<span class="badge ${ok ? 'ok' : 'muted'}" title="${host}">${MIRRORS[host] || host.slice(0, 2).toUpperCase()}</span>`).join(' ');
+      const title = escapeHtml((row.title || row.page_url || '').slice(0, 80));
       return `<tr><td><a href="${row.page_url}" target="_blank" rel="noreferrer">${row.id}</a></td>
-        <td>${title}</td><td><span class="badge ${row.status === 'failed' ? 'bad' : ''}">${row.status}</span></td>
-        <td>${bytes(row.size)}</td><td>${mirrors}</td>
+        <td>${title}</td><td><span class="badge ${STATUS_BADGE[row.status] || ''}">${row.status}</span></td>
+        <td class="num">${row.size ? bytes(row.size) : '—'}</td><td>${mirrors || '<span class="muted">none</span>'}</td>
         <td><button class="ghost" data-retry="${row.id}">retry</button>
             <button class="ghost" data-mirror="${row.id}">mirror</button>
             <button class="ghost" data-purge="${row.id}">purge</button></td></tr>`;
@@ -169,7 +184,9 @@
 
   async function loadNodes() {
     const data = await api('/api/nodes');
-    const rows = data.nodes || [];
+    const rank = { online: 0, stale: 1, offline: 2 };
+    const rows = (data.nodes || []).slice()
+      .sort((a, b) => (rank[a.state] ?? 1) - (rank[b.state] ?? 1) || a.name.localeCompare(b.name));
     const badge = { online: 'ok', stale: 'warn', offline: 'bad' };
     el('nodes-table').querySelector('tbody').innerHTML = rows.length
       ? rows.map((row) => {
@@ -185,15 +202,18 @@
     document.querySelectorAll('[data-forget]').forEach((button) => {
       button.addEventListener('click', () => forgetNode(button.dataset.forget).catch((err) => alert(err.message)));
     });
-    const local = data.local_workers ? 'local workers on' : 'local workers off (sandbox paused)';
-    el('nodes-summary').textContent = `${rows.length} known node(s), ${local}`;
-    const link = el('novnc-link');
-    if (data.vps && data.vps.novnc) {
-      link.href = data.vps.novnc;
-      link.textContent = data.vps.label ? `Open ${data.vps.label} console` : 'Open VPS console';
-      link.hidden = false;
-    } else {
-      link.hidden = true;
+    const live = rows.filter((row) => row.state !== 'offline');
+    const gone = rows.filter((row) => row.state === 'offline');
+    el('nodes-summary').textContent = `${live.length} live, ${gone.length} gone · ${
+      data.local_workers ? 'this box also downloads and uploads' : 'this box is API only (workers paused)'}`;
+    if (gone.length) {
+      el('nodes-table').querySelector('tbody').insertAdjacentHTML('beforeend',
+        `<tr><td colspan="6"><button class="ghost small" data-forget-dead="${gone.length}">Forget the ${gone.length} node(s) that stopped reporting</button></td></tr>`);
+      const button = el('nodes-table').querySelector('[data-forget-dead]');
+      button.addEventListener('click', () => {
+        gone.forEach((row) => api(`/api/nodes/${encodeURIComponent(row.name)}`, { method: 'DELETE' }).catch(() => {}));
+        setTimeout(loadNodes, 400);
+      });
     }
   }
 
@@ -221,9 +241,18 @@
     }
     const remote = data.remote || [];
     const alive = remote.filter((node) => node.alive).length;
-    el('vps-summary').textContent = data.configured || remote.length
-      ? `${data.label}: ${data.ok ? 'answering' : 'not answering'}; ${alive} of ${remote.length} worker node(s) reporting`
-      : 'no worker node has checked in yet';
+    const consoleUp = Boolean(data.console_live);
+    el('vps-summary').textContent = consoleUp
+      ? `${alive} of ${remote.length} worker node(s) reporting; the console answers`
+      : `${alive} of ${remote.length} worker node(s) reporting; no VNC server on this box, so the console stays off until one runs`;
+    const link = el('novnc-link');
+    if (consoleUp && data.novnc_url) {
+      link.href = data.novnc_url;
+      link.textContent = 'Open the console';
+      link.hidden = false;
+    } else {
+      link.hidden = true;
+    }
     el('vps-table').querySelector('tbody').innerHTML = [
       checkRow('control API', data.control),
       checkRow('console page', data.page),
@@ -252,27 +281,107 @@
       : `${Math.round((info.bytes || 0) / 1024)} KiB, ${info.media_count || 0} rows${info.pushed ? ' pushed' : ''}`;
   }
 
+  // Settings are grouped and labelled: a flat list of a hundred raw keys is not
+  // something anyone can read, and the runtime bookkeeping does not belong in a form.
+  const SETTINGS_GROUPS = [
+    ['hosters', 'Hosters', true],
+    ['pipeline', 'Pipeline', true],
+    ['sources', 'Sources and crawling', false],
+    ['cloud', 'Cloud, backup and mirrors', false],
+    ['site', 'Site and access', false],
+    ['advanced', 'Advanced', false],
+  ];
+  const SETTINGS_HELP = {
+    primary_host: 'Uploads start here, then the other hosters get a copy.',
+    min_mirror_copies: 'How many hosters must hold a video before the local file is deleted.',
+    doodstream_key: 'Doodstream: My Account → API key.',
+    streamtape_key: 'Streamtape: My Account → API details.',
+    streamtape_login: 'Streamtape account login, used with the key.',
+    byse_key: 'Byse: Settings → API key. This is the account new copies go to.',
+    byse_folder: 'Byse folder for the main copies, by id. Empty means the top level.',
+    byse_backup_key: 'Second Byse account for the backup copy. Empty uses the main key.',
+    upvid_key: 'UpVid is dead; leave this empty unless it comes back.',
+    storage_budget_gb: 'How much disk the pipeline may fill with unfinished work.',
+    min_free_gb: 'Downloads stop when the disk is this close to full.',
+    max_file_gb: 'Largest single file the pipeline will take on.',
+    download_workers: 'Parallel downloads.',
+    upload_workers: 'Parallel uploads.',
+    delete_after_upload: 'Delete the local file once enough hosters hold it.',
+    local_workers_enabled: 'Off turns this box into an API-only node: no crawl, download or upload here.',
+    sequential_mode: 'One video at a time, start to finish.',
+    validate_downloads: 'Use ffprobe to reject files that are not whole videos.',
+    min_duration_ratio: 'Reject a file shorter than this share of the page’s stated length.',
+    download_stall_seconds: 'Give up on a transfer that moves no bytes this long.',
+    crawl_workers: 'Parallel site crawls.',
+    crawl_delay_seconds: 'Pause between crawl requests.',
+    clearance_minutes: 'How long a solved Cloudflare check is reused.',
+    sniffer_enabled: 'Watch the page in a browser to find the stream when parsing fails.',
+    impersonate: 'TLS fingerprint to wear (chrome, firefox, safari). Empty uses plain requests.',
+    ytdlp_cookies: 'Netscape cookie file for sites behind a login.',
+    proxy: 'Proxy for outbound requests, http:// or socks5://.',
+    tor_socks: 'Tor SOCKS address used when a site must be reached over Tor.',
+    public_base_url: 'Public address of this control plane; hosters pull files from here.',
+    supabase_url: 'Supabase project URL for the catalogue mirror.',
+    turso_url: 'Turso database the public site reads.',
+    sync_interval_minutes: 'How often the catalogue is pushed to Supabase and Turso.',
+    backup_interval_minutes: 'How often a backup is built.',
+    site_name: 'Name shown on the public site.',
+    session_hours: 'Dashboard session lifetime.',
+    auth_username: 'Dashboard user.',
+    max_download_queue: 'Queued downloads the maintenance loop tops the queue up to.',
+    remote_download_limit: 'Jobs handed to other nodes at once.',
+  };
+  const SETTINGS_UNITS = { _gb: ' GiB', _mb: ' MiB', _seconds: ' s', _minutes: ' min', _hours: ' h', _ms: ' ms' };
+  const HIDDEN_SETTING = /(_down_|_pause_until$|down_until$|down_hits$|down_detail$|^keepalive|_last_at$|^sniff_empty_|_at$)/;
+  const SETTING_GROUP_RULES = [
+    ['hosters', /^(doodstream|streamtape|byse|upvid|hoster3|buzzheavier)_|^primary_host$|^min_mirror_copies$|^upload_(max|timeout|stale)/],
+    ['sources', /^(crawl_|sniffer_|clearance_|impersonate$|user_agent$|proxy$|tor_socks$|clearnet_via_tor$|ytdlp_cookies$|chromium_path$|http_timeout$)/],
+    ['cloud', /^(supabase_|turso_|sync_|backup_)/],
+    ['site', /^(site_name$|public_base_url$|auth_|session_hours$|bot_|vps_)/],
+  ];
+
+  function settingGroup(key) {
+    for (const [group, rule] of SETTING_GROUP_RULES) if (rule.test(key)) return group;
+    return 'pipeline';
+  }
+  function settingLabel(key) {
+    const text = key.replace(/_/g, ' ').replace(/\bgb\b/i, 'GB').replace(/^./, (c) => c.toUpperCase());
+    const unit = Object.keys(SETTINGS_UNITS).find((suffix) => key.endsWith(suffix));
+    return unit ? `${text} (${SETTINGS_UNITS[unit].trim()})` : text;
+  }
+
+  function settingField(key, value, isSecret) {
+    const help = SETTINGS_HELP[key] ? `<small>${SETTINGS_HELP[key]}</small>` : '';
+    if (MULTILINE.has(key)) {
+      return `<label class="wide ${isSecret ? 'secret' : ''}"><span>${settingLabel(key)}</span>
+        <textarea name="${key}" rows="3" placeholder="${isSecret ? 'paste the Netscape cookie file' : ''}"></textarea>${help}</label>`;
+    }
+    if (value === true || value === false || value === 'true' || value === 'false') {
+      const on = value === true || value === 'true';
+      return `<label class="check"><input type="checkbox" name="${key}" ${on ? 'checked' : ''}><span>${settingLabel(key)}</span>${help}</label>`;
+    }
+    const type = typeof value === 'number' ? 'number' : 'text';
+    return `<label class="${isSecret ? 'secret' : ''}"><span>${settingLabel(key)}</span>
+      <input type="${isSecret ? 'password' : type}" name="${key}" value="${isSecret ? '' : escapeHtml(value)}"
+      placeholder="${isSecret ? '***' : ''}" autocomplete="off">${help}</label>`;
+  }
+
   async function loadSettings() {
     const data = await api('/api/settings');
     state.settings = data.settings;
     const secrets = new Set(data.secrets || []);
-    el('settings-form').innerHTML = Object.entries(data.settings)
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([key, value]) => {
-        const isSecret = secrets.has(key);
-        const type = typeof value === 'boolean' ? 'checkbox' : (typeof value === 'number' ? 'number' : 'text');
-        if (MULTILINE.has(key)) {
-          // A cookie file is one row per site; a single-line input would eat the newlines.
-          return `<label class="${isSecret ? 'secret' : ''}">${key}
-            <textarea name="${key}" rows="3" placeholder="${isSecret ? 'paste the Netscape cookie file' : ''}"></textarea></label>`;
-        }
-        if (type === 'checkbox') {
-          return `<label>${key}<input type="checkbox" name="${key}" ${value ? 'checked' : ''}></label>`;
-        }
-        return `<label class="${isSecret ? 'secret' : ''}">${key}
-          <input type="${isSecret ? 'password' : type}" name="${key}" value="${isSecret ? '' : String(value)}"
-          placeholder="${isSecret ? '***' : ''}"></label>`;
-      }).join('');
+    const buckets = new Map(SETTINGS_GROUPS.map(([id]) => [id, []]));
+    Object.keys(data.settings).sort().forEach((key) => {
+      if (HIDDEN_SETTING.test(key)) return;
+      buckets.get(settingGroup(key)).push(settingField(key, data.settings[key], secrets.has(key)));
+    });
+    el('settings-form').innerHTML = SETTINGS_GROUPS.map(([id, title, open]) => {
+      const fields = buckets.get(id) || [];
+      if (!fields.length) return '';
+      return `<details class="setting-group" ${open ? 'open' : ''}>
+        <summary>${title} <span class="muted">${fields.length}</span></summary>
+        <div class="grid-form">${fields.join('')}</div></details>`;
+    }).join('');
     const cloud = await api('/api/cloud/status');
     el('cloud-status').textContent = JSON.stringify(cloud, null, 2);
   }

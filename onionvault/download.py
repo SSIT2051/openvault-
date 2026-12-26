@@ -20,6 +20,7 @@ import requests
 from . import http as http_mod
 from . import page as html_page
 from . import sites
+from . import tools
 from .config import Settings
 from .db import Db, utcnow
 from . import clearance
@@ -84,6 +85,9 @@ def probe_video(path: Path) -> dict[str, Any]:
 # A master playlist carries every rendition, so yt-dlp can pick the best one.
 # The page's own `stream_url` is often the cheapest thing its player offered
 # (pornhub hands out 180p), so a master is always tried before it.
+# "288376947_240p", "master", "index-f1-v1-a1": a rendition name, not a title.
+PLAYLIST_NAME = re.compile(r"^[\w.-]*_\d{3,4}p\b|^(master|index[\w-]*|playlist|manifest|video)$", re.IGNORECASE)
+
 MASTER_HINT = re.compile(r"(master|_TPL_|index\.m3u8|playlist\.m3u8|manifest)", re.IGNORECASE)
 
 
@@ -310,7 +314,7 @@ class Downloader:
         candidates = rank_candidates(
             [resolution.get("stream_url"), *resolution.get("candidates", [])]
         )
-        ffmpeg = shutil.which("ffmpeg") is not None
+        ffmpeg = bool(tools.which("ffmpeg"))
 
         # A master manifest lists every rendition, so it outranks whatever the
         # page's own player offered (jav.guru hands out a 240p rendition of a
@@ -533,7 +537,7 @@ class Downloader:
         except ImportError as exc:  # pragma: no cover - dependency is pinned
             raise DownloadError("yt-dlp not installed") from exc
 
-        ffmpeg = shutil.which("ffmpeg") is not None
+        ffmpeg = bool(tools.which("ffmpeg"))
         watch = StallWatch(self.settings.int("download_stall_seconds"))
 
         def hook(data: dict[str, Any]) -> None:
@@ -626,7 +630,7 @@ class Downloader:
         return DownloadResult(
             path=path,
             size=size,
-            title=clean_title(str(info.get("title") or ""), url),
+            title=self._usable_title(str(info.get("title") or ""), url, base),
             duration=probe.get("duration") or expected,
             thumb=info.get("thumbnail") or "",
             method="yt-dlp",
@@ -869,6 +873,18 @@ class Downloader:
                 f"incomplete video: {got:.0f}s of {expected:.0f}s expected "
                 f"(min {ratio * 100:.0f}%)"
             )
+
+    @staticmethod
+    def _usable_title(raw: str, url: str, base: Path) -> str:
+        """A bare playlist name is not a title: ``288376947_240p`` says nothing.
+
+        yt-dlp names a generic m3u8 after the rendition, and the row already
+        carries the page title (it is the base name's slug), so keep that.
+        """
+        title = clean_title(raw, url)
+        if not title or PLAYLIST_NAME.search(title):
+            return Path(base.name.split("__", 1)[-1]).stem or title
+        return title
 
     def _locate(self, base: Path) -> Path | None:
         best: Path | None = None

@@ -251,13 +251,16 @@ def test_ytdlp_is_pointed_at_the_master_before_the_page(state, mock, monkeypatch
 
     monkeypatch.setattr(Downloader, "resolve", lambda self, media: fake_resolve(media))
     monkeypatch.setattr(Downloader, "_ytdlp", fake_ytdlp)
-    monkeypatch.setattr("onionvault.download.shutil.which", lambda name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("onionvault.tools.which", lambda name: "/usr/bin/ffmpeg")
 
     media = _media(state, mock)
     downloader = Downloader(state.db, state.settings, state.home / "media")
-    with pytest.raises(DownloadError):
+    try:
         downloader.download(media)
+    except DownloadError:
+        pass
 
+    # Only the order matters here: a lower rendition may still be fetchable.
     assert called[0].endswith("master.m3u8?t=1"), called
     assert "240p" not in called[0]
 

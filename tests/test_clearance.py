@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 
 import pytest
@@ -25,8 +26,12 @@ from onionvault.hosts.buzzheavier import BuzzheavierClient
 def challenge_server(tmp_path):
     state = {"hits": 0}
     clip = tmp_path / "clip.mp4"
+    # Bare "ffmpeg" is not on PATH in the image; the runtime keeps its own copy.
+    exe = shutil.which("ffmpeg") or str(Path(__file__).resolve().parents[1] / ".runtime" / "bin" / "ffmpeg")
+    if not Path(exe).exists():
+        pytest.skip("ffmpeg is needed to serve a real video")
     made = subprocess.run(
-        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1",
+        [exe, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1",
          "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", str(clip)],
         capture_output=True,
     )

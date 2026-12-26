@@ -70,3 +70,17 @@ main { padding: 18px; display: grid; gap: 16px; max-width: 1200px; margin: 0 aut
   padding: 26px; width: min(360px, 92vw); display: grid; gap: 12px;
 }
 .auth-card label { display: grid; gap: 6px; font-size: 12px; color: var(--muted); }
+
+.badge.muted { opacity: .55; }
+td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.setting-group { border: 1px solid var(--line); border-radius: 12px; padding: 4px 14px 12px; margin-bottom: 12px; background: var(--panel); }
+.setting-group > summary { cursor: pointer; padding: 10px 0; font-weight: 600; }
+.setting-group > summary .muted { font-weight: 400; font-size: 12px; }
+.grid-form label.check { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 4px 8px; }
+.grid-form label.check small { grid-column: 2; }
+.grid-form label small { color: var(--muted); font-size: 11px; line-height: 1.35; opacity: .85; }
+.grid-form label.wide { grid-column: 1 / -1; }
+button.small { padding: 3px 8px; font-size: 12px; }
+
+#media-table td:last-child { white-space: nowrap; }
+#media-table td:nth-child(2) { max-width: 520px; }

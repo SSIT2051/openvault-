@@ -483,13 +483,12 @@ class Pipeline:
             signed = links.pull_url(self.settings, media_id)
             if signed:
                 urls.append(signed)
-        urls.extend(url for url in hosts.mirror_sources(
-            self.db, self.settings, media, self.clients()) if url)
-        # The hoster links are often bound to the requesting address, and the
-        # hoster pulling the file has a different one, so the page follows them.
-        for candidate in (media.get("url"), media.get("page_url")):
-            if candidate and candidate not in urls:
-                urls.append(str(candidate))
+        # Only addresses that serve bytes. A page or a bare .m3u8 is not a file
+        # the hoster can pull: it filled Byse's queue with failed downloads
+        # named after master.m3u8 and the pages it came from.
+        for url in hosts.mirror_sources(self.db, self.settings, media, self.clients()):
+            if url and _direct_file(url) and url not in urls:
+                urls.append(url)
         return urls
 
     def queue_uploads(self, media_id: int, *, only: list[str] | None = None) -> list[str]:
@@ -729,6 +728,12 @@ def _quality(result: Any) -> dict[str, Any]:
         }.items()
         if value
     }
+
+
+def _direct_file(url: str) -> bool:
+    """Is this a link to bytes rather than to a page or a playlist?"""
+    path = url.split("?", 1)[0].lower()
+    return path.endswith((".mp4", ".m4v", ".webm", ".mkv", ".mov"))
 
 
 def _upload_title(media: dict[str, Any], path: str | Path) -> str:

@@ -540,3 +540,33 @@ def test_resume_also_clears_the_outage_window(state):
     assert not host_mod.is_down(state.settings, "hoster3")
     assert not host_mod.is_paused(state.settings, "hoster3")
     assert host_mod.is_down(state.settings, "hoster3") is False
+
+
+def test_a_finished_file_is_recovered_after_a_kill(state, monkeypatch):
+    """A restart mid-download leaves the bytes; deleting them wastes an hour."""
+    from onionvault.maintenance import Maintenance
+
+    media_id = state.db.add_media(page_url="https://site.example/v/77", title="Recovered video")
+    state.db.set_status(media_id, "failed", "yt-dlp: exit status 1")
+    path = state.storage.media_dir / f"{media_id:06d}__Recovered video.mp4"
+    path.write_bytes(b"x" * (2 * 1024 * 1024))
+    monkeypatch.setattr(
+        "onionvault.download.probe_video",
+        lambda target: {"ok": True, "format": "mp4", "duration": 600.0},
+    )
+
+    dream = Maintenance(state.db, state.settings, state.storage)
+    assert dream.adopt_stray_files() == 1
+    row = state.db.media(media_id)
+    assert row["status"] == "downloaded" and row["local_path"] == str(path)
+    assert int(row["size"]) == 2 * 1024 * 1024 and float(row["duration"]) == 600.0
+
+    # A twelve second fragment is not a download.
+    other = state.db.add_media(page_url="https://site.example/v/78", title="Fragment")
+    (state.storage.media_dir / f"{other:06d}__Fragment.mp4").write_bytes(b"x" * (2 * 1024 * 1024))
+    monkeypatch.setattr(
+        "onionvault.download.probe_video",
+        lambda target: {"ok": True, "format": "mpegts", "duration": 12.0},
+    )
+    assert dream.adopt_stray_files() == 0
+    assert state.db.media(other)["status"] != "downloaded"

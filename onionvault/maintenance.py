@@ -126,7 +126,9 @@ class Maintenance:
     def tick(self, *, force: bool = False) -> dict[str, Any]:
         out: dict[str, Any] = {"at": utcnow()}
         out["stale_jobs"] = self.db.reset_stale_jobs(self.settings.int("job_lease_seconds"))
+        out["pruned_nodes"] = self.db.prune_nodes()
         out["rescued_downloads"] = self.rescue_stale_downloads()
+        out["adopted"] = self.adopt_stray_files()
         out["queued_downloads"] = self.refill_downloads()
         out["queued_uploads"] = self.refill_uploads()
         out["settled"] = self.settle_files()
@@ -301,6 +303,53 @@ class Maintenance:
         if files:
             self.db.event("purge", f"Purged {files} files ({human(freed)})", meta={"bytes": freed})
         return {"files": files, "bytes": freed}
+
+    def adopt_stray_files(self) -> int:
+        """Take back a complete file whose row lost its path.
+
+        A restart in the middle of a download leaves the finished bytes on
+        disk with no `local_path`, and cleanup would delete an hour of transfer;
+        a file named after its row that probes as a real video is that row's.
+        """
+        from .download import probe_video
+
+        running = {
+            int(row["media_id"])
+            for row in self.db.query(
+                "SELECT media_id FROM jobs WHERE kind = 'download' AND status = 'running'"
+            )
+            if row.get("media_id")
+        }
+        adopted = 0
+        for path in self.storage.media_dir.glob("*__*"):
+            if ".part" in path.name or path.suffix != ".mp4":
+                continue
+            try:
+                media_id = int(path.name.split("__")[0])
+                size = path.stat().st_size
+            except (OSError, ValueError):
+                continue
+            if media_id in running or size < 1024 * 1024:
+                continue
+            row = self.db.one("SELECT local_path, status FROM media WHERE id = ?", (media_id,))
+            if not row or row.get("local_path") or row.get("status") in ("downloaded", "uploading"):
+                continue
+            probe = probe_video(path)
+            if not probe.get("ok") or float(probe.get("duration") or 0) < 60:
+                continue
+            self.db.update_media(
+                media_id,
+                local_path=str(path),
+                size=size,
+                duration=probe["duration"],
+                status="downloaded",
+                error="",
+            )
+            adopted += 1
+        if adopted:
+            self.db.event("maintenance", f"Recovered {adopted} finished download(s) from disk",
+                          meta={"adopted": adopted})
+        return adopted
 
     def clean_orphans(self) -> int:
         freed = 0

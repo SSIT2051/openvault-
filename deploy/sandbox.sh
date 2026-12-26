@@ -16,6 +16,10 @@ export OV_PORT="${OV_PORT:-12000}"
 PIDFILE="$OV_HOME/server.pid"
 LOG="$OV_HOME/server.log"
 VENV="$ROOT/.venv/bin"
+# ffmpeg and ffprobe live beside the state: the image has none, and a bare PATH
+# is what made every download finish as a zero byte file.
+OV_BIN="$ROOT/.runtime/bin"
+export PATH="$OV_HOME/bin:$OV_BIN:$VENV:$PATH"
 
 running() {
   local pid

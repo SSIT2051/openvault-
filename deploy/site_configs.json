@@ -30,44 +30,16 @@
   "adapter": "html-list",
   "config": {
    "assume_video": true,
-   "item_re": "/video/[a-z0-9-]+",
-   "list_url": "https://bananafever.com/",
-   "pages": 1
-  },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 20,
-  "note": "imported",
-  "url": "https://bananafever.com/"
- },
- {
-  "adapter": "html-list",
-  "config": {
-   "assume_video": true,
    "browser": true,
-   "item_re": "cosplaytele\\.com/[a-z0-9-]+-\\d+/$",
-   "list_url": "https://cosplaytele.com/",
-   "pages": 1
+   "item_re": "view_video\\.php\\?viewkey=[a-z0-9]+",
+   "list_url": "https://91porn.com/index.php",
+   "pages": 3
   },
   "depth": 1,
   "enabled": true,
   "max_pages": 20,
-  "note": "imported",
-  "url": "https://cosplaytele.com/"
- },
- {
-  "adapter": "html-list",
-  "config": {
-   "assume_video": true,
-   "item_re": "/shorts/[a-z0-9_-]+-\\d+$",
-   "list_url": "https://flirtify.com/",
-   "pages": 1
-  },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 20,
-  "note": "the /shorts listing page renders nothing server-side; the home page lists 30 shorts",
-  "url": "https://flirtify.com/"
+  "note": "91porn: the page is behind Cloudflare, so the crawl uses the browser",
+  "url": "https://91porn.com/"
  },
  {
   "adapter": "html-list",
@@ -84,178 +56,18 @@
   "url": "https://jav.guru/"
  },
  {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://landing.agirlknows.com/"
- },
- {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://landing.faketaxi.com/"
- },
- {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://landing.hornyhostel.com/"
- },
- {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://landing.latinamilf.com/"
- },
- {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://landing.publicagent.com/"
- },
- {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://landing.thewhiteboxxx.com/"
- },
- {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://models.flirtify.com/"
- },
- {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://www.bang.com/"
- },
- {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://www.groobygirls.com/"
- },
- {
   "adapter": "html-list",
   "config": {
    "assume_video": true,
-   "item_re": "view_video\\.php\\?viewkey=",
-   "list_url": "https://www.pornhub.com/",
-   "pages": 1,
-   "prefer_ytdlp": true
+   "browser": true,
+   "item_re": "cosplaytele\\.com/[a-z0-9-]+-\\d+/$",
+   "list_url": "https://cosplaytele.com/",
+   "pages": 1
   },
   "depth": 1,
   "enabled": true,
-  "max_pages": 30,
+  "max_pages": 20,
   "note": "imported",
-  "url": "https://www.pornhub.com/"
- },
- {
-  "adapter": "generic",
-  "config": {},
-  "depth": -1,
-  "enabled": false,
-  "max_pages": 0,
-  "note": "imported",
-  "url": "https://www.tgirls.xxx/"
- },
- {
-  "adapter": "html-list",
-  "config": {
-   "assume_video": true,
-   "item_re": "/video-[a-z0-9]+/",
-   "list_urls": [
-    "https://www.xnxx.com/best",
-    "https://www.xnxx.com/search/porn/{page}",
-    "https://www.xnxx.com/search/anal/{page}"
-   ],
-   "pages": 3,
-   "prefer_ytdlp": true
-  },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 30,
-  "note": "home page is a JS promo with no /video- links; /best and /search/<term>/<page> do list them",
-  "url": "https://www.xnxx.com/"
- },
- {
-  "adapter": "html-list",
-  "config": {
-   "assume_video": true,
-   "item_re": "/video\\.[a-z0-9]+/",
-   "list_url": "https://www.xvideos.com/",
-   "pages": 1,
-   "prefer_ytdlp": true
-  },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 30,
-  "note": "imported",
-  "url": "https://www.xvideos.com/"
- },
- {
-  "adapter": "initials",
-  "config": {
-   "assume_video": true,
-   "item_re": "/videos/[A-Za-z0-9]{5,}$",
-   "list_urls": [
-    "https://xhamster.com/newest/{page}",
-    "https://xhamster.com/best/weekly"
-   ],
-   "pages": 2,
-   "prefer_ytdlp": true
-  },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 30,
-  "note": "video pages are /videos/<short id>; the stream and duration live in window.initials, and anonymous visitors get no playable copy",
-  "url": "https://xhamster.com/"
- },
- {
-  "adapter": "initials",
-  "config": {
-   "assume_video": true,
-   "item_re": "/videos/[A-Za-z0-9]{5,}$",
-   "list_urls": [
-    "https://xhamster.desi/newest/{page}",
-    "https://xhamster.desi/best/weekly"
-   ],
-   "pages": 2,
-   "prefer_ytdlp": true
-  },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 30,
-  "note": "video pages are /videos/<short id>; the stream and duration live in window.initials, and anonymous visitors get no playable copy",
-  "url": "https://xhamster.desi/"
+  "url": "https://cosplaytele.com/"
  }
 ]

@@ -8,6 +8,7 @@ import os
 import uvicorn
 
 from .api import AppState, create_app
+from . import tools
 from .config import ensure_dirs
 
 
@@ -22,6 +23,10 @@ def main() -> None:
     if args.home:
         os.environ["OV_HOME"] = args.home
     ensure_dirs()
+    tools.prepare()
+    missing = tools.missing()
+    if missing:
+        print(f"warning: missing tools: {', '.join(missing)}", flush=True)
     if args.no_workers:
         os.environ["OV_AUTOSTART_PIPELINE"] = "0"
 

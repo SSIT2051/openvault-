@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import sqlite3
 import threading
@@ -308,6 +309,9 @@ class Db:
     ) -> int | None:
         """Insert a media row; returns the id, or None when it already existed."""
         now = utcnow()
+        # Titles arrive from HTML, and a stored "&#039;" only gets escaped again
+        # by the dashboard, which then prints the entity at the reader.
+        title = html.unescape(title or "").strip()
         cur = self.execute(
             "INSERT INTO media(id, page_url, site_id, title, source, thumb_url, status, url, tags, kind, "
             "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
@@ -643,6 +647,16 @@ class Db:
 
     def node_forget(self, name: str) -> None:
         self.execute("DELETE FROM nodes WHERE name = ?", (name,))
+
+    def prune_nodes(self, *, days: int = 3) -> int:
+        """Drop nodes that have said nothing for days, so the list stays readable."""
+        return int(
+            self.execute(
+                "DELETE FROM nodes WHERE last_seen != '' "
+                "AND last_seen < datetime('now', ?)",
+                (f"-{int(days * 24)} hours",),
+            ).rowcount
+        )
 
     def node_last_activity(self) -> dict[str, str]:
         """Latest job timestamp per node, for nodes that never send heartbeats."""

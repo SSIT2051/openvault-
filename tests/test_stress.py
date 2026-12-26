@@ -160,8 +160,13 @@ def _run_one(state, row: dict) -> str:
     return state.pipeline.run_download_job(job)
 
 
-def test_a_large_row_is_admitted_when_the_disk_is_empty(state, mock):
+def test_a_large_row_is_admitted_when_the_disk_is_empty(state, mock, monkeypatch):
     """A file that fits the budget alone must not wait for headroom."""
+    # The promise is 1.5 GiB while the mock serves a stub, so ffprobe has to be
+    # the witness here: without it the truncation guard would reject the file.
+    monkeypatch.setattr(
+        "onionvault.pipeline.probe_video", lambda path: {"ok": True, "duration": 10.0, "height": 720}
+    )
     row = _pending_rows(state, mock, 1)[0]
     budget = 2 * GB
     state.settings.set_many(
