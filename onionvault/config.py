@@ -102,6 +102,7 @@ DEFAULTS: dict[str, Any] = {
     "byse_folder": "",
     "byse_max_mb": "",
     "byse_wait_seconds": "900",
+    "byse_upload_retries": "2",
     "byse_poll_seconds": "5",
     "byse_backup_key": "",
     "byse_backup_folder": "",

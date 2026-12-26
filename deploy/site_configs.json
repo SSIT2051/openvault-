@@ -86,5 +86,21 @@
     "max_pages": 20,
     "note": "cosplaytele: page one at the root, then /page/N/",
     "url": "https://cosplaytele.com/"
+  },
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "view_video\\.php\\?viewkey=[a-z0-9]+",
+      "pages": 1,
+      "list_urls": [
+        "https://www.pornhub.com/"
+      ]
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 5,
+    "note": "pornhub: every /video listing redirects to / from this address, so only the homepage strip is crawled; yt-dlp resolves the viewkeys at 1080p without cookies",
+    "url": "https://www.pornhub.com/"
   }
 ]

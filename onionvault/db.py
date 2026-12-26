@@ -458,18 +458,25 @@ class Db:
         if limit == 0:
             return 0
         now = utcnow()
-        cur = self.execute(
+        # Rows from a site the crawler still runs come first. The imported
+        # backlog is fifteen thousand rows that mostly fail, and ordering by id
+        # alone let it hold every download slot while the live sites starved.
+        live = "m.site_id IN (SELECT id FROM sites WHERE enabled = 1)"
+        sql = (
             "INSERT INTO jobs(kind, media_id, payload, created_at, updated_at) "
-            "SELECT 'download', m.id, '{}', ?, ? FROM media m "
-            "WHERE m.status = 'pending' AND NOT EXISTS ("
+            "SELECT 'download', m.id, '{}', ?, ? FROM media "
+            "m WHERE m.status = 'pending' AND NOT EXISTS ("
             "  SELECT 1 FROM jobs j WHERE j.media_id = m.id AND j.kind = 'download' "
             "  AND j.status IN ('queued', 'running')) "
             "AND (SELECT COUNT(*) FROM jobs r WHERE r.kind = 'download' AND r.status = 'queued' "
             "  AND (r.run_after = '' OR r.run_after <= ?)) < ? "
             "AND (SELECT COUNT(*) FROM jobs w WHERE w.kind = 'download' AND w.status = 'queued') < ? "
-            "ORDER BY m.id LIMIT ?",
-            (now, now, now, limit, limit * 4, limit),
+            "AND (" + live + " OR NOT EXISTS ("
+            "  SELECT 1 FROM jobs f WHERE f.media_id = m.id AND f.kind = 'download' "
+            "  AND f.status = 'failed')) "
+            "ORDER BY " + live + " DESC, m.id LIMIT ?"
         )
+        cur = self.execute(sql, (now, now, now, limit, limit * 4, limit))
         return int(cur.rowcount or 0)
 
     def orphaned_downloads(self, limit: int) -> list[dict[str, Any]]:

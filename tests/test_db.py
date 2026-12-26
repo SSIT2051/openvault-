@@ -275,3 +275,33 @@ def test_waiting_for_space_does_not_spend_attempts(tmp_path):
     row = db.one("SELECT status, attempts, run_after FROM jobs WHERE id = ?", (claimed["id"],))
     assert row["status"] == "queued"
     assert row["attempts"] == 0
+
+
+def test_the_queue_serves_a_live_site_before_the_imported_backlog(tmp_path):
+    from onionvault.db import Db
+
+    db = Db(tmp_path / "queue.db")
+    site = db.add_site("https://live.example/", adapter="html-list", depth=1, max_pages=5)
+    legacy = db.add_media("https://legacy.example/v/1", title="Old import")
+    live = db.add_media("https://live.example/v/2", site_id=site, title="Live site")
+
+    assert db.queue_downloads(4) == 2
+    first = db.one("SELECT media_id FROM jobs WHERE kind = 'download' ORDER BY id")
+    assert int(first["media_id"]) == int(live)
+    assert int(legacy) != int(live)
+
+
+def test_a_retired_import_is_not_queued_twice(tmp_path):
+    from onionvault.db import Db
+
+    db = Db(tmp_path / "queue2.db")
+    db.add_site("https://live.example/", adapter="html-list", depth=1, max_pages=5)
+    legacy = db.add_media("https://legacy.example/v/1", title="Old import")
+    job = db.one(
+        "INSERT INTO jobs(kind, media_id, payload, status, created_at, updated_at) "
+        "VALUES ('download', ?, '{}', 'failed', '', '') RETURNING id",
+        (int(legacy),),
+    )
+    assert job
+
+    assert db.queue_downloads(4) == 0

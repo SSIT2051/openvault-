@@ -159,12 +159,20 @@ class ByseClient(HostClient):
         if existing:
             return existing
         if path.exists():
-            try:
-                return self._multipart(path, title=title, progress=progress)
-            except HostError as exc:
-                problems.append(str(exc)[:160])
-                if exc.status == 429 or exc.rate_limited:
-                    raise
+            # An upload node resets the connection mid-part now and then, and the
+            # next attempt is handed a different node, so a fresh try is the fix.
+            tries = max(1, self.settings.int("byse_upload_retries") + 1)
+            for attempt in range(tries):
+                try:
+                    return self._multipart(path, title=title, progress=progress)
+                except HostError as exc:
+                    problems.append(str(exc)[:160])
+                    if exc.status == 429 or exc.rate_limited:
+                        raise
+                    if attempt + 1 < tries and _retryable(str(exc)):
+                        time.sleep(2 * (attempt + 1))
+                        continue
+                    break
         sources = [remote_source] if isinstance(remote_source, str) else list(remote_source or [])
         deadline = time.monotonic() + (timeout or self.settings.int("byse_wait_seconds") or 900)
         for source in [link for link in sources if link]:
@@ -386,6 +394,11 @@ class ByseClient(HostClient):
         if not new_code:
             raise HostError(self.host, f"clone refused: {str(first.get('error') or '')[:140]}")
         return self._result(new_code, self._file(new_code), title=title)
+
+
+def _retryable(message: str) -> bool:
+    lowered = message.lower()
+    return any(token in lowered for token in ("reset", "connection aborted", "timed out", "broken pipe"))
 
 
 class ByseBackupClient(ByseClient):
