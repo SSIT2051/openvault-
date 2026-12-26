@@ -746,6 +746,24 @@ class Db:
         self.execute(sql, args)
         return status
 
+    def job_pin_local(self, job_id: int, reason: str, backoff_seconds: int = 60) -> None:
+        """Hand a job back, pinned to the local worker, without spending an attempt.
+
+        A node that cannot impersonate a browser gets a 403 from the site and
+        would burn all three attempts on it. The sandbox can fetch it, so the
+        job is queued again with the flag that keeps nodes away from it.
+        """
+        until = ""
+        if backoff_seconds > 0:
+            wait = max(30, min(3600, backoff_seconds))
+            until = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat(timespec="seconds")
+        self.execute(
+            "UPDATE jobs SET status = 'queued', node = '', lease_id = '', heartbeat_at = '', "
+            "attempts = MAX(0, attempts - 1), run_after = ?, error = ?, updated_at = ?, "
+            "payload = json_set(COALESCE(NULLIF(payload, ''), '{}'), '$.local_only', 1) WHERE id = ?",
+            (until, (reason or "")[:500], utcnow(), job_id),
+        )
+
     def job_defer(self, job_id: int, reason: str, backoff_seconds: int = 300) -> None:
         """Put the job back to wait, without spending one of its attempts.
 

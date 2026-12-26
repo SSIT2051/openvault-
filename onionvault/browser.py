@@ -9,6 +9,7 @@ unavailable and the adapter keeps its static result.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -32,8 +33,53 @@ def available() -> bool:
     return bool(binary())
 
 
+def profile_dir() -> str:
+    home = os.environ.get("OV_HOME") or os.path.join(os.path.dirname(__file__), "..", ".runtime", "ov")
+    return os.path.abspath(os.path.join(home, "browser-profile"))
+
+
+def render_dom(url: str, *, wait_ms: int = 12000, timeout: int = 90) -> str:
+    """Render a page in a real Chromium that keeps its cookies between runs.
+
+    ``--dump-dom`` starts a browser with no history, and Cloudflare answers it
+    with a challenge page every single time. A persistent profile keeps the
+    clearance cookie the first pass earned, and the headed window on the console
+    display is one the challenge accepts. Returns "" when Playwright is absent.
+    """
+    exe = binary()
+    if not exe:
+        return ""
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        return ""
+    try:
+        directory = profile_dir()
+        os.makedirs(directory, exist_ok=True)
+        with sync_playwright() as pw:
+            context = pw.chromium.launch_persistent_context(
+                directory,
+                executable_path=exe,
+                headless=not bool(os.environ.get("DISPLAY")),
+                args=["--no-sandbox", "--disable-dev-shm-usage", "--mute-audio"],
+                viewport={"width": 1280, "height": 900},
+            )
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
+                page.wait_for_timeout(min(wait_ms, 20000))
+                return page.content()
+            finally:
+                context.close()
+    except Exception:
+        return ""
+
+
 def dump_dom(url: str, *, wait_ms: int = 12000, timeout: int = 60) -> str:
     """Render a page and return the settled DOM (empty string when unavailable)."""
+    rendered = render_dom(url, wait_ms=wait_ms, timeout=max(60, timeout))
+    if rendered:
+        return rendered
     exe = binary()
     if not exe:
         return ""

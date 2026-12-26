@@ -108,6 +108,10 @@ class Adapter:
 
     # -- crawl entry points -------------------------------------------------
 
+    @staticmethod
+    def _cursor_key(ctx: SiteContext) -> str:
+        return f"list_cursor_{int(ctx.site.get('id') or 0)}"
+
     def prefetch(self, ctx: SiteContext) -> Iterable[FoundMedia]:
         """Media discovered without crawling (API listings, sitemaps, list pages)."""
         return []
@@ -390,13 +394,21 @@ class HtmlListAdapter(Adapter):
         # Many sites serve page one at the root and only page two onwards under
         # /page/N, so the range has to be able to start after the first page.
         start = max(1, int(ctx.cfg("start_page", 1)))
+        # A fixed window re-reads the same five pages on every crawl and never
+        # finds anything new, so the window moves down the index on each run and
+        # wraps to the top once the site stops answering.
+        cursor = start
+        if ctx.cfg("rotate_pages", True):
+            cursor = max(1, int(ctx.settings.str(self._cursor_key(ctx)) or start))
+        max_page = max(start, int(ctx.cfg("max_page", 400)))
+        next_cursor = start
         item_re = ctx.cfg("item_re") or ""
         found: list[FoundMedia] = []
         titles: dict[str, str] = {}
         order: list[str] = []
         for listing in self.listing_urls(ctx):
             root_host = html_page.canonical_host(listing)
-            for number in range(start, start + pages):
+            for number in range(cursor, min(cursor + pages, max_page + 1)):
                 url = listing.replace("{page}", str(number)) if "{page}" in listing else listing
                 try:
                     info = ctx.get(url)
@@ -417,9 +429,14 @@ class HtmlListAdapter(Adapter):
                     if len(text) > len(titles[href]):
                         titles[href] = text
                 if not new_items and number > 1:
+                    # Past the end of the index: next crawl starts over at the top.
+                    next_cursor = start
                     break
+                next_cursor = number + 1 if number + 1 <= max_page else start
                 if "{page}" not in listing:
                     break
+        if ctx.cfg("rotate_pages", True):
+            ctx.settings.set(self._cursor_key(ctx), str(next_cursor))
         min_title = int(ctx.cfg("min_title", 4))
         keep_title = ctx.cfg("item_title_re") or ""
         for href in order:

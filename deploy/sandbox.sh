@@ -49,7 +49,11 @@ start() {
   # setsid puts the server in its own session so a tool killing this shell does
   # not take the pipeline down; the inner shell records its pid and execs Python,
   # so the pidfile names the server itself.
-  ( cd "$ROOT" && OV_HOME="$OV_HOME" OV_PORT="$OV_PORT" setsid bash -c \
+  # Cloudflare only accepts the renderer when it runs on the console display with
+  # the saved profile, so the pipeline inherits that DISPLAY when Xvfb is up.
+  local display_env=""
+  [[ -S /tmp/.X11-unix/X99 ]] && display_env="DISPLAY=:99"
+  ( cd "$ROOT" && OV_HOME="$OV_HOME" OV_PORT="$OV_PORT" env $display_env setsid bash -c \
       'echo $$ >"$1"; shift; exec "$@"' _ "$PIDFILE" "$VENV/python" -m onionvault --port "$OV_PORT" \
       </dev/null >>"$LOG" 2>&1 & )
   sleep 3

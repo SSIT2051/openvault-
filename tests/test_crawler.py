@@ -259,3 +259,30 @@ def test_dedupe_keeps_a_live_row_over_a_retired_one(state, mock):
     assert state.db.media(int(live))["status"] == "pending"
     assert state.db.media(int(live))["page_url"] == base
     assert state.db.media(int(retired))["page_url"].endswith(f"#dup-{retired}")
+
+
+def test_html_list_walks_a_new_slice_of_the_index_each_time(state, mock):
+    """A fixed window re-reads the same pages forever and never finds anything."""
+    state.settings.set("crawl_delay_seconds", 0)
+    def listing(request):
+        page = request["query"].get("page", "1")
+        links = "".join(f'<a href="{mock.url}/site/v/{page}0{i}">Video {page}{i}</a>' for i in (1, 2))
+        return 200, f"<html><body>{links}</body></html>", {"Content-Type": "text/html"}
+
+    mock.route("GET", "/list", listing)
+    site = state.db.site(
+        state.db.add_site(
+            f"{mock.url}/site/",
+            adapter="html-list",
+            config={"list_url": f"{mock.url}/list?page={{page}}", "item_re": "/site/v/\\d+$", "pages": 2},
+            depth=0,
+        )
+    )
+    crawler = Crawler(state.db, state.settings)
+    first = crawler.crawl_site(site, max_pages=1)
+    cursor = state.settings.str(f"list_cursor_{site['id']}")
+    second = crawler.crawl_site(site, max_pages=1)
+    assert first.new_media == 4
+    assert second.new_media == 4
+    assert cursor == "3"
+    assert state.db.media_by_page(f"{mock.url}/site/v/301") is not None

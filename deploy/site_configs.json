@@ -60,12 +60,13 @@
         "https://jav.guru/",
         "https://jav.guru/page/{page}/"
       ],
-      "start_page": 2
+      "start_page": 2,
+      "browser": true
     },
     "depth": 1,
     "enabled": true,
     "max_pages": 10,
-    "note": "jav.guru: page one at the root, then /page/N/",
+    "note": "jav.guru answers a bare request with a 17 byte challenge page, so the listing and item pages are rendered in the local Chromium; the index paginates as /page/N/",
     "url": "https://jav.guru/"
   },
   {

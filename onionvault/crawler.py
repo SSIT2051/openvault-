@@ -53,7 +53,15 @@ class Crawler:
         limit_depth = depth if depth is not None else int(site.get("depth") if site.get("depth") is not None else -1)
         max_sitemaps = 40
         same_host_only = not bool(_cfg(ctx, "any_host", False))
-        deny = _cfg(ctx, "deny") or r"(?:/(tag|tags|category|categories|author|page)/|\.(?:css|js|json|png|jpe?g|gif|webp|svg|zip|rar|txt)$)"
+        # ``/page/N/`` is how most of these blogs paginate their index, so it has
+        # to stay crawlable; the tag and category archives are the infinite ones.
+        # A site that wants no pagination says so with "paginate": false.
+        paginate = bool(_cfg(ctx, "paginate", True))
+        page_part = "" if paginate else "page|"
+        deny = _cfg(ctx, "deny") or (
+            rf"(?:/({page_part}tag|tags|category|categories|author)/|"
+            r"\.(?:css|js|json|png|jpe?g|gif|webp|svg|zip|rar|txt)$)"
+        )
 
         def aborted() -> bool:
             if self.stop_event.is_set():

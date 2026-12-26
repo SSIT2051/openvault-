@@ -439,6 +439,16 @@ class Pipeline:
                 self._maybe_purge(media_id)
                 return "skipped"
             hosts.note_failure(self.settings, host, exc)
+            if _transport_flake(str(exc)):
+                # A reset part is the upload node's fault, not this file's: wait
+                # and try again instead of spending one of its three attempts.
+                self.db.set_host(media_id, host, status="deferred", error=str(exc)[:200])
+                self.db.job_defer(job_id, str(exc), backoff_seconds=180)
+                self.db.event(
+                    "upload", f"#{media_id} -> {host} connection hiccup, retrying: {exc}",
+                    level="info", meta={"media_id": media_id, "host": host},
+                )
+                return "deferred"
             self.db.set_host(media_id, host, status="failed", error=str(exc))
             status = self.db.job_fail(job_id, str(exc))
             self.db.event("upload", f"#{media_id} -> {host} failed: {exc}", level="warn", meta={"media_id": media_id})
@@ -763,6 +773,25 @@ CONTENT_REJECTIONS = (
 def _content_rejected(message: str) -> bool:
     lowered = message.lower()
     return any(needle in lowered for needle in CONTENT_REJECTIONS)
+
+
+TRANSPORT_FLAKES = (
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "remote end closed",
+    "broken pipe",
+    "timed out",
+    "timeout",
+    "temporary failure",
+    "eof occurred",
+)
+
+
+def _transport_flake(message: str) -> bool:
+    """Whether the error is the network dropping, not the file being wrong."""
+    lowered = message.lower()
+    return any(needle in lowered for needle in TRANSPORT_FLAKES)
 
 
 def _payload(job: dict[str, Any]) -> dict[str, Any]:

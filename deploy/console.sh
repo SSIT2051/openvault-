@@ -21,6 +21,19 @@ PIDS="$OV_HOME/console.pids"
 LOG="$OV_HOME/console.log"
 
 require() {
+  command -v "$1" >/dev/null 2>&1 && return 0
+  # The image resets /usr on a refresh, so the console has to be able to put its
+  # own packages back instead of asking a person to notice.
+  local sudo=""
+  [[ "$(id -u)" == "0" ]] || sudo="sudo"
+  local pkg
+  case "$1" in
+    Xvfb) pkg=xvfb ;;
+    x11vnc) pkg=x11vnc ;;
+    *) pkg="$1" ;;
+  esac
+  echo "installing $pkg for the console"
+  { $sudo apt-get update -qq && $sudo apt-get install -y "$pkg"; } >/dev/null 2>&1
   command -v "$1" >/dev/null 2>&1 || { echo "missing $1: apt-get install -y xvfb x11vnc" >&2; return 1; }
 }
 

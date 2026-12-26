@@ -79,6 +79,20 @@ class AppState:
         self.maintenance.stop()
 
 
+def _needs_the_local_worker(error: str) -> bool:
+    """Whether a node failed only because its yt-dlp cannot impersonate a browser."""
+    lowered = error.lower()
+    return "impersonate target" in lowered
+
+
+def _transport_flake(error: str) -> bool:
+    lowered = error.lower()
+    return any(
+        needle in lowered
+        for needle in ("connection reset", "connection aborted", "broken pipe", "unexpected eof")
+    )
+
+
 def _is_local_node(settings, node: str) -> bool:
     """Whether this claim comes from the worker that shares the control plane."""
     local = {NODE_LOCAL, settings.str("node_name").strip().lower()} - {""}
@@ -751,9 +765,16 @@ def create_app(state: AppState | None = None) -> FastAPI:
     async def worker_fail(request: Request):
         _worker_auth(request)
         payload = await _json(request)
+        error = str(payload.get("error") or "worker failure")
+        if _needs_the_local_worker(error):
+            state.db.job_pin_local(int(payload["job_id"]), error)
+            return {"ok": True, "status": "queued"}
+        if _transport_flake(error):
+            state.db.job_defer(int(payload["job_id"]), error, backoff_seconds=180)
+            return {"ok": True, "status": "queued"}
         status = state.db.job_fail(
             int(payload["job_id"]),
-            str(payload.get("error") or "worker failure"),
+            error,
             retry=bool(payload.get("retry", True)),
             max_attempts=state.settings.int("max_download_attempts"),
         )

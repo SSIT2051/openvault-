@@ -397,3 +397,42 @@ def test_a_retired_node_can_be_forgotten(admin, state):
 def test_status_names_the_tools_the_pipeline_shells_out_to(admin):
     tools = admin.get("/api/status").json()["tools"]
     assert set(tools) == {"ffmpeg", "ffprobe", "yt-dlp"}
+
+
+def test_node_impersonation_failure_pins_the_job_to_the_sandbox(anon, state):
+    site = state.db.add_site("https://hard.example/", adapter="html-list", depth=1, max_pages=2)
+    state.db.add_media("https://hard.example/v/1", site_id=site, title="needs a browser")
+    state.db.queue_downloads(2)
+    job = state.db.claim_job("download", "vps-eeee")
+    assert job is not None
+
+    answer = anon.post(
+        "/api/worker/fail",
+        json={
+            "job_id": job["id"],
+            "error": "yt-dlp: exit status 1: no impersonate target is available",
+        },
+        headers={"x-worker-token": state.worker_token},
+    )
+    assert answer.json()["status"] == "queued"
+    row = state.db.job(int(job["id"]))
+    assert row["status"] == "queued"
+    assert row["attempts"] == 0
+    assert '"local_only"' in row["payload"]
+    assert state.db.claim_job("download", "vps-eeee") is None
+
+
+def test_node_connection_reset_does_not_spend_an_attempt(anon, state):
+    site = state.db.add_site("https://soft.example/", adapter="html-list", depth=1, max_pages=2)
+    state.db.add_media("https://soft.example/v/1", site_id=site, title="flaky host")
+    state.db.queue_downloads(2)
+    job = state.db.claim_job("download", "vps-eeee")
+
+    anon.post(
+        "/api/worker/fail",
+        json={"job_id": job["id"], "error": "Put \"https://upload.x/up/part\": connection reset by peer"},
+        headers={"x-worker-token": state.worker_token},
+    )
+    row = state.db.job(int(job["id"]))
+    assert row["status"] == "queued"
+    assert row["attempts"] == 0
