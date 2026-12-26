@@ -35,8 +35,15 @@ build() {
   echo "built $BIN"
 }
 
+# A killed worker whose parent never waited leaves a zombie: kill -0 still
+# succeeds and the node looks healthy while nothing is claiming work.
 running() {
-  [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null
+  local pid state
+  [[ -f "$PIDFILE" ]] || return 1
+  pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+  state=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)
+  [[ "$state" != "Z" ]]
 }
 
 start() {

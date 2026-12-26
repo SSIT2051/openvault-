@@ -440,6 +440,33 @@ class Db:
             (int(limit),),
         )
 
+    def queue_downloads(self, limit: int) -> int:
+        """Queue pending rows up to ``limit`` in one statement.
+
+        The cap has to live inside the INSERT: reading the queue depth and then
+        inserting is two statements, so two maintenance ticks that run at the
+        same moment both see an empty queue and both fill it, which is how the
+        queue (and with it the disk budget) doubles. SQLite serializes writers,
+        so a single guarded statement cannot overshoot.
+        """
+        limit = max(0, int(limit))
+        if limit == 0:
+            return 0
+        now = utcnow()
+        cur = self.execute(
+            "INSERT INTO jobs(kind, media_id, payload, created_at, updated_at) "
+            "SELECT 'download', m.id, '{}', ?, ? FROM media m "
+            "WHERE m.status = 'pending' AND NOT EXISTS ("
+            "  SELECT 1 FROM jobs j WHERE j.media_id = m.id AND j.kind = 'download' "
+            "  AND j.status IN ('queued', 'running')) "
+            "AND (SELECT COUNT(*) FROM jobs r WHERE r.kind = 'download' AND r.status = 'queued' "
+            "  AND (r.run_after = '' OR r.run_after <= ?)) < ? "
+            "AND (SELECT COUNT(*) FROM jobs w WHERE w.kind = 'download' AND w.status = 'queued') < ? "
+            "ORDER BY m.id LIMIT ?",
+            (now, now, now, limit, limit * 4, limit),
+        )
+        return int(cur.rowcount or 0)
+
     def orphaned_downloads(self, limit: int) -> list[dict[str, Any]]:
         """Rows left at "downloading" with no live job behind them.
 

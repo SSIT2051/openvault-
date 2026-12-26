@@ -199,14 +199,21 @@ class Pipeline:
                 level="warn", meta={"media_id": media_id, "bytes": size_hint},
             )
             return "failed"
-        admitted, reason = self.storage.can_admit(need, pending=self._inflight_bytes(job_id))
-        if not admitted:
-            freed = self.storage.evict_to_fit(need or self.settings.max_file_bytes())
+        # Unknown sizes still reserve the floor, otherwise every worker in the
+        # pool is admitted against the same free space.
+        hold = max(need, self.storage.reservation_floor())
+        self.storage.reserve(hold)
+        try:
             admitted, reason = self.storage.can_admit(need, pending=self._inflight_bytes(job_id))
             if not admitted:
-                self.db.job_defer(job_id, reason)
-                self.db.set_status(media_id, "downloaded" if media.get("local_path") else "pending", reason)
-                return "deferred"
+                freed = self.storage.evict_to_fit(need or self.settings.max_file_bytes())
+                admitted, reason = self.storage.can_admit(need, pending=self._inflight_bytes(job_id))
+        finally:
+            self.storage.release(hold)
+        if not admitted:
+            self.db.job_defer(job_id, reason)
+            self.db.set_status(media_id, "downloaded" if media.get("local_path") else "pending", reason)
+            return "deferred"
 
         def on_progress(info: dict[str, Any]) -> None:
             self.db.heartbeat(job_id, job.get("lease_id", ""), info.get("status", "download"))

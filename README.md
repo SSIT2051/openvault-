@@ -66,7 +66,10 @@ Groups that matter:
   `upvid_key`, `upvid_pass`, `primary_host`, `*_pause_until`, `*_down_until`
 - third host: `hoster3_name`, `hoster3_key`, `hoster3_api`, `hoster3_domain`,
   `hoster3_embed` (any XFileSharing clone: VidHide, LuluStream, StreamWish, ...)
-- storage: `storage_budget_gb`, `max_file_gb`, `min_free_gb`, `delete_after_upload`
+- storage: `storage_budget_gb`, `max_file_gb`, `min_free_gb`, `delete_after_upload`,
+  `download_reserve_mb` (budget held by a download whose size is not known yet)
+- browser sniffer: `sniffer_enabled`, `sniffer_wait_ms`, `sniffer_timeout_ms`,
+  `sniffer_retry_hours`
 - workers: `local_workers_enabled`, `sequential_mode`, `crawl_workers`,
   `download_workers`, `upload_workers`, `monitor_workers`
 - crawl: `default_depth`, `default_max_pages`, `max_download_queue`,
@@ -79,8 +82,9 @@ Groups that matter:
 ## Pipeline
 
 1. **crawl** — the adapter turns a site into media rows (`pending`).
-2. **download** — yt-dlp, then direct URL and m3u8 candidates; ffmpeg remuxes to
-   MP4 with `+faststart`. The row flips to `downloaded` in the same write that
+2. **download** — yt-dlp, then direct URL and m3u8 candidates, and as a last
+   resort a real browser (`sniffer.py`) that presses the page's play buttons and
+   reports the manifests it requested; ffmpeg remuxes to MP4 with `+faststart`. The row flips to `downloaded` in the same write that
    records the file, so maintenance cannot queue a duplicate.
 3. **upload** — every configured, non-paused host gets a copy; rows land in
    `media_hosts`; the local file is deleted when `delete_after_upload` is on.
@@ -88,6 +92,19 @@ Groups that matter:
    the hourly backup and cloud sync (`sync_interval_minutes`).
 
 Uploads are the only exit path, so a row with no configured hoster simply waits.
+
+Every download holds `download_reserve_mb` of the budget from the moment it is
+admitted, so four workers cannot all start against the same free space. The
+queue cap is enforced inside one `INSERT ... SELECT` (`db.queue_downloads`), so
+two maintenance ticks that run together cannot fill the queue twice.
+
+The sniffer is the answer to a player that exists only after JavaScript: a
+static parse sees markup, `--dump-dom` sees the built DOM, and this sees the
+network. It runs once per row, and an empty answer is remembered per host for
+`sniffer_retry_hours` so a site behind a bot check does not cost a browser start
+per row. A managed Cloudflare challenge still returns nothing — open that page in
+`/console` once, solve it there, and the cookie lands in the `clearance` table
+for the ordinary HTTP path.
 
 HLS streams need `ffmpeg` on `PATH` (`ffmpeg -version`); `/api/public/status`
 reports it as `pipeline.hls.ffmpeg`. A site that keeps its file on an off-site
@@ -169,6 +186,10 @@ control plane serves it at `/console/vnc.html` and proxies
 second open port. Only a signed-in dashboard, or a probe from loopback, may open
 the WebSocket.
 
+There is no separate VNC password: `x11vnc` runs with `-nopw` and `-localhost`,
+so the only way in is the dashboard login that gates `/console`. The dashboard
+password lives in `$OV_HOME/admin_password.txt` (rotate it from Settings).
+
 `GET /api/vps` reports the whole path: control plane, page, WebSocket upgrade and
 whether a real VNC server answered (`console_live`, read from the `RFB` banner).
 A page that loads but never upgrades is the failure worth catching, so the probe
@@ -220,10 +241,16 @@ back. Both refuse to run when the chosen backend is not configured.
 ```
 
 No network: `tests/helpers.py` spins a threaded mock server for the source sites
-and all four hosters, plus a Turso pipeline mock. The suite covers the DB, page
-parsing, adapters, downloads, hosters, the upload pipeline, storage budget,
-auth, maintenance, cloud sync, the HTTP API, encrypted backup/restore, host
-rotation, mirror restore and off-site link handling.
+and all four hosters, plus a Turso pipeline mock. `tests/test_stress.py` runs the
+concurrency probes — eight workers claiming one batch (a job is handed out
+exactly once), eight refills at once (the queue never exceeds its cap), four
+downloads against a two-file budget (the disk never exceeds it), and parallel
+readers on the catalogue API.
+
+The suite covers the DB, page parsing, adapters, downloads, hosters, the upload
+pipeline, storage budget, auth, maintenance, cloud sync, the HTTP API, the
+browser sniffer, encrypted backup/restore, host rotation, mirror restore and
+off-site link handling.
 
 ## Deploy
 
@@ -233,7 +260,12 @@ rotation, mirror restore and off-site link handling.
 - `deploy/remote-worker.sh {start|stop|status|build}` builds the Go worker and
   keeps it attached as a node; it survives a control-plane restart instead of
   exiting on the first refused connection.
-- `deploy/console.sh {start|stop|status}` runs the noVNC desktop.
+- `deploy/console.sh {start|stop|status}` runs the noVNC desktop. It needs
+  `xvfb` and `x11vnc` on `PATH` (`apt-get install -y xvfb x11vnc`); a refreshed
+  image loses them while `$OV_HOME/novnc` survives, so the page keeps loading
+  while no VNC server answers until they are installed again. `ffmpeg` matters
+  the same way: without it every HLS job fails with "ffmpeg missing, a playlist
+  is not a video", so check `command -v ffmpeg x11vnc` after any image refresh.
 - `deploy/run.sh` starts the process in the foreground from any checkout.
 - `deploy/onionvault.service` is a systemd unit for a VPS.
 - `deploy/bootstrap_turso.py --token-file <file>` re-imports the catalogue.

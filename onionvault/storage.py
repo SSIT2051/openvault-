@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,26 @@ class Storage:
         self.settings = settings
         self.media_dir = Path(media_dir)
         self.media_dir.mkdir(parents=True, exist_ok=True)
+        # Bytes promised to downloads that have started but whose files are not
+        # complete yet. Without it two workers both see free space, both start,
+        # and the pair overshoots the budget by a whole file each.
+        self._reserved = 0
+        self._reserve_lock = threading.Lock()
+
+    def reserve(self, size: int) -> None:
+        with self._reserve_lock:
+            self._reserved += max(0, int(size))
+
+    def release(self, size: int) -> None:
+        with self._reserve_lock:
+            self._reserved = max(0, self._reserved - max(0, int(size)))
+
+    def reserved_bytes(self) -> int:
+        with self._reserve_lock:
+            return self._reserved
+
+    def reservation_floor(self) -> int:
+        return int(self.settings.float("download_reserve_mb") * 1024 * 1024)
 
     # ----------------------------------------------------------------- basics
 
@@ -57,7 +78,7 @@ class Storage:
     def can_admit(self, size: int, *, pending: int = 0) -> tuple[bool, str]:
         """May a download of ``size`` bytes start, given ``pending`` reservations?"""
         budget = self.settings.budget_bytes()
-        used = self.used_bytes() + max(0, pending)
+        used = self.used_bytes() + max(0, pending) + self.reserved_bytes()
         if used >= budget:
             return False, f"storage budget {human(budget)} reached"
         if size > 0 and used + size > budget:

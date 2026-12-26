@@ -39,6 +39,13 @@ DEFAULTS: dict[str, Any] = {
     "sequential_mode": False,
     "max_download_queue": 1000,
     "max_download_attempts": 3,
+    # Browser sniffing is the last resort before a download is called failed.
+    # A download whose size is unknown still holds a slot in the budget.
+    "download_reserve_mb": 256.0,
+    "sniffer_enabled": True,
+    "sniffer_wait_ms": 15000,
+    "sniffer_timeout_ms": 45000,
+    "sniffer_retry_hours": 6,
     "job_lease_seconds": 300,
     # An upload that has not moved in this long is stuck, not slow.
     "upload_stale_minutes": 90,

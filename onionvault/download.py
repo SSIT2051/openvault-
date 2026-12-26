@@ -10,8 +10,10 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import requests
 
@@ -19,12 +21,25 @@ from . import http as http_mod
 from . import page as html_page
 from . import sites
 from .config import Settings
-from .db import Db
+from .db import Db, utcnow
 from . import clearance
+from . import sniffer
 from .http import session
 from .storage import human
 
 ProgressFn = Callable[[dict[str, Any]], None]
+
+
+def _fresh(stamp: str, seconds: int) -> bool:
+    if not stamp:
+        return False
+    try:
+        when = datetime.fromisoformat(stamp)
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - when).total_seconds() < seconds
 
 
 class DownloadError(RuntimeError):
@@ -254,6 +269,23 @@ class Downloader:
         if resolution.get("offsite") and not candidates:
             raise OffsiteOnly(list(resolution["offsite"]))
 
+        sniffed = self._sniff(media, report, stop_check)
+        if sniffed["urls"]:
+            for url in sniffed["urls"]:
+                stop_check()
+                try:
+                    if re.search(r"\.m3u8(?:[?#]|$)", url):
+                        result = self._ytdlp(url, base, referer, report, stop_check, max_bytes, extra)
+                    else:
+                        result = self._direct(url, base, referer, report, stop_check, max_bytes, extra)
+                        self._reject_preview(result, resolution, media)
+                    self._check_duration(result, float(resolution.get("duration") or 0))
+                    return self._decorate(result, resolution, media)
+                except DownloadError as exc:
+                    errors.append(f"sniffed {url[:70]}: {exc}")
+        elif sniffed["challenge"]:
+            errors.append("the player is behind a browser check; open the page in /console once")
+
         stop_check()
         try:
             result = self._ytdlp(media["page_url"], base, referer, report, stop_check, max_bytes, extra)
@@ -265,6 +297,43 @@ class Downloader:
             errors.append(f"yt-dlp: {exc}")
 
         raise DownloadError("; ".join(errors[-4:]) or "no downloadable stream found")
+
+    def _sniff(
+        self,
+        media: dict[str, Any],
+        report: ProgressFn,
+        stop_check: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Ask a browser for the manifest when every static path came up empty.
+
+        Runs last and once: it costs seconds and a Chromium start, so it is not
+        worth paying when an earlier candidate already produced a file.
+        """
+        if not self.settings.bool("sniffer_enabled") or not sniffer.available():
+            return {"urls": [], "challenge": False}
+        host = urlsplit(media["page_url"]).netloc.lower()
+        # A whole site that answers with a bot check would otherwise cost a
+        # browser start per row, so remember the last empty answer per host.
+        marker = f"sniff_empty_{host}"
+        last = self.settings.str(marker)
+        if last and _fresh(last, self.settings.int("sniffer_retry_hours") * 3600):
+            return {"urls": [], "challenge": False, "skipped": True}
+        stop_check()
+        report({"status": "sniffing", "page": media["page_url"]})
+        found = sniffer.sniff(
+            media["page_url"],
+            wait_ms=self.settings.int("sniffer_wait_ms"),
+            timeout_ms=self.settings.int("sniffer_timeout_ms"),
+        )
+        if not found.get("urls"):
+            self.settings.set(marker, utcnow())
+        if found.get("urls"):
+            self.db.event(
+                "download",
+                f"#{int(media['id'])} browser sniff found {len(found['urls'])} stream(s)",
+                meta={"media_id": int(media["id"]), "urls": found["urls"][:3]},
+            )
+        return found
 
     def _from_mirror(
         self,

@@ -203,21 +203,7 @@ class Maintenance:
         pipeline crawled, queued nothing new and looked idle. Deferred jobs are
         still bounded, just by their own larger allowance.
         """
-        limit = self.settings.int("max_download_queue")
-        row = self.db.one(
-            "SELECT SUM(CASE WHEN run_after = '' OR run_after <= ? THEN 1 ELSE 0 END) AS ready, "
-            "COUNT(*) AS waiting FROM jobs WHERE kind = 'download' AND status = 'queued'",
-            (utcnow(),),
-        ) or {}
-        ready = int(row.get("ready") or 0)
-        waiting = int(row.get("waiting") or 0)
-        capacity = min(limit - ready, limit * 4 - waiting)
-        if capacity <= 0:
-            return 0
-        queued = 0
-        for media in self.db.pending_media(capacity):
-            if self.db.enqueue("download", int(media["id"])):
-                queued += 1
+        queued = self.db.queue_downloads(self.settings.int("max_download_queue"))
         if queued:
             self.db.event("maintenance", f"Queued {queued} downloads", meta={"queued": queued})
         return queued
