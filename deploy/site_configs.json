@@ -1,73 +1,90 @@
 [
- {
-  "adapter": "html-list",
-  "config": {
-   "assume_video": true,
-   "item_re": "comic/index/detail\\?video_key=\\d+",
-   "list_url": "https://91porna.com/comic/index/video?category=now_month_hot",
-   "pages": 1,
-   "player_api": {
-    "headers_from": "data.cdn",
-    "id_from": "query:video_key",
-    "method": "POST",
-    "path": "data.streams",
-    "pick": [
-     "main",
-     "hevc",
-     "preview"
-    ],
-    "url": "https://91porna.com/api/videos/{id}/playback"
-   },
-   "prefer_ytdlp": false
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "comic/index/detail\\?video_key=\\d+",
+      "pages": 6,
+      "player_api": {
+        "headers_from": "data.cdn",
+        "id_from": "query:video_key",
+        "method": "POST",
+        "path": "data.streams",
+        "pick": [
+          "main",
+          "hevc",
+          "preview"
+        ],
+        "url": "https://91porna.com/api/videos/{id}/playback"
+      },
+      "prefer_ytdlp": false,
+      "list_urls": [
+        "https://91porna.com/comic/index/video?category=now_month_hot&page={page}"
+      ]
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 20,
+    "note": "91porna: the monthly list paginates with &page=N",
+    "url": "https://91porna.com/"
   },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 20,
-  "note": "imported",
-  "url": "https://91porna.com/"
- },
- {
-  "adapter": "html-list",
-  "config": {
-   "assume_video": true,
-   "browser": true,
-   "item_re": "view_video\\.php\\?viewkey=[a-z0-9]+",
-   "list_url": "https://91porn.com/index.php",
-   "pages": 3
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "browser": true,
+      "item_re": "view_video\\.php\\?viewkey=[a-z0-9]+",
+      "pages": 5,
+      "list_urls": [
+        "https://91porn.com/index.php?page={page}"
+      ],
+      "strip_query": [
+        "c",
+        "viewtype",
+        "category"
+      ]
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 20,
+    "note": "91porn: Cloudflare, so the crawl uses the browser; index.php?page=N. Every link carries a fresh ?c= token, so the token is stripped to dedupe.",
+    "url": "https://91porn.com/"
   },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 20,
-  "note": "91porn: the page is behind Cloudflare, so the crawl uses the browser",
-  "url": "https://91porn.com/"
- },
- {
-  "adapter": "html-list",
-  "config": {
-   "assume_video": true,
-   "item_re": "jav\\.guru/\\d+/[a-z0-9-]+/$",
-   "list_url": "https://jav.guru/",
-   "pages": 1
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "item_re": "jav\\.guru/\\d+/[a-z0-9-]+/$",
+      "pages": 5,
+      "list_urls": [
+        "https://jav.guru/",
+        "https://jav.guru/page/{page}/"
+      ],
+      "start_page": 2
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 10,
+    "note": "jav.guru: page one at the root, then /page/N/",
+    "url": "https://jav.guru/"
   },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 10,
-  "note": "imported",
-  "url": "https://jav.guru/"
- },
- {
-  "adapter": "html-list",
-  "config": {
-   "assume_video": true,
-   "browser": true,
-   "item_re": "cosplaytele\\.com/[a-z0-9-]+-\\d+/$",
-   "list_url": "https://cosplaytele.com/",
-   "pages": 1
-  },
-  "depth": 1,
-  "enabled": true,
-  "max_pages": 20,
-  "note": "imported",
-  "url": "https://cosplaytele.com/"
- }
+  {
+    "adapter": "html-list",
+    "config": {
+      "assume_video": true,
+      "browser": true,
+      "item_re": "cosplaytele\\.com/[a-z0-9-]+-\\d+/$",
+      "pages": 5,
+      "list_urls": [
+        "https://cosplaytele.com/",
+        "https://cosplaytele.com/page/{page}/"
+      ],
+      "start_page": 2
+    },
+    "depth": 1,
+    "enabled": true,
+    "max_pages": 20,
+    "note": "cosplaytele: page one at the root, then /page/N/",
+    "url": "https://cosplaytele.com/"
+  }
 ]

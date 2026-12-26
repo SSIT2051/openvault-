@@ -92,7 +92,7 @@
   };
   const STATUS_BADGE = {
     uploaded: 'ok', downloaded: 'warn', uploading: 'warn', downloading: 'warn',
-    failed: 'bad', deferred: 'warn', purged: 'muted',
+    failed: 'bad', deferred: 'warn', purged: 'muted', invalid: 'muted', duplicate: 'muted',
   };
 
   function escapeHtml(text) {

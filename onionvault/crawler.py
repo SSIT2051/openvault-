@@ -70,7 +70,7 @@ class Crawler:
         try:
             for found in adapter.prefetch(ctx):
                 result.found += 1
-                if self._store(site, found):
+                if self._store(site, found, ctx):
                     result.new_media += 1
         except requests.RequestException as exc:
             result.errors += 1
@@ -121,7 +121,7 @@ class Crawler:
             result.pages += 1
             for found in adapter.discover(ctx, info):
                 result.found += 1
-                if self._store(site, found):
+                if self._store(site, found, ctx):
                     result.new_media += 1
 
             for link in self.follow_urls(ctx, adapter, info, root_host, deny, same_host_only, visited):
@@ -227,13 +227,14 @@ class Crawler:
             "visited": sorted(visited),
         }
 
-    def _store(self, site: dict, found: sites.FoundMedia) -> bool:
+    def _store(self, site: dict, found: sites.FoundMedia, ctx: sites.SiteContext | None = None) -> bool:
         from .maintenance import _listing_url
 
-        if _listing_url(found.page_url):
+        page_url = ctx.clean_url(found.page_url) if ctx else found.page_url
+        if _listing_url(page_url):
             return False
         media_id = self.db.add_media(
-            found.page_url,
+            page_url,
             site_id=int(site["id"]),
             title=found.title,
             source=html_page.canonical_host(site.get("url", "")),

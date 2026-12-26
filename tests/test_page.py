@@ -86,3 +86,13 @@ def test_a_brand_title_yields_to_a_meta_title():
 def test_a_listing_page_keeps_its_brand_title():
     html = '<title>Pornhub</title><a href="/v/1">clip</a>'
     assert page.parse(html, "https://www.pornhub.com/").title == "Pornhub"
+
+
+def test_clean_title_drops_listing_badges():
+    from onionvault.page import clean_title
+
+    assert clean_title("HD 91 00:14:32 My girl -in-law") == "My girl -in-law"
+    assert clean_title("00:24:48 A female college student") == "A female college student"
+    assert clean_title("[MBRAA-366] See-through love") == "[MBRAA-366] See-through love"
+    # A real title that starts with a number keeps it.
+    assert clean_title("7 Days in the sun") == "7 Days in the sun"

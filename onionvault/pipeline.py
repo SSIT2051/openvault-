@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import hosts, links
+from . import page as html_page
 from .config import Settings
 from .crawler import Crawler, CrawlResult
 from .db import Db, utcnow
@@ -236,6 +237,10 @@ class Pipeline:
                 )
                 # Doodstream answers "not a video file" for anything else, so an
                 # error page or image bundle must never reach the hosters.
+                floor = self.settings.int("min_video_kb") * 1024
+                if floor and result.size < floor:
+                    Path(result.path).unlink(missing_ok=True)
+                    raise DownloadError(f"refusing {human(result.size)} as a video")
                 probe = probe_video(Path(result.path))
                 if probe and not probe.get("ok"):
                     Path(result.path).unlink(missing_ok=True)
@@ -280,8 +285,10 @@ class Pipeline:
                 attempts = int(job.get("attempts") or 1)
                 max_attempts = self.settings.int("max_download_attempts")
                 status = self.db.job_fail(job_id, str(exc), retry=attempts < max_attempts, max_attempts=max_attempts)
+                # A retry leaves the row queued, but the reason still belongs on
+                # the row: "downloading" with no error hides what went wrong.
+                self.db.set_status(media_id, "failed" if status == "failed" else "pending", str(exc)[:300])
                 if status == "failed":
-                    self.db.set_status(media_id, "failed", str(exc))
                     self.db.event("download", f"#{media_id} failed: {exc}", level="error", meta={"media_id": media_id})
                 return status
 
@@ -707,12 +714,12 @@ def _best_title(downloaded: str | None, crawled: str) -> str:
     An obfuscated HLS file makes yt-dlp return the 256-character file stem as
     its title, which is worse than the name the site already gave us.
     """
-    candidate = (downloaded or "").strip()
+    candidate = html_page.clean_title(downloaded or "")
     if candidate and " " in candidate:
         return candidate
     if candidate and len(candidate) < 60:
         return candidate
-    return crawled or candidate
+    return html_page.clean_title(crawled or "") or candidate
 
 
 def _quality(result: Any) -> dict[str, Any]:

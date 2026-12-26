@@ -43,6 +43,11 @@ DEFAULTS: dict[str, Any] = {
     "sequential_mode": False,
     "max_download_queue": 1000,
     "max_download_attempts": 3,
+    # A site that mints a tracking token per visit stores the same video again;
+    # this pass folds those rows back into one.
+    "dedupe_minutes": 120,
+    # An error page saved as .mp4 is a few kilobytes; nothing real is this small.
+    "min_video_kb": 32,
     # Browser sniffing is the last resort before a download is called failed.
     # A download whose size is unknown still holds a slot in the budget.
     "download_reserve_mb": 256.0,

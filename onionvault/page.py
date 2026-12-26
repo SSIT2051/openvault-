@@ -325,6 +325,26 @@ def site_host(url: str) -> str:
 MOBILE_PREFIXES = ("www.", "m.", "mobile.", "touch.")
 
 
+_TITLE_NOISE = re.compile(
+    r"^(?:HD\s*\d{0,3}|9\d|\d{1,2}:\d{2}(?::\d{2})?)\s+", re.I
+)
+
+
+def clean_title(text: str) -> str:
+    """Strip the badges listing pages glue in front of a title.
+
+    A 91porn anchor reads "HD 91 00:14:32 My girl ...", which would otherwise be
+    stored (and uploaded) as the name of the video.
+    """
+    out = " ".join((text or "").split())
+    for _ in range(4):
+        trimmed = _TITLE_NOISE.sub("", out, count=1)
+        if trimmed == out:
+            break
+        out = trimmed
+    return out
+
+
 def canonical_host(url: str) -> str:
     """The host without a www/mobile prefix, so one site has one identity.
 

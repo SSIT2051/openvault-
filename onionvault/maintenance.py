@@ -14,7 +14,8 @@ from typing import Any
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import backup, hosts
+from . import backup, hosts, sites
+from . import page as html_page
 from .config import Settings
 from .db import Db, utcnow
 from .storage import human
@@ -97,6 +98,7 @@ class Maintenance:
         self._last_repair = 0.0
         self._last_sync = 0.0
         self._last_backup = 0.0
+        self._last_dedupe = 0.0
         self.last_run: dict[str, Any] = {}
 
     # ------------------------------------------------------------- lifecycle
@@ -139,6 +141,7 @@ class Maintenance:
         out["orphans"] = self.clean_orphans()
         out["ghosts"] = self.reap_ghosts()
         out["invalid"] = self.drop_invalid_rows()
+        out["deduped"] = self.dedupe()
         out["storage"] = self.storage_pressure()
         out["repair"] = self.repair(force=force)
         out["backup"] = self.backup()
@@ -439,6 +442,35 @@ class Maintenance:
             self.db.event("maintenance", f"Retired {dropped} listing rows",
                           meta={"dropped": dropped})
         return dropped
+
+    def dedupe(self, *, force: bool = False) -> int:
+        """Fold the rows a tracking token turned into separate videos."""
+        interval = max(300, self.settings.int("dedupe_minutes") * 60)
+        if not force and time.time() - self._last_dedupe < interval:
+            return 0
+        self._last_dedupe = time.time()
+        strips: list[tuple[str, list[str]]] = []
+        for site in self.db.query("SELECT url, config FROM sites WHERE enabled = 1"):
+            config = site.get("config") or "{}"
+            try:
+                data = json.loads(config) if isinstance(config, str) else (config or {})
+            except json.JSONDecodeError:
+                continue
+            strip = data.get("strip_query") or []
+            if strip:
+                strips.append((html_page.canonical_host(str(site.get("url") or "")), list(strip)))
+
+        def canonical(url: str) -> str:
+            host = html_page.canonical_host(url)
+            for site_host, strip in strips:
+                if site_host and site_host in host:
+                    return sites.clean_url(url, strip)
+            return url
+
+        folded = self.db.dedupe_media(canonical)
+        if folded:
+            self.db.event("maintenance", f"Folded {folded} duplicate rows", meta={"folded": folded})
+        return folded
 
     # --------------------------------------------------------------- storage
 

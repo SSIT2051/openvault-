@@ -9,7 +9,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 MEDIA_STATUSES = (
     "pending",
@@ -772,6 +772,40 @@ class Db:
         for job in jobs:
             self.job_defer(job["id"], reason)
         return len(jobs)
+
+    def dedupe_media(self, canonical: Callable[[str], str]) -> int:
+        """Fold rows that point at the same video after URL canonicalization.
+
+        A listing that mints a new tracking token per visit otherwise stores the
+        same video again on every crawl. The winner is the row with the most
+        remote copies, then the oldest, so mirrors are never thrown away.
+        """
+        rows = self.query(
+            "SELECT m.id, m.page_url, m.status, m.created_at, "
+            "(SELECT COUNT(*) FROM media_hosts h WHERE h.media_id = m.id "
+            " AND h.status = 'uploaded') AS mirrors "
+            "FROM media m ORDER BY m.id"
+        )
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            groups.setdefault(canonical(str(row["page_url"] or "")), []).append(row)
+        folded = 0
+        for url, group in groups.items():
+            if len(group) < 2 or not url:
+                continue
+            group.sort(key=lambda r: (-int(r["mirrors"] or 0), str(r["created_at"] or ""), int(r["id"])))
+            keep = group[0]
+            if str(keep["page_url"]) != url:
+                self.update_media(int(keep["id"]), page_url=url)
+            for row in group[1:]:
+                media_id = int(row["id"])
+                if str(row["status"]) in ("invalid", "duplicate"):
+                    continue
+                self.job_fail_pending(media_id, "duplicate")
+                self.clear_hosts(media_id)
+                self.set_status(media_id, "duplicate", f"duplicate of #{keep['id']}")
+                folded += 1
+        return folded
 
     def job_fail_pending(self, media_id: int, reason: str) -> int:
         """Cancel queued or running jobs for a row that will never be usable."""

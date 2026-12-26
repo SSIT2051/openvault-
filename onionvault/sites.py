@@ -30,6 +30,26 @@ from .config import Settings
 logger = logging.getLogger(__name__)
 
 
+def clean_url(url: str, strip: Iterable[str] = ()) -> str:
+    """Drop the query parameters that only track a visit.
+
+    91porn stamps every listing link with a fresh ``?c=`` token, so the same
+    video arrives under a new URL on every crawl and deduplication never fires.
+    """
+    names = {name.lower() for name in strip}
+    if not names or not url:
+        return url
+    parts = urlparse(url)
+    if not parts.query:
+        return url
+    keep = [
+        pair
+        for pair in parts.query.split("&")
+        if pair and pair.split("=", 1)[0].lower() not in names
+    ]
+    return parts._replace(query="&".join(keep)).geturl()
+
+
 @dataclass
 class FoundMedia:
     page_url: str
@@ -54,6 +74,12 @@ class SiteContext:
         else:
             data = raw
         return data.get(key, default)
+
+    def clean_url(self, url: str) -> str:
+        strip = self.cfg("strip_query") or ()
+        if isinstance(strip, str):
+            strip = [strip]
+        return clean_url(url, strip)
 
     def get(self, url: str, timeout: int | None = None, referer: str = "") -> html_page.PageInfo:
         status, body, final = html_request(
@@ -361,13 +387,16 @@ class HtmlListAdapter(Adapter):
 
     def prefetch(self, ctx: SiteContext) -> Iterable[FoundMedia]:
         pages = int(ctx.cfg("pages", 1))
+        # Many sites serve page one at the root and only page two onwards under
+        # /page/N, so the range has to be able to start after the first page.
+        start = max(1, int(ctx.cfg("start_page", 1)))
         item_re = ctx.cfg("item_re") or ""
         found: list[FoundMedia] = []
         titles: dict[str, str] = {}
         order: list[str] = []
         for listing in self.listing_urls(ctx):
             root_host = html_page.canonical_host(listing)
-            for number in range(1, pages + 1):
+            for number in range(start, start + pages):
                 url = listing.replace("{page}", str(number)) if "{page}" in listing else listing
                 try:
                     info = ctx.get(url)
@@ -379,12 +408,14 @@ class HtmlListAdapter(Adapter):
                         continue
                     if item_re and not re.search(item_re, href):
                         continue
+                    href = ctx.clean_url(href)
                     new_items += 1
                     if href not in titles:
                         titles[href] = ""
                         order.append(href)
-                    if len(text.strip()) > len(titles[href]):
-                        titles[href] = text.strip()
+                    text = html_page.clean_title(text)
+                    if len(text) > len(titles[href]):
+                        titles[href] = text
                 if not new_items and number > 1:
                     break
                 if "{page}" not in listing:

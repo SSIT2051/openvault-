@@ -78,6 +78,24 @@ def test_html_list_adapter_prefetches_items(state, mock):
     assert state.db.media_by_page(f"{mock.url}/site/v/2")["title"] == "Video 2"
 
 
+def test_html_list_can_start_after_the_first_page(state, mock):
+    """jav.guru serves page one at the root and /page/2/ onwards after it."""
+    state.settings.set("crawl_delay_seconds", 0)
+    site = _site(
+        state,
+        f"{mock.url}/list",
+        adapter="html-list",
+        list_urls=[f"{mock.url}/list", f"{mock.url}/list?page={{page}}"],
+        pages=2,
+        start_page=2,
+        item_re=r"/site/v/\d+$",
+    )
+    Crawler(state.db, state.settings).crawl_site(site)
+    pages = [entry["query"].get("page") for entry in mock.log if entry["path"] == "/list"]
+    assert "2" in pages and "3" in pages, pages
+    assert "1" not in pages, pages
+
+
 def test_wordpress_adapter_uses_rest_api(state, mock):
     state.settings.set("crawl_delay_seconds", 0)
     site = _site(state, f"{mock.url}/", adapter="wordpress", max_list_pages=1, per_page=100)
@@ -201,3 +219,28 @@ def test_login_gated_pages_raise_instead_of_burning_attempts(state, mock):
     with pytest.raises(LoginRequired):
         downloader.download(media)
     assert not list((state.home / "media").glob("*.mp4")), "nothing may be written"
+
+
+def test_a_tracking_token_does_not_create_a_second_row(state, mock):
+    """91porn re-stamps every link, so the crawl must store the same URL twice."""
+    state.settings.set("crawl_delay_seconds", 0)
+    site = _site(state, mock.url_site, strip_query=["c"])  # type: ignore[attr-defined]
+    crawler = Crawler(state.db, state.settings)
+    assert crawler.crawl_site(site).new_media == 2
+    assert crawler.crawl_site(site).new_media == 0
+    assert state.db.scalar("SELECT COUNT(*) FROM media", default=0) == 2
+
+
+def test_dedupe_folds_rows_that_differ_only_by_a_token(state, mock):
+    state.settings.set("crawl_delay_seconds", 0)
+    site = _site(state, mock.url_site, strip_query=["c"])  # type: ignore[attr-defined]
+    base = f"{mock.url_site}v/1"  # type: ignore[attr-defined]
+    first = state.db.add_media(base, site_id=int(site["id"]), title="Clip")
+    second = state.db.add_media(f"{base}?c=abc", site_id=int(site["id"]), title="Clip")
+    state.db.set_status(int(second), "downloading")
+
+    folded = state.maintenance.dedupe(force=True)
+
+    assert folded == 1
+    assert state.db.media(int(second))["status"] == "duplicate"
+    assert state.db.media(int(first))["status"] == "pending"

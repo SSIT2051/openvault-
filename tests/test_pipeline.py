@@ -216,6 +216,20 @@ def test_remote_complete_records_hosts(wired, mock):
         assert wired.db.media(media_id)["size"] == 4096
 
 
+def test_a_tiny_file_is_not_treated_as_a_video(wired, mock):
+    """An error page saved as .mp4 is a few kilobytes: refuse it, do not upload it."""
+    wired.settings.set("min_video_kb", 32)  # the mock serves a 4 KiB stub
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+    job = wired.db.claim_job("download", "sandbox")
+    assert wired.pipeline.run_download_job(job) in ("queued", "failed")
+    media_id = int(job["media_id"])
+    row = wired.db.media(media_id)
+    assert row["local_path"] == ""
+    assert "refusing" in (row["error"] or "")
+    assert not wired.db.hosts_for(media_id)
+
+
 def test_maintenance_refills_lost_upload_jobs(wired, mock):
     crawl(wired, mock)
     wired.maintenance.refill_downloads()

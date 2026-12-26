@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -53,7 +52,7 @@ def probe_video(path: Path) -> dict[str, Any]:
     Empty when ffprobe is not installed: the pipeline then trusts the download
     rather than blocking every job on a missing tool.
     """
-    exe = shutil.which("ffprobe")
+    exe = tools.which("ffprobe")
     if not exe:
         return {}
     try:
@@ -792,7 +791,7 @@ class Downloader:
         )
 
     def _ffprobe(self, path: Path) -> dict[str, Any]:
-        ffprobe = shutil.which("ffprobe")
+        ffprobe = tools.which("ffprobe")
         if not ffprobe:
             return {}
         try:
