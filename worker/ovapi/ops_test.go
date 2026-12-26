@@ -322,7 +322,7 @@ func TestUploadConfigDecodesQuotedSettings(t *testing.T) {
 	for key, value := range map[string]string{
 		"doodstream_key": `"abc123"`,
 		"streamtape_key": `"xyz"`,
-		"byse_key":       `"nope"`,
+		"upvid_key":      `"nope"`,
 	} {
 		if _, err := conn.Exec(`INSERT INTO settings(key, value) VALUES(?, ?)`, key, value); err != nil {
 			t.Fatal(err)

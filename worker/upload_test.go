@@ -145,3 +145,71 @@ func TestUnknownHostWithApiFallsBackToDoodProtocol(t *testing.T) {
 		t.Fatalf("mirror = %+v", mirror)
 	}
 }
+
+func TestByseUploadsInPartsThenPollsForTheCode(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	parts := 0
+	stateCalls := 0
+	mux.HandleFunc("/uploads", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer byse-key" {
+			t.Errorf("authorization = %q", r.Header.Get("Authorization"))
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["file_name"] == "" || body["size_bytes"] == nil {
+			t.Errorf("start body = %v", body)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"id":        "up_1",
+			"part_url":  srv.URL + "/part/{n}",
+			"part_size": 5,
+			"parts":     3,
+			"state_url": srv.URL + "/state",
+		}})
+	})
+	mux.HandleFunc("/part/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Errorf("part method = %s", r.Method)
+		}
+		blob, _ := io.ReadAll(r.Body)
+		if len(blob) == 0 {
+			t.Errorf("empty part %s", r.URL.Path)
+		}
+		parts++
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/state", func(w http.ResponseWriter, r *http.Request) {
+		stateCalls++
+		if stateCalls < 2 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"state": "processing"}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"code": "code123"}})
+	})
+	mux.HandleFunc("/files/code123", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"watch_url": "https://byse.sx/watch/code123",
+			"embed_url": "https://byse.sx/embed/code123",
+			"images":    map[string]any{"thumb": "https://byse.sx/t/code123.jpg"},
+		}})
+	})
+
+	mirror, err := UploadTo(context.Background(), "byse", HostConfig{
+		API: srv.URL, Key: "byse-key",
+	}, tempFile(t), "a clip")
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if mirror.RemoteID != "code123" || mirror.Embed != "https://byse.sx/embed/code123" {
+		t.Fatalf("mirror = %+v", mirror)
+	}
+	if mirror.Thumb != "https://byse.sx/t/code123.jpg" {
+		t.Fatalf("thumb = %q", mirror.Thumb)
+	}
+	if parts != 3 || stateCalls < 2 {
+		t.Fatalf("parts %d state calls %d", parts, stateCalls)
+	}
+}

@@ -32,6 +32,8 @@ func UploadTo(ctx context.Context, host string, cfg HostConfig, path, title stri
 		return uploadStreamtape(ctx, cfg, path)
 	case "hoster3", "gofile":
 		return uploadGofile(ctx, cfg, path)
+	case "byse", "byse_backup":
+		return uploadByse(ctx, cfg, path, title)
 	}
 	if cfg.API != "" {
 		return uploadDood(ctx, cfg, path)
@@ -276,6 +278,191 @@ func uploadGofile(ctx context.Context, cfg HostConfig, path string) (Uploaded, e
 	}, nil
 }
 
+// byseAPI is the hoster's REST base; the account key travels as a bearer.
+const byseAPI = "https://api.byse.sx/v2"
+
+type byseAnswer struct {
+	Data   map[string]any `json:"data"`
+	State  string         `json:"state"`
+	Code   string         `json:"code"`
+	Error  string         `json:"error"`
+	Detail map[string]any `json:"detail"`
+}
+
+// callByse sends one JSON request and unwraps the {"data": ...} envelope.
+func callByse(ctx context.Context, cfg HostConfig, method, target string, body any) (map[string]any, error) {
+	api := strings.TrimRight(orString(cfg.API, byseAPI), "/")
+	if !strings.HasPrefix(target, "http") {
+		target = api + target
+	}
+	var reader io.Reader
+	if body != nil {
+		blob, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reader = bytes.NewReader(blob)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Key)
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := uploadHTTP().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("byse %s %s: HTTP %d: %s", method, target, resp.StatusCode, excerpt(payload))
+	}
+	if len(bytes.TrimSpace(payload)) == 0 {
+		return map[string]any{}, nil
+	}
+	var answer byseAnswer
+	if err := json.Unmarshal(payload, &answer); err != nil {
+		return nil, err
+	}
+	if answer.Data != nil {
+		return answer.Data, nil
+	}
+	return map[string]any{"state": answer.State, "code": answer.Code, "error": answer.Error}, nil
+}
+
+// uploadByse sends the file in the parts Byse sizes itself, then waits for the
+// code its state endpoint reports.
+func uploadByse(ctx context.Context, cfg HostConfig, path, title string) (Uploaded, error) {
+	if cfg.Key == "" {
+		return Uploaded{}, fmt.Errorf("byse: missing api key")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return Uploaded{}, err
+	}
+	started, err := callByse(ctx, cfg, http.MethodPost, "/uploads", map[string]any{
+		"file_name":  filepath.Base(path),
+		"size_bytes": info.Size(),
+		"title":      orString(strings.TrimSpace(title), filepath.Base(path)),
+		"folder_id":  0,
+	})
+	if err != nil {
+		return Uploaded{}, err
+	}
+	partURL := fmt.Sprint(started["part_url"])
+	partSize := int64(asFloat(started["part_size"]))
+	parts := int(asFloat(started["parts"]))
+	stateURL := fmt.Sprint(started["state_url"])
+	if partURL == "" || partSize <= 0 || parts <= 0 {
+		return Uploaded{}, fmt.Errorf("byse: upload start answered without part details")
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return Uploaded{}, err
+	}
+	defer file.Close()
+	chunk := make([]byte, partSize)
+	for number := 0; number < parts; number++ {
+		read, err := io.ReadFull(file, chunk)
+		if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+			return Uploaded{}, err
+		}
+		if read == 0 {
+			break
+		}
+		target := strings.ReplaceAll(partURL, "{n}", fmt.Sprint(number))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, bytes.NewReader(chunk[:read]))
+		if err != nil {
+			return Uploaded{}, err
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, err := uploadHTTP().Do(req)
+		if err != nil {
+			return Uploaded{}, fmt.Errorf("byse part %d: %w", number, err)
+		}
+		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return Uploaded{}, fmt.Errorf("byse part %d: HTTP %d: %s", number, resp.StatusCode, excerpt(payload))
+		}
+		if err == io.EOF {
+			break
+		}
+	}
+
+	code := ""
+	for attempt := 0; stateURL != "" && stateURL != "<nil>" && attempt < 100; attempt++ {
+		state, err := callByse(ctx, cfg, http.MethodGet, stateURL, nil)
+		if err != nil {
+			break
+		}
+		if fmt.Sprint(state["state"]) == "failed" {
+			return Uploaded{}, fmt.Errorf("byse: upload state failed: %v", state["error"])
+		}
+		if value := orString(fmt.Sprint(state["code"]), fmt.Sprint(state["file_code"])); value != "" && value != "<nil>" {
+			code = value
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return Uploaded{}, ctx.Err()
+		case <-time.After(3 * time.Second):
+		}
+	}
+	if code == "" {
+		return Uploaded{}, fmt.Errorf("byse: upload finished without a file code")
+	}
+	data, err := callByse(ctx, cfg, http.MethodGet, "/files/"+code, nil)
+	if err != nil {
+		data = map[string]any{}
+	}
+	watch, embed := fmt.Sprint(data["watch_url"]), fmt.Sprint(data["embed_url"])
+	thumb := ""
+	if images, ok := data["images"].(map[string]any); ok {
+		thumb = fmt.Sprint(images["thumb"])
+	}
+	if watch == "<nil>" {
+		watch = ""
+	}
+	if embed == "<nil>" {
+		embed = ""
+	}
+	if thumb == "<nil>" {
+		thumb = ""
+	}
+	domain := strings.TrimRight(orString(cfg.Domain, "https://byse.sx"), "/")
+	if !strings.HasPrefix(watch, "http") {
+		watch = domain + "/watch/" + code
+	}
+	if !strings.HasPrefix(embed, "http") {
+		embed = domain + "/embed/" + code
+	}
+	return Uploaded{RemoteID: code, URL: watch, Embed: embed, Page: watch, Thumb: thumb}, nil
+}
+
+// asFloat reads a JSON number that arrived as any of the numeric shapes.
+func asFloat(value any) float64 {
+	switch typed := value.(type) {
+	case float64:
+		return typed
+	case int64:
+		return float64(typed)
+	case string:
+		var out float64
+		_, _ = fmt.Sscan(typed, &out)
+		return out
+	}
+	return 0
+}
+
 // excerpt keeps an error readable: hosters answer a 404 with a whole ad page.
 func excerpt(body []byte) string {
 	text := strings.Join(strings.Fields(string(body)), " ")
@@ -283,4 +470,14 @@ func excerpt(body []byte) string {
 		text = text[:160] + "..."
 	}
 	return text
+}
+
+// orString returns the first value that is not blank.
+func orString(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }

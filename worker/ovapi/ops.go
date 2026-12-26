@@ -384,12 +384,14 @@ func (o *Ops) UploadConfig() (map[string]map[string]string, error) {
 
 // uploadHosts are the hosters a Go node can actually post to; a host it cannot
 // speak to is left out rather than handed out as a guaranteed failure.
-var uploadHosts = []string{"doodstream", "streamtape", "hoster3", "gofile"}
+var uploadHosts = []string{"doodstream", "streamtape", "byse", "byse_backup", "hoster3", "gofile"}
 
 // hostDefaults fill in the endpoints the settings table leaves out.
 var hostDefaults = map[string]map[string]string{
-	"doodstream": {"api": "https://doodstream.com/api", "domain": "https://doodstream.com"},
-	"streamtape": {"api": "https://api.streamtape.com", "domain": "https://streamtape.com"},
+	"doodstream":  {"api": "https://doodstream.com/api", "domain": "https://doodstream.com"},
+	"streamtape":  {"api": "https://api.streamtape.com", "domain": "https://streamtape.com"},
+	"byse":        {"api": "https://api.byse.sx/v2", "domain": "https://byse.sx"},
+	"byse_backup": {"api": "https://api.byse.sx/v2", "domain": "https://byse.sx"},
 }
 
 // decodeSetting unwraps the JSON encoding the control plane stores values in, so
