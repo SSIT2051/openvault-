@@ -468,10 +468,13 @@ class Db:
         # thousand import rows hold every slot while the others never started.
         sql = (
             "INSERT INTO jobs(kind, media_id, payload, created_at, updated_at) "
-            "SELECT 'download', m.id, '{}', ?, ? FROM ("
+            "SELECT 'download', m.id, "
+            "CASE WHEN COALESCE(json_extract(si.config, '$.local_only'), 0) = 1 "
+            "THEN '{\"local_only\": 1}' ELSE '{}' END, ?, ? FROM ("
             "  SELECT id, status, site_id, ROW_NUMBER() OVER ("
             "    PARTITION BY COALESCE(site_id, -1) ORDER BY id) AS place FROM media"
-            ") m WHERE m.status = 'pending' AND NOT EXISTS ("
+            ") m LEFT JOIN sites si ON si.id = m.site_id "
+            "WHERE m.status = 'pending' AND NOT EXISTS ("
             "  SELECT 1 FROM jobs j WHERE j.media_id = m.id AND j.kind = 'download' "
             "  AND j.status IN ('queued', 'running')) "
             "AND (SELECT COUNT(*) FROM jobs r WHERE r.kind = 'download' AND r.status = 'queued' "
@@ -603,14 +606,29 @@ class Db:
     def job(self, job_id: int) -> dict[str, Any] | None:
         return self.one("SELECT * FROM jobs WHERE id = ?", (job_id,))
 
-    def claim_job(self, kind: str, node: str, lease_id: str | None = None) -> dict[str, Any] | None:
+    def claim_job(
+        self,
+        kind: str,
+        node: str,
+        lease_id: str | None = None,
+        *,
+        local_only: bool = False,
+    ) -> dict[str, Any] | None:
+        """Take the oldest queued job of ``kind``.
+
+        ``local_only`` marks the caller as a local worker, the only one with the
+        browser-grade TLS fingerprint a Cloudflare-protected site needs. A node
+        claiming without it is handed nothing that is pinned to the sandbox,
+        because those jobs would only fail there with the site's 403.
+        """
         lease = lease_id or uuid.uuid4().hex
         now = utcnow()
+        pinned = "" if local_only else "AND COALESCE(json_extract(payload, '$.local_only'), 0) = 0 "
         row = self.one(
             "UPDATE jobs SET status = 'running', node = ?, lease_id = ?, heartbeat_at = ?, "
             "attempts = attempts + 1, updated_at = ?, error = '' "
             "WHERE id = (SELECT id FROM jobs WHERE kind = ? AND status = 'queued' "
-            "AND (run_after = '' OR run_after <= ?) ORDER BY id LIMIT 1) "
+            "AND (run_after = '' OR run_after <= ?) " + pinned + "ORDER BY id LIMIT 1) "
             "RETURNING *",
             (node, lease, now, now, kind, now),
         )

@@ -79,6 +79,12 @@ class AppState:
         self.maintenance.stop()
 
 
+def _is_local_node(settings, node: str) -> bool:
+    """Whether this claim comes from the worker that shares the control plane."""
+    local = {NODE_LOCAL, settings.str("node_name").strip().lower()} - {""}
+    return node.strip().lower() in local
+
+
 def create_app(state: AppState | None = None) -> FastAPI:
     state = state or AppState()
     @contextlib.asynccontextmanager
@@ -676,7 +682,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         node = str(payload.get("node") or "remote")
         kind = str(payload.get("kind") or "download")
         state.db.touch_node(node, "worker", {"kind": kind})
-        job = state.db.claim_job(kind, node)
+        job = state.db.claim_job(kind, node, local_only=_is_local_node(state.settings, node))
         if not job:
             return {"job": None}
         media = state.db.media(int(job["media_id"])) if job.get("media_id") else None

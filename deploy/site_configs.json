@@ -95,12 +95,13 @@
       "pages": 1,
       "list_urls": [
         "https://www.pornhub.com/"
-      ]
+      ],
+      "local_only": true
     },
     "depth": 1,
     "enabled": true,
     "max_pages": 5,
-    "note": "pornhub: every /video listing redirects to / from this address, so only the homepage strip is crawled; yt-dlp resolves the viewkeys at 1080p without cookies",
+    "note": "pornhub: every /video listing redirects to / from this address, so only the homepage strip is crawled; the site 403s any TLS fingerprint but a browser's, so the rows are pinned to the sandbox worker (local_only)",
     "url": "https://www.pornhub.com/"
   }
 ]
