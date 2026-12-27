@@ -321,3 +321,52 @@ def test_hls_playlist_duration_reads_the_best_rendition():
     assert hls_playlist_duration("https://cdn.example.com/v/master.m3u8", http, {}) == 20.0
     assert "https://cdn.example.com/v/high/index.m3u8" in http.calls
     assert hls_playlist_duration("https://cdn.example.com/v/movie.mp4", http, {}) == 0.0
+
+
+def test_a_transport_stream_is_remuxed_into_an_mp4_box(state, tmp_path):
+    """Doodstream answers "not a video file" to a bare .ts, and a browser
+    cannot play Matroska, so the file is copied into MP4 before it leaves."""
+    import subprocess
+
+    from onionvault.download import DownloadResult, Downloader
+    from onionvault.tools import which
+
+    if not which("ffmpeg"):
+        pytest.skip("ffmpeg missing")
+    source = tmp_path / "clip.ts"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(_clip(tmp_path)), "-c", "copy", "-f", "mpegts", str(source)],
+        check=True,
+        capture_output=True,
+    )
+    downloader = Downloader(state.db, state.settings, tmp_path)
+    result = DownloadResult(path=source, size=source.stat().st_size, method="direct")
+
+    out = downloader._normalize(result)
+
+    assert out.path.suffix == ".mp4"
+    assert out.path.exists() and out.path.stat().st_size > 0
+    assert not source.exists()
+    assert out.method == "direct+mp4"
+
+
+def test_an_mp4_is_left_exactly_as_it_is(state, tmp_path):
+    from onionvault.download import DownloadResult, Downloader
+
+    source = _clip(tmp_path)
+    before = source.stat().st_size
+    downloader = Downloader(state.db, state.settings, tmp_path)
+
+    out = downloader._normalize(DownloadResult(path=source, size=before, method="direct"))
+
+    assert out.path == source
+    assert out.path.stat().st_size == before
+    assert out.method == "direct"
+
+
+def _clip(tmp_path):
+    from .helpers import MP4_BYTES
+
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(MP4_BYTES)
+    return path

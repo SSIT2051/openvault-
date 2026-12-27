@@ -34,6 +34,7 @@
   let hls = null;
   let activeItem = null;
   let activeSource = null;
+  let videoErrorHandler = null;
 
   // ------------------------------------------------------------ formatting
 
@@ -503,19 +504,17 @@
     // pop-ups and redirects that come with it, never loads.
     if (source.play) {
       const video = el('player-video');
+      if (videoErrorHandler) video.removeEventListener('error', videoErrorHandler);
+      videoErrorHandler = () => {
+        if (activeSource !== source || !source.embed) return;
+        const frame = el('player-frame');
+        frame.src = source.embed;
+        frame.hidden = false;
+        video.hidden = true;
+      };
+      video.addEventListener('error', videoErrorHandler, { once: true });
       video.src = source.play;
       video.play().catch(() => {});
-      video.addEventListener(
-        'error',
-        () => {
-          if (activeSource !== source || !source.embed) return;
-          const frame = el('player-frame');
-          frame.src = source.embed;
-          frame.hidden = false;
-          video.hidden = true;
-        },
-        { once: true }
-      );
       return;
     }
     if (source.stream && source.type === 'hls') {

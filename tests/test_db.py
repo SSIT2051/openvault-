@@ -278,8 +278,6 @@ def test_waiting_for_space_does_not_spend_attempts(tmp_path):
 
 
 def test_the_queue_serves_a_live_site_before_the_imported_backlog(tmp_path):
-    from onionvault.db import Db
-
     db = Db(tmp_path / "queue.db")
     site = db.add_site("https://live.example/", adapter="html-list", depth=1, max_pages=5)
     legacy = db.add_media("https://legacy.example/v/1", title="Old import")
@@ -292,8 +290,6 @@ def test_the_queue_serves_a_live_site_before_the_imported_backlog(tmp_path):
 
 
 def test_the_queue_takes_one_row_from_each_site_in_turn(tmp_path):
-    from onionvault.db import Db
-
     db = Db(tmp_path / "queue3.db")
     first = db.add_site("https://a.example/", adapter="html-list", depth=1, max_pages=5)
     second = db.add_site("https://b.example/", adapter="html-list", depth=1, max_pages=5)
@@ -314,8 +310,6 @@ def test_the_queue_takes_one_row_from_each_site_in_turn(tmp_path):
 
 
 def test_a_retired_import_is_not_queued_twice(tmp_path):
-    from onionvault.db import Db
-
     db = Db(tmp_path / "queue2.db")
     db.add_site("https://live.example/", adapter="html-list", depth=1, max_pages=5)
     legacy = db.add_media("https://legacy.example/v/1", title="Old import")
@@ -330,8 +324,6 @@ def test_a_retired_import_is_not_queued_twice(tmp_path):
 
 
 def test_a_remote_node_is_not_handed_a_pinned_job(tmp_path):
-    from onionvault.db import Db
-
     db = Db(tmp_path / "pinned.db")
     site = db.add_site("https://hard.example/", adapter="html-list", depth=1, max_pages=5)
     db.execute("UPDATE sites SET config = ? WHERE id = ?", ('{"local_only": true}', site))
@@ -385,3 +377,16 @@ def test_a_slow_site_cannot_take_every_download_slot(state):
     )
     assert slow_running == 1
     assert len(claimed) >= 4
+
+
+def test_a_visitor_twin_must_already_be_published(state):
+    pending = state.db.add_media("https://site/v/pending", title="Pending Twin")
+    state.db.update_media(pending, size=10_000_000, duration=300)
+    state.db.set_status(pending, "downloaded")
+
+    assert state.db.find_content_duplicate(0, 300, 10_000_000)["id"] == pending
+    assert state.db.find_content_duplicate(0, 300, 10_000_000, published_only=True) is None
+
+    state.db.set_host(pending, "streamtape", remote_id="st-pending")
+    state.db.set_status(pending, "uploaded")
+    assert state.db.find_content_duplicate(0, 300, 10_000_000, published_only=True)["id"] == pending

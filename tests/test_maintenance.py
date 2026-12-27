@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from onionvault import hosts
 from onionvault.maintenance import Maintenance
 
 from .helpers import MP4_BYTES, MockHTTP, hoster_settings, install_site
@@ -253,35 +254,123 @@ def test_same_file_under_two_rows_folds_and_deletes_the_extra_copies(wired, mock
     assert deletes
 
 
-def test_a_copy_the_hoster_lost_is_dropped_and_rebuilt(wired):
+def test_a_copy_the_hoster_lost_is_marked_lost_when_nothing_can_rebuild_it(wired):
     media_id = wired.db.add_media("https://site/v/11", title="Gone Clip")
-    wired.db.execute("UPDATE media SET size = 4096 WHERE id = ?", (media_id,))
-    wired.db.execute(
-        "INSERT INTO media_hosts (media_id, host, remote_id, url, status, updated_at) "
-        "VALUES (?, 'byse', 'bysegone', 'https://byse.example/d/bysegone', 'uploaded', '2026-01-01T00:00:00+00:00')",
-        (media_id,),
-    )
+    # no page left to re-download and no other mirror: nothing can rebuild it
+    wired.db.execute("UPDATE media SET size = 4096, page_url = '' WHERE id = ?", (media_id,))
+    _host_row(wired, media_id, "byse", "bysegone")
     wired.settings.set("mirror_audit_per_pass", 4)
-    dead = wired.settings.str("byse_api")
-    original = dead
 
-    import onionvault.hosts as hosts_mod
+    broken = _with_dead_byse(wired)
 
-    real_clients = hosts_mod.clients
+    assert broken == 1
+    row = wired.db.hosts_for(media_id)["byse"]
+    assert row["status"] == "lost"
+    assert row["remote_id"] == ""
+    # nothing can rebuild it, so no upload job is queued to fail three times
+    assert not wired.db.query("SELECT * FROM jobs WHERE kind = 'upload' AND media_id = ?", (media_id,))
 
-    def stub_clients(settings):
-        clients = real_clients(settings)
-        clients["byse"].copy_alive = lambda remote_id: False  # type: ignore[assignment]
-        return clients
 
-    hosts_mod.clients = stub_clients
-    try:
-        broken = wired.maintenance.audit_mirrors()
-    finally:
-        hosts_mod.clients = real_clients
+def test_a_lost_copy_with_another_mirror_is_dropped_and_queued(wired):
+    media_id = wired.db.add_media("https://site/v/12", title="Still Alive Clip")
+    wired.db.execute("UPDATE media SET size = 4096 WHERE id = ?", (media_id,))
+    _host_row(wired, media_id, "streamtape", "st-alive")
+    _host_row(wired, media_id, "byse", "bysegone")
+    wired.settings.set("mirror_audit_per_pass", 4)
+
+    broken = _with_dead_byse(wired)
 
     assert broken == 1
     assert "byse" not in wired.db.hosts_for(media_id)
     queued = wired.db.query("SELECT * FROM jobs WHERE kind = 'upload' AND media_id = ?", (media_id,))
-    assert queued, "the lost mirror is queued for a rebuild"
-    assert original == wired.settings.str("byse_api")
+    assert queued, "a rebuildable mirror is queued again"
+
+
+def test_the_audit_walks_every_mirror_of_a_row(wired):
+    """A budget cut between the two mirrors must not skip the second one."""
+    media_id = wired.db.add_media("https://site/v/13", title="Two Mirrors")
+    wired.db.execute("UPDATE media SET size = 4096 WHERE id = ?", (media_id,))
+    _host_row(wired, media_id, "streamtape", "st-13")
+    _host_row(wired, media_id, "byse", "byse-13")
+    wired.settings.set_many({"mirror_audit_per_pass": 1, "mirror_audit_cursor": 0, "mirror_audit_cursor_host": ""})
+
+    probed = []
+    real_clients = hosts.clients
+
+    def stub(settings):
+        clients = real_clients(settings)
+        for host in ("streamtape", "byse"):
+            clients[host].copy_alive = lambda remote_id, host=host: probed.append((host, remote_id)) or True
+        return clients
+
+    hosts.clients = stub
+    try:
+        wired.maintenance.audit_mirrors()
+        wired.maintenance.audit_mirrors()
+    finally:
+        hosts.clients = real_clients
+
+    assert [host for host, _ in probed] == ["byse", "streamtape"]
+
+
+def test_folding_keeps_the_mirror_only_the_duplicate_has(wired):
+    keep = wired.db.add_media("https://site/v/14", title="One Copy Each")
+    drop = wired.db.add_media("https://mirror/v/14", title="One Copy Each")
+    wired.db.execute("UPDATE media SET size = 4096, status = 'purged' WHERE id IN (?, ?)", (keep, drop))
+    _host_row(wired, keep, "doodstream", "d-keep")
+    _host_row(wired, drop, "streamtape", "st-drop")
+
+    assert wired.maintenance.dedupe_library() == 1
+
+    kept = wired.db.hosts_for(keep)
+    assert set(kept) == {"doodstream", "streamtape"}
+    assert kept["streamtape"]["remote_id"] == "st-drop"
+    assert wired.db.hosts_for(drop) == {}
+
+
+def test_folding_keeps_the_row_when_the_hoster_refuses_the_delete(wired):
+    keep = wired.db.add_media("https://site/v/15", title="Stubborn Copy")
+    drop = wired.db.add_media("https://mirror/v/15", title="Stubborn Copy")
+    wired.db.execute("UPDATE media SET size = 4096, status = 'purged' WHERE id IN (?, ?)", (keep, drop))
+    _host_row(wired, keep, "streamtape", "st-keep")
+    _host_row(wired, drop, "streamtape", "st-stubborn")
+
+    real_clients = hosts.clients
+
+    def stub(settings):
+        clients = real_clients(settings)
+        clients["streamtape"].delete = lambda remote_id: False
+        return clients
+
+    hosts.clients = stub
+    try:
+        assert wired.maintenance.dedupe_library() == 1
+    finally:
+        hosts.clients = real_clients
+
+    # the copy is still on the hoster, so the row stays and a later pass retries
+    assert wired.db.hosts_for(drop)["streamtape"]["remote_id"] == "st-stubborn"
+    assert "streamtape" in (wired.db.media(drop)["error"] or "")
+
+
+def _host_row(state, media_id: int, host: str, remote_id: str) -> None:
+    state.db.execute(
+        "INSERT INTO media_hosts (media_id, host, remote_id, url, status, updated_at) "
+        "VALUES (?, ?, ?, ?, 'uploaded', '2026-01-01T00:00:00+00:00')",
+        (media_id, host, remote_id, f"https://{host}.example/e/{remote_id}"),
+    )
+
+
+def _with_dead_byse(state) -> int:
+    real_clients = hosts.clients
+
+    def stub(settings):
+        clients = real_clients(settings)
+        clients["byse"].copy_alive = lambda remote_id: False
+        return clients
+
+    hosts.clients = stub
+    try:
+        return state.maintenance.audit_mirrors()
+    finally:
+        hosts.clients = real_clients

@@ -136,6 +136,8 @@ DEFAULTS: dict[str, Any] = {
     "duplicate_fold_limit": 10,
     "mirror_audit_per_pass": 4,
     "mirror_audit_cursor": 0,
+    "mirror_audit_cursor_host": "",
+    "jobs_keep": 400,
     # cloud mirrors
     "supabase_url": "",
     "supabase_key": "",

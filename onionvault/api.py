@@ -50,6 +50,15 @@ PUBLIC_UPLOAD_HOSTS = ("streamtape", "doodstream")
 PLAY_LINK_TTL = 45 * 60
 _play_links: dict[tuple[str, str], tuple[float, str]] = {}
 _play_lock = threading.Lock()
+# One proxied view is a whole video file pulled through this box, so the count
+# is capped: past it the player falls back to the hoster's own page.
+MAX_PLAY_STREAMS = 8
+_play_slots = threading.BoundedSemaphore(MAX_PLAY_STREAMS)
+
+
+def _forget_play_link(host: str, remote_id: str) -> None:
+    with _play_lock:
+        _play_links.pop((host, remote_id), None)
 
 
 def _play_direct_link(state: AppState, host: str, media: dict[str, Any], row: dict[str, Any]) -> str:
@@ -80,6 +89,9 @@ def _play_direct_link(state: AppState, host: str, media: dict[str, Any], row: di
     if link:
         with _play_lock:
             _play_links[key] = (now + PLAY_LINK_TTL, link)
+            if len(_play_links) > 4096:
+                for stale in [k for k, v in _play_links.items() if v[0] <= now]:
+                    _play_links.pop(stale, None)
     return link
 ALLOWED_UPLOAD_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".ts"}
 CORS_HEADERS = {"access-control-allow-origin": "*"}
@@ -344,6 +356,9 @@ def create_app(state: AppState | None = None) -> FastAPI:
                 raise HTTPException(status_code=429, detail="upload limit reached, try again later")
             hits.append(now)
             state.upload_hits[client] = hits
+            if len(state.upload_hits) > 4096:
+                for ip in [k for k, v in state.upload_hits.items() if not v or now - v[-1] > 3600]:
+                    state.upload_hits.pop(ip, None)
 
         suffix = Path(file.filename or "").suffix.lower() or ".mp4"
         if suffix not in ALLOWED_UPLOAD_SUFFIXES:
@@ -383,7 +398,10 @@ def create_app(state: AppState | None = None) -> FastAPI:
             staged.unlink(missing_ok=True)
             raise HTTPException(status_code=415, detail="that file is not playable video")
 
-        twin = state.db.find_content_duplicate(0, seconds, size) if seconds else None
+        # Only a row that already plays somewhere can answer "you have this one".
+        twin = (
+            state.db.find_content_duplicate(0, seconds, size, published_only=True) if seconds else None
+        )
         if twin:
             staged.unlink(missing_ok=True)
             row = state.db.public_item(int(twin))
@@ -513,15 +531,39 @@ def create_app(state: AppState | None = None) -> FastAPI:
             raise HTTPException(status_code=409, detail="no direct link")
 
         wanted = request.headers.get("range") or ""
-        upstream = requests.get(
-            target,
-            headers={"Range": wanted} if wanted else {},
-            stream=True,
-            timeout=(10, 90),
-            allow_redirects=True,
-        )
+        held = request.method != "HEAD"
+        if held and not _play_slots.acquire(blocking=False):
+            raise HTTPException(status_code=503, detail="too many streams, try another mirror")
+        released = threading.Event()
+
+        def release() -> None:
+            if held and not released.is_set():
+                released.set()
+                _play_slots.release()
+
+        try:
+            upstream = requests.get(
+                target,
+                headers={"Range": wanted} if wanted else {},
+                stream=True,
+                timeout=(10, 90),
+                allow_redirects=True,
+            )
+        except requests.RequestException as exc:
+            release()
+            raise HTTPException(status_code=502, detail=f"hoster did not answer: {str(exc)[:80]}") from exc
+        if upstream.status_code == 416:
+            # A seek past the end is the browser's business, not a dead mirror.
+            upstream.close()
+            release()
+            return Response(
+                status_code=416, headers={"Content-Range": upstream.headers.get("Content-Range", "")}
+            )
         if upstream.status_code >= 400:
             upstream.close()
+            # The cached link may be the expired thing, not the file.
+            _forget_play_link(host, str((row or {}).get("remote_id") or ""))
+            release()
             raise HTTPException(status_code=502, detail="hoster refused the stream")
         headers = {
             key: upstream.headers[key]
@@ -532,7 +574,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         headers["Accept-Ranges"] = "bytes"
         headers["Cache-Control"] = "private, max-age=0, no-store"
         headers["X-Robots-Tag"] = "noindex"
-        if request.method == "HEAD":
+        if not held:
             upstream.close()
             return Response(status_code=upstream.status_code, headers=headers)
 
@@ -543,6 +585,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
                         yield chunk
             finally:
                 upstream.close()
+                release()
 
         return StreamingResponse(
             chunks(),

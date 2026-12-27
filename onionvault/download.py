@@ -304,6 +304,53 @@ class Downloader:
         mirrors: list[str] | None = None,
         max_bytes: int | None = None,
     ) -> DownloadResult:
+        result = self._download(
+            media, progress=progress, should_stop=should_stop, mirrors=mirrors, max_bytes=max_bytes
+        )
+        return self._normalize(result)
+
+    def _normalize(self, result: DownloadResult) -> DownloadResult:
+        """Put the file in an MP4 box when its container is the problem.
+
+        Doodstream answers "not a video file" to a bare transport stream, and a
+        browser cannot play Matroska either, so a cheap stream copy pays for
+        itself twice. The streams themselves are never re-encoded here.
+        """
+        path = Path(result.path)
+        if path.suffix.lower() not in {".ts", ".mkv", ".flv", ".avi", ".wmv", ".mpg", ".mpeg"}:
+            return result
+        ffmpeg = tools.which("ffmpeg")
+        if not ffmpeg:
+            return result
+        target = path.with_suffix(".mp4")
+        try:
+            proc = subprocess.run(
+                [ffmpeg, "-v", "error", "-y", "-i", str(path), "-c", "copy",
+                 "-movflags", "+faststart", "-f", "mp4", str(target)],
+                capture_output=True,
+                timeout=1800,
+            )
+        except (OSError, subprocess.SubprocessError):
+            target.unlink(missing_ok=True)
+            return result
+        if proc.returncode != 0 or not target.exists() or target.stat().st_size == 0:
+            target.unlink(missing_ok=True)
+            return result
+        path.unlink(missing_ok=True)
+        result.path = target
+        result.size = target.stat().st_size
+        result.method = f"{result.method}+mp4"
+        return result
+
+    def _download(
+        self,
+        media: dict[str, Any],
+        *,
+        progress: ProgressFn | None = None,
+        should_stop: Callable[[], bool] | None = None,
+        mirrors: list[str] | None = None,
+        max_bytes: int | None = None,
+    ) -> DownloadResult:
         media_id = int(media["id"])
         base = self.media_dir / f"{media_id:06d}__{slugify(media.get('title') or '')}"
         max_bytes = max_bytes or self.settings.max_file_bytes()

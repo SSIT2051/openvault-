@@ -481,3 +481,52 @@ def test_the_public_status_hides_queue_failures(state, anon):
     assert "used_bytes" not in str(body)
     assert "total" in body["media"]
     assert set(body["queues"]) == {"download", "upload", "crawl"}
+
+
+def _proxied(state, mock, remote_id: str) -> int:
+    state.settings.set_many(hoster_settings(mock))
+    media_id = state.db.add_media(f"{mock.url}/site/v/{remote_id}", title=f"Clip {remote_id}")
+    state.db.update_media(media_id, size=len(MP4_BYTES), duration=42)
+    state.db.set_host(media_id, "streamtape", remote_id=remote_id, url=f"{mock.url}/e/{remote_id}")
+    state.db.set_status(media_id, "uploaded")
+    return media_id
+
+
+def test_a_seek_past_the_end_stays_a_416(state, anon, mock):
+    media_id = _proxied(state, mock, "st416")
+    mock.route("GET", "/media/restored.mp4", lambda req: (416, b"", {"Content-Range": "bytes */100"}))
+
+    answer = anon.get(f"/api/public/play/{media_id}/2", headers={"Range": "bytes=999999-"})
+
+    assert answer.status_code == 416
+
+
+def test_a_link_the_hoster_retired_is_not_reused(state, anon, mock):
+    from onionvault import api as api_mod
+
+    media_id = _proxied(state, mock, "stdead")
+    mock.route("GET", "/media/restored.mp4", lambda req: (404, b"", {}))
+
+    assert anon.get(f"/api/public/play/{media_id}/2").status_code == 502
+    assert ("streamtape", "stdead") not in api_mod._play_links
+
+    before = len([entry for entry in mock.log if entry["path"].endswith("/st/file/dlticket")])
+    assert anon.get(f"/api/public/play/{media_id}/2").status_code == 502
+    after = len([entry for entry in mock.log if entry["path"].endswith("/st/file/dlticket")])
+    assert after > before, "the second attempt resolves the link again"
+
+
+def test_the_number_of_proxied_streams_is_capped(state, anon, mock):
+    from onionvault import api as api_mod
+
+    media_id = _proxied(state, mock, "stbusy")
+    held = []
+    try:
+        for _ in range(api_mod.MAX_PLAY_STREAMS):
+            assert api_mod._play_slots.acquire(blocking=False)
+            held.append(True)
+        assert anon.get(f"/api/public/play/{media_id}/2").status_code == 503
+    finally:
+        for _ in held:
+            api_mod._play_slots.release()
+    assert anon.get(f"/api/public/play/{media_id}/2").status_code == 200

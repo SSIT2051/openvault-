@@ -115,9 +115,11 @@ function likeTerm(value) {
 }
 __name(likeTerm, "likeTerm");
 async function tursoRowById(env, id) {
+  // The same filter as the list: a folded duplicate keeps its row but loses
+  // every mirror, and an old link to it must not resolve to an empty page.
   const rows = await tursoQuery(
     env,
-    `SELECT ${TURSO_FIELDS} FROM onionvault_media WHERE id = ? LIMIT 1`,
+    `SELECT ${TURSO_FIELDS} FROM onionvault_media WHERE id = ? AND ${TURSO_MEDIA_FILTER} LIMIT 1`,
     [Number(id)]
   );
   return rows[0] || null;
@@ -507,11 +509,18 @@ async function proxyStream(request, env, url) {
     if (value) headers.set(name, value);
   }
   headers.set("Host", new URL(primary).host);
-  const resp = await fetch(primary + url.pathname + url.search, {
-    method: request.method,
-    headers,
-    redirect: "manual"
-  });
+  let resp;
+  try {
+    resp = await fetch(primary + url.pathname + url.search, {
+      method: request.method,
+      headers,
+      redirect: "manual"
+    });
+  } catch (error) {
+    // A sleeping or restarting origin is a mirror problem, not a crash: answer
+    // in JSON so the player can fall back instead of showing an error page.
+    return json({ ok: false, error: `origin unreachable: ${String(error).slice(0, 120)}` }, 503);
+  }
   const out = new Headers(resp.headers);
   out.set("access-control-allow-origin", "*");
   out.set("cross-origin-resource-policy", "cross-origin");

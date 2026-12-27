@@ -99,6 +99,7 @@ class Maintenance:
         self._last_sync = 0.0
         self._last_backup = 0.0
         self._last_dedupe = 0.0
+        self._last_job_prune = 0.0
         self.last_run: dict[str, Any] = {}
 
     # ------------------------------------------------------------- lifecycle
@@ -150,8 +151,16 @@ class Maintenance:
         out["repair"] = self.repair(force=force)
         out["backup"] = self.backup()
         out["sync"] = self.sync(force=force)
+        out["pruned_jobs"] = self.prune_jobs()
         self.db.prune_events(5000)
         return out
+
+    def prune_jobs(self) -> int:
+        """Drop old finished jobs so failures cannot pile up in the queue view."""
+        if time.time() - self._last_job_prune < 3600:
+            return 0
+        self._last_job_prune = time.time()
+        return self.db.prune_jobs(self.settings.int("jobs_keep"))
 
     def cancel_jobs_for_dead_hosts(self) -> int:
         """Drop upload jobs for a hoster that is not a target any more.
@@ -509,41 +518,80 @@ class Maintenance:
         )
         folded = 0
         for pair in pairs:
+            keep_id = int(pair["keep_id"])
             drop_id = int(pair["drop_id"])
-            self._drop_remote_copies(drop_id)
-            self.db.execute("DELETE FROM media_hosts WHERE media_id = ?", (drop_id,))
-            self.db.set_status(drop_id, "duplicate", f"same file as #{int(pair['keep_id'])}")
-            self.db.event(
-                "maintenance",
-                f"Folded #{drop_id} into #{int(pair['keep_id'])}: same file",
-                meta={"drop": drop_id, "keep": int(pair["keep_id"])},
-            )
+            left = self._fold_row(keep_id, drop_id)
             folded += 1
+            if left:
+                self.db.event(
+                    "maintenance",
+                    f"Folded #{drop_id} into #{keep_id}, but {', '.join(left)} kept the copy",
+                    level="warn",
+                    meta={"drop": drop_id, "keep": keep_id, "hosts": left},
+                )
         return folded
 
-    def _drop_remote_copies(self, media_id: int) -> int:
-        """Delete a row's hoster copies, unless another row shares the file."""
-        removed = 0
+    def _fold_row(self, keep_id: int, drop_id: int) -> list[str]:
+        """Hand the duplicate's unique mirrors to the kept row, then delete the rest.
+
+        Keeping the lowest id alone would cost mirrors: the row that goes may be
+        the one holding the only Streamtape copy of the file.
+        """
+        kept = self.db.hosts_for(keep_id) or {}
         clients = hosts.clients(self.settings)
-        for row in self.db.query(
-            "SELECT host, remote_id FROM media_hosts WHERE media_id = ? AND remote_id != ''",
-            (media_id,),
-        ):
-            host = str(row["host"])
-            remote_id = str(row["remote_id"])
-            shared = self.db.one(
-                "SELECT 1 AS hit FROM media_hosts WHERE host = ? AND remote_id = ? AND media_id != ?",
-                (host, remote_id, media_id),
-            )
-            client = clients.get(host)
-            if shared or client is None:
+        leftover: list[str] = []
+        for host, row in (self.db.hosts_for(drop_id) or {}).items():
+            if host not in kept and str(row.get("status") or "") == "uploaded":
+                self.db.set_host(
+                    keep_id,
+                    host,
+                    remote_id=str(row.get("remote_id") or ""),
+                    url=str(row.get("url") or ""),
+                    embed=str(row.get("embed") or ""),
+                    page=str(row.get("page") or ""),
+                    thumb=str(row.get("thumb") or ""),
+                    status=str(row.get("status") or "uploaded"),
+                    error=str(row.get("error") or ""),
+                )
+                self.db.clear_host(drop_id, host)
                 continue
-            try:
-                if client.delete(remote_id):
-                    removed += 1
-            except Exception as exc:
-                self.db.event("purge", f"{host}: delete {remote_id} failed ({str(exc)[:90]})", level="warn")
-        return removed
+            if not self._delete_remote_copy(host, str(row.get("remote_id") or ""), drop_id, clients):
+                leftover.append(host)
+                continue
+            self.db.clear_host(drop_id, host)
+        local = str((self.db.media(drop_id) or {}).get("local_path") or "")
+        if local:
+            Path(local).unlink(missing_ok=True)
+            self.db.update_media(drop_id, local_path="")
+        note = f"same file as #{keep_id}"
+        if leftover:
+            note += f"; copy still on {', '.join(leftover)}"
+        self.db.set_status(drop_id, "duplicate", note)
+        self.db.event(
+            "maintenance",
+            f"Folded #{drop_id} into #{keep_id}: same file",
+            meta={"drop": drop_id, "keep": keep_id},
+        )
+        return leftover
+
+    def _delete_remote_copy(self, host: str, remote_id: str, media_id: int, clients: dict) -> bool:
+        """True when the copy is gone from the hoster, or another row needs it."""
+        if not remote_id:
+            return True
+        shared = self.db.one(
+            "SELECT 1 AS hit FROM media_hosts WHERE host = ? AND remote_id = ? AND media_id != ?",
+            (host, remote_id, media_id),
+        )
+        if shared:
+            return True
+        client = clients.get(host)
+        if client is None:
+            return False
+        try:
+            return bool(client.delete(remote_id))
+        except Exception as exc:
+            self.db.event("purge", f"{host}: delete {remote_id} failed ({str(exc)[:90]})", level="warn")
+            return False
 
     def audit_mirrors(self) -> int:
         """Check a few published copies and retire the ones the hoster lost.
@@ -554,50 +602,89 @@ class Maintenance:
         budget = max(0, self.settings.int("mirror_audit_per_pass"))
         if not budget:
             return 0
-        cursor = self.settings.int("mirror_audit_cursor")
+        where = (
+            "status = 'uploaded' AND remote_id != '' AND host IN ('streamtape', 'byse') "
+            "AND (media_id > ? OR (media_id = ? AND host > ?))"
+        )
+        cursor_id = self.settings.int("mirror_audit_cursor")
+        cursor_host = self.settings.str("mirror_audit_cursor_host")
         rows = self.db.query(
-            "SELECT media_id, host, remote_id FROM media_hosts "
-            "WHERE status = 'uploaded' AND remote_id != '' AND host IN ('streamtape', 'byse') "
-            "AND media_id > ? ORDER BY media_id LIMIT ?",
-            (cursor, budget),
+            f"SELECT media_id, host, remote_id FROM media_hosts WHERE {where} "
+            "ORDER BY media_id, host LIMIT ?",
+            (cursor_id, cursor_id, cursor_host, budget),
         )
         if not rows:
+            # Wrapped around: start again from the first published copy.
             rows = self.db.query(
                 "SELECT media_id, host, remote_id FROM media_hosts "
                 "WHERE status = 'uploaded' AND remote_id != '' AND host IN ('streamtape', 'byse') "
-                "ORDER BY media_id LIMIT ?",
+                "ORDER BY media_id, host LIMIT ?",
                 (budget,),
             )
         if not rows:
             return 0
+        # The cursor is the pair, not the id: a row with two mirrors cut by the
+        # budget would otherwise lose its second mirror for good.
         self.settings.set("mirror_audit_cursor", str(int(rows[-1]["media_id"])))
+        self.settings.set("mirror_audit_cursor_host", str(rows[-1]["host"]))
         clients = hosts.clients(self.settings)
         broken = 0
         for row in rows:
-            client = clients.get(str(row["host"]))
+            media_id = int(row["media_id"])
+            host = str(row["host"])
+            client = clients.get(host)
             if client is None:
                 continue
             try:
                 alive = client.copy_alive(str(row["remote_id"]))
             except Exception:
                 alive = None
-            if alive is False:
-                broken += 1
-                self.db.execute(
-                    "DELETE FROM media_hosts WHERE media_id = ? AND host = ?",
-                    (int(row["media_id"]), str(row["host"])),
+            if alive is not False:
+                continue
+            broken += 1
+            media = self.db.media(media_id) or {}
+            self.db.clear_host(media_id, host)
+            self.db.event(
+                "host",
+                f"#{media_id}: {host} copy is gone, mirror dropped",
+                level="warn",
+                meta={"media_id": media_id, "host": host},
+            )
+            if self.pipeline is None:
+                continue
+            if self._rebuildable(media, clients):
+                self.db.enqueue("upload", media_id, {"host": host, "reason": "repair"})
+            else:
+                # Queueing this would only fail three times: the row has no
+                # local file and no mirror left to copy from.
+                self.db.set_host(
+                    media_id, host, status="lost", error="copy gone, nothing left to rebuild from"
                 )
                 self.db.event(
                     "host",
-                    f"#{int(row['media_id'])}: {row['host']} copy is gone, mirror dropped",
+                    f"#{media_id}: {host} cannot be rebuilt, no source left",
                     level="warn",
-                    meta={"media_id": int(row["media_id"]), "host": str(row["host"])},
+                    meta={"media_id": media_id, "host": host},
                 )
-                if self.pipeline is not None:
-                    self.db.enqueue(
-                        "upload", int(row["media_id"]), {"host": str(row["host"]), "reason": "repair"}
-                    )
         return broken
+
+    def _rebuildable(self, media: dict[str, Any], clients: dict) -> bool:
+        """Whether a copy of this row can be produced again at all.
+
+        Deliberately cheap: resolving real mirror links here would cost a
+        hoster round-trip per broken copy just to decide about a queue entry.
+        """
+        if not media:
+            return False
+        path = str(media.get("local_path") or "")
+        if path and Path(path).exists():
+            return True
+        if str(media.get("page_url") or ""):
+            return True  # the page is still known, so a re-download can replace it
+        for host, row in (self.db.hosts_for(int(media["id"])) or {}).items():
+            if host in clients and str(row.get("remote_id") or ""):
+                return True
+        return False
 
     # --------------------------------------------------------------- storage
 

@@ -396,21 +396,34 @@ class Db:
         )
 
     def find_content_duplicate(
-        self, media_id: int, duration: float, size: int, *, slack: float = 0.6
+        self,
+        media_id: int,
+        duration: float,
+        size: int,
+        *,
+        slack: float = 0.6,
+        published_only: bool = False,
     ) -> dict[str, Any] | None:
         """Another row holding the same film, judged by its runtime and bytes.
 
         Two uploads of one film carry the same duration and the same size even
         when their page URLs or hosters differ, which is what makes a duplicate
-        visible across sites.
+        visible across sites. ``published_only`` asks for a row that already has
+        a copy on a hoster, which is what a visitor's upload can be told.
         """
         if not duration or not size:
             return None
+        mirrored = (
+            "AND EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = media.id AND h.status = 'uploaded') "
+            if published_only
+            else ""
+        )
         return self.one(
             "SELECT id, status, page_url FROM media "
             "WHERE id != ? AND duration > 0 AND size > 0 "
             "AND abs(duration - ?) < ? AND abs(size - ?) <= (size * 0.01) "
             "AND status IN ('uploaded', 'uploading', 'downloaded') "
+            f"{mirrored}"
             "ORDER BY (status = 'uploaded') DESC, id LIMIT 1",
             (media_id, float(duration), slack, int(size)),
         )
