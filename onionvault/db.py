@@ -395,6 +395,26 @@ class Db:
             (utcnow(), int(media_id)),
         )
 
+    def find_content_duplicate(
+        self, media_id: int, duration: float, size: int, *, slack: float = 0.6
+    ) -> dict[str, Any] | None:
+        """Another row holding the same film, judged by its runtime and bytes.
+
+        Two uploads of one film carry the same duration and the same size even
+        when their page URLs or hosters differ, which is what makes a duplicate
+        visible across sites.
+        """
+        if not duration or not size:
+            return None
+        return self.one(
+            "SELECT id, status, page_url FROM media "
+            "WHERE id != ? AND duration > 0 AND size > 0 "
+            "AND abs(duration - ?) < ? AND abs(size - ?) <= (size * 0.01) "
+            "AND status IN ('uploaded', 'uploading', 'downloaded') "
+            "ORDER BY (status = 'uploaded') DESC, id LIMIT 1",
+            (media_id, float(duration), slack, int(size)),
+        )
+
     def set_status(self, media_id: int, status: str, error: str | None = None) -> None:
         if error is None:
             self.update_media(media_id, status=status)

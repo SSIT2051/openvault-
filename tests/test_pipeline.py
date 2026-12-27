@@ -340,3 +340,33 @@ def test_a_file_over_the_dood_limit_skips_only_doodstream(wired, mock):
     assert "limit" in rows["doodstream"]["error"]
     assert rows["streamtape"]["status"] == "uploaded"
     assert wired.db.media(media_id)["status"] in ("uploaded", "purged")
+
+
+def test_a_trailer_is_not_uploaded_as_the_video(wired, mock):
+    """A clip shorter than the floor is a preview, and the hosters stay clean."""
+    wired.settings.set_many({"min_upload_seconds": 120, "min_upload_mb": 0})
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+    drain(wired.pipeline)
+
+    counts = wired.db.media_counts()
+    assert counts.get("uploaded", 0) == 0
+    assert counts.get("invalid", 0) == 2
+    assert wired.db.job_counts()["upload"]["done"] == 0
+    reasons = [row["error"] for row in wired.db.query("SELECT error FROM media WHERE status = 'invalid'")]
+    assert all("preview" in (reason or "") for reason in reasons)
+
+
+def test_the_same_film_on_a_second_site_is_not_uploaded_twice(wired, mock):
+    """Two rows, same runtime and bytes: one uploads, the twin is retired."""
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+    drain(wired.pipeline)
+    stored = wired.db.one("SELECT id, duration, size FROM media WHERE status = 'uploaded' ORDER BY id")
+    assert stored and stored["duration"] and stored["size"]
+
+    twin = wired.db.add_media(f"{mock.url}/site/v/other", title="the same film again")
+    found = wired.db.find_content_duplicate(int(twin), float(stored["duration"]), int(stored["size"]))
+    assert found and int(found["id"]) == int(stored["id"])
+    # A different runtime is a different film, however similar the bytes are.
+    assert wired.db.find_content_duplicate(int(twin), float(stored["duration"]) + 60, int(stored["size"])) is None

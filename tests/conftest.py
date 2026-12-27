@@ -52,8 +52,11 @@ def state(tmp_path) -> AppState:
             "sync_interval_minutes": 0,
             "auto_repair_minutes": 0,
             "maintenance_interval_seconds": 15,
-            # The mock serves a stub MP4; the size floor is exercised on its own.
+            # The mock serves a stub MP4; the size floor is exercised on its own,
+            # and so are the preview and duplicate guards.
             "min_video_kb": 0,
+            "min_upload_seconds": 0,
+            "min_upload_mb": 0,
         }
     )
     ov_state.auth.set_password("secret123")

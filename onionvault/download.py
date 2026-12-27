@@ -23,6 +23,8 @@ from . import tools
 from .config import Settings
 from .db import Db, utcnow
 from . import clearance
+from . import browser as browser_mod
+from . import resolve as stream_resolve
 from . import sniffer
 from .http import session
 from .storage import human
@@ -221,6 +223,16 @@ class StallWatch:
             raise DownloadError(f"stalled at {human(downloaded)} for {self.seconds}s")
 
 
+
+def _fetch_for_resolver(http, url: str, referer: str, settings) -> tuple[int, str, str]:
+    """One hop of the resolver walk, without following redirects by hand."""
+    headers = {"Referer": referer} if referer else {}
+    response = http.get(
+        url, timeout=settings.int("http_timeout"), headers=headers, allow_redirects=False
+    )
+    body = response.text if hasattr(response, "text") else ""
+    return response.status_code, body, response.headers.get("location") or ""
+
 class Downloader:
     def __init__(self, db: Db, settings: Settings, media_dir: str | Path):
         self.db = db
@@ -234,6 +246,13 @@ class Downloader:
         site = self.db.site(int(site_id)) if site_id else None
         return site or {"id": None, "url": media.get("page_url", ""), "adapter": "generic", "config": "{}"}
 
+    @staticmethod
+    def _wants_browser(site: dict[str, Any]) -> bool:
+        try:
+            return bool(json.loads(site.get("config") or "{}").get("browser"))
+        except (json.JSONDecodeError, AttributeError):
+            return False
+
     def resolve(self, media: dict[str, Any]) -> dict[str, Any]:
         site = self._site(media)
         adapter = sites.get(site.get("adapter") or "generic")
@@ -245,6 +264,29 @@ class Downloader:
             raise DownloadError(f"cannot load page: {exc}") from exc
         data = adapter.resolve(ctx, media["page_url"], info)
         data.setdefault("candidates", [])
+        if self._wants_browser(site) and browser_mod._challenged(info.html or ""):
+            # The crawl already passes this site's check in the console browser,
+            # so the download asks the same browser for the page it cannot fetch.
+            rendered = browser_mod.render_dom(media["page_url"])
+            if rendered:
+                info.html = rendered
+        if self.settings.bool("resolver_enabled"):
+            # The adapter names what it can see; this walks the player chain for
+            # pages no extractor understands. Each candidate keeps the referer
+            # its player demands, because a bare request answers "embed
+            # restricted".
+            try:
+                found = stream_resolve.resolve_streams(
+                    info.url or media["page_url"],
+                    info.html,
+                    fetch=lambda url, ref: _fetch_for_resolver(http, url, ref, self.settings),
+                    depth=self.settings.int("resolver_depth"),
+                    limit=6,
+                )
+            except Exception as exc:  # a resolver miss must not lose the adapter's work
+                found = []
+                data["resolver_error"] = str(exc)[:200]
+            data["candidates"] = [*found, *data["candidates"]]
         if not data.get("title"):
             data["title"] = info.title or media.get("title") or ""
         if not data.get("thumb"):
@@ -310,20 +352,28 @@ class Downloader:
 
         referer = resolution.get("referer") or media["page_url"]
         extra = dict(resolution.get("headers") or {})
-        candidates = rank_candidates(
+        # Candidates may carry the referer their player insists on; a bare
+        # request to a player host answers "embed restricted".
+        candidates = stream_resolve.candidates_from(
             [resolution.get("stream_url"), *resolution.get("candidates", [])]
         )
+        for item in candidates:
+            item["referer"] = item["referer"] or referer
+        candidates.sort(key=lambda item: 0 if MASTER_HINT.search(item["url"]) else 1)
         ffmpeg = bool(tools.which("ffmpeg"))
 
         # A master manifest lists every rendition, so it outranks whatever the
         # page's own player offered (jav.guru hands out a 240p rendition of a
         # four-hour film). Sending yt-dlp to the manifest itself keeps the
         # page-level guess from locking the job onto the cheap stream.
-        master = next((url for url in candidates if MASTER_HINT.search(url)), "")
+        master_item = next((item for item in candidates if MASTER_HINT.search(item["url"])), None)
+        master = master_item["url"] if master_item else ""
         if master and ffmpeg:
             stop_check()
             try:
-                result = self._ytdlp(master, base, referer, report, stop_check, max_bytes, extra)
+                result = self._ytdlp(
+                    master, base, master_item["referer"], report, stop_check, max_bytes, extra
+                )
                 self._reject_preview(result, resolution, media)
                 self._check_duration(result, float(resolution.get("duration") or 0))
                 return self._decorate(result, resolution, media)
@@ -339,21 +389,24 @@ class Downloader:
             except DownloadError as exc:
                 errors.append(f"yt-dlp first: {exc}")
 
-        for url in candidates[:3]:
+        for item in candidates[:4]:
+            url = item["url"]
+            ref = item["referer"] or referer
             stop_check()
             if re.search(r"\.m3u8(?:[?#]|$)", url) and not ffmpeg:
                 errors.append(f"hls {url[:60]}: ffmpeg missing, a playlist is not a video")
                 continue
             if re.search(r"\.m3u8(?:[?#]|$)", url) and ffmpeg:
                 try:
-                    result = self._ytdlp(url, base, referer, report, stop_check, max_bytes, extra)
+                    result = self._ytdlp(url, base, ref, report, stop_check, max_bytes, extra)
+                    self._reject_preview(result, resolution, media)
                     self._check_duration(result, float(resolution.get("duration") or 0))
                     return self._decorate(result, resolution, media)
                 except DownloadError as exc:
                     errors.append(f"hls {url}: {exc}")
                     continue
             try:
-                result = self._direct(url, base, referer, report, stop_check, max_bytes, extra)
+                result = self._direct(url, base, ref, report, stop_check, max_bytes, extra)
                 self._reject_preview(result, resolution, media)
                 self._check_duration(result, float(resolution.get("duration") or 0))
                 return self._decorate(result, resolution, media)
@@ -490,7 +543,10 @@ class Downloader:
         # A fixed rendition below 720p is a compromise: let yt-dlp ask the site
         # for the real ladder instead of shipping what the markup happened to hold.
         low = re.compile(r"(?:^|[._/-])(?:180|240|270|360|480|540)\s*p(?:[._/-]|$)", re.IGNORECASE)
-        return any(low.search(url.split("?")[0]) for url in candidates)
+        return any(
+            low.search((item["url"] if isinstance(item, dict) else item).split("?")[0])
+            for item in candidates
+        )
 
     @staticmethod
     def _reject_preview(
@@ -584,6 +640,11 @@ class Downloader:
             opts["format"] = "b"
         if extra_headers:
             opts.setdefault("http_headers", {}).update(extra_headers)
+        # A four-hour film has a 1080p rendition over the cap; letting yt-dlp
+        # filter by size makes it pick the best rendition that still fits
+        # instead of downloading for ten minutes and then failing.
+        if max_bytes:
+            opts["max_filesize"] = int(max_bytes)
         opts["concurrent_fragment_downloads"] = 8
         opts["continuedl"] = True
         opts["retries"] = 10

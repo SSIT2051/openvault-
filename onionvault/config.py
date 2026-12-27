@@ -52,6 +52,14 @@ DEFAULTS: dict[str, Any] = {
     # Browser sniffing is the last resort before a download is called failed.
     # A download whose size is unknown still holds a slot in the budget.
     "download_reserve_mb": 256.0,
+    # Turn a watch page into a direct manifest without a browser where the page
+    # allows it: a plain fetch with the site's own referer is what players check.
+    "resolver_enabled": True,
+    "resolver_depth": 4,
+    # A trailer is a real video file, so size alone never catches one. Anything
+    # shorter than this is a preview of the film, not the film.
+    "min_upload_seconds": 45,
+    "min_upload_mb": 2.0,
     "sniffer_enabled": True,
     "sniffer_wait_ms": 15000,
     "sniffer_timeout_ms": 45000,

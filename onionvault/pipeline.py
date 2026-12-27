@@ -255,6 +255,39 @@ class Pipeline:
                     )
                 if probe.get("duration") and not result.duration:
                     result.duration = probe["duration"]
+                # A trailer passes ffprobe: it is a real video, just not the one
+                # the row is about. Uploading those is what filled the hosters
+                # with thirty-second clips.
+                minutes_floor = self.settings.float("min_upload_seconds")
+                bytes_floor = int(self.settings.float("min_upload_mb") * 1024 ** 2)
+                duration = float(result.duration or 0)
+                if (minutes_floor and duration and duration < minutes_floor) or (
+                    bytes_floor and result.size < bytes_floor
+                ):
+                    Path(result.path).unlink(missing_ok=True)
+                    reason = (
+                        f"a {duration:.0f}s clip is a preview, not the video"
+                        if duration
+                        else f"{human(result.size)} is a preview, not the video"
+                    )
+                    self.db.set_status(media_id, "invalid", reason)
+                    self.db.job_done(job_id)
+                    self.db.event(
+                        "download", f"#{media_id} skipped, {reason}", level="warn",
+                        meta={"media_id": media_id, "seconds": duration, "bytes": result.size},
+                    )
+                    return "invalid"
+                twin = self.db.find_content_duplicate(media_id, duration, int(result.size))
+                if twin:
+                    Path(result.path).unlink(missing_ok=True)
+                    reason = f"already stored as #{twin['id']}"
+                    self.db.set_status(media_id, "duplicate", reason)
+                    self.db.job_done(job_id)
+                    self.db.event(
+                        "download", f"#{media_id} duplicate of #{twin['id']}, not uploaded again",
+                        level="info", meta={"media_id": media_id, "duplicate_of": twin["id"]},
+                    )
+                    return "duplicate"
                 if probe.get("height") and not getattr(result, "height", 0):
                     result.height = probe["height"]
             except DownloadCancelled as exc:

@@ -47,7 +47,7 @@
     "depth": 1,
     "enabled": true,
     "max_pages": 20,
-    "note": "91porn: Cloudflare, so the crawl uses the browser; index.php?page=N. Every link carries a fresh ?c= token, so the token is stripped to dedupe.",
+    "note": "91porn: the only site here behind Cloudflare, so the crawl keeps the browser. Every link carries a fresh ?c= token, so the token is stripped to dedupe.",
     "url": "https://91porn.com/"
   },
   {
@@ -61,21 +61,21 @@
         "https://jav.guru/page/{page}/"
       ],
       "start_page": 2,
-      "browser": true,
+      "browser": false,
       "delay_seconds": 6,
-      "max_active": 1
+      "max_active": 2
     },
     "depth": 1,
     "enabled": true,
     "max_pages": 10,
-    "note": "jav.guru answers a bare request with a 17 byte challenge page, so the listing and item pages are rendered in the local Chromium; the index paginates as /page/N/",
+    "note": "jav.guru: no Cloudflare on the pages; the players hide behind a base64 tab blob and a ?xr= gateway that 302s to the stream host, which the resolver walks with a plain fetch. Stream SB/VO/LU/DD/JK are the servers.",
     "url": "https://jav.guru/"
   },
   {
     "adapter": "html-list",
     "config": {
       "assume_video": true,
-      "browser": true,
+      "browser": false,
       "item_re": "cosplaytele\\.com/[a-z0-9-]+-\\d+/$",
       "pages": 5,
       "list_urls": [
@@ -87,7 +87,7 @@
     "depth": 1,
     "enabled": true,
     "max_pages": 20,
-    "note": "cosplaytele: page one at the root, then /page/N/",
+    "note": "cosplaytele: plain HTML item pages, no challenge; the player iframe needs the site as referer, which the resolver sends.",
     "url": "https://cosplaytele.com/"
   },
   {

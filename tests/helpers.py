@@ -375,7 +375,7 @@ def install_site(mock: MockHTTP, prefix: str = "/site") -> str:
             html = (
                 f"<html><head><title>{title}</title>"
                 f'<meta property="og:image" content="{mock.url}{prefix}/thumb/{number}.jpg">'
-                f'<meta property="og:video:duration" content="42"></head>'
+                f'<meta property="og:video:duration" content="{42 if number == 1 else 43}"></head>'
                 f'<body><video src="{stream}" poster="{mock.url}{prefix}/thumb/{number}.jpg"></video></body></html>'
             )
             return 200, html, {"Content-Type": "text/html"}
