@@ -62,7 +62,8 @@
       ],
       "start_page": 2,
       "browser": true,
-      "delay_seconds": 6
+      "delay_seconds": 6,
+      "max_active": 1
     },
     "depth": 1,
     "enabled": true,

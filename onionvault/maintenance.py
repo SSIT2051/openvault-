@@ -139,6 +139,7 @@ class Maintenance:
         out["purged"] = self.purge_uploads()
         out["trimmed"] = self.db.trim_jobs("download", self.settings.int("max_download_queue"))
         out["stale_hosts"] = self.cancel_jobs_for_dead_hosts()
+        out["attributed"] = self.attribute_sites()
         out["orphans"] = self.clean_orphans()
         out["ghosts"] = self.reap_ghosts()
         out["invalid"] = self.drop_invalid_rows()
@@ -354,6 +355,21 @@ class Maintenance:
             self.db.event("maintenance", f"Recovered {adopted} finished download(s) from disk",
                           meta={"adopted": adopted})
         return adopted
+
+    def attribute_sites(self) -> int:
+        """Give rows imported without a site the site that owns their URL.
+
+        Those rows are what the per-site concurrency cap cannot see, so a host
+        with a broken player kept filling every download slot.
+        """
+        cur = self.db.execute(
+            "UPDATE media SET site_id = ("
+            "  SELECT s.id FROM sites s WHERE media.page_url LIKE rtrim(s.url, '/') || '%'"
+            "  ORDER BY length(s.url) DESC LIMIT 1) "
+            "WHERE site_id IS NULL AND EXISTS ("
+            "  SELECT 1 FROM sites s WHERE media.page_url LIKE rtrim(s.url, '/') || '%')"
+        )
+        return int(cur.rowcount or 0)
 
     def clean_orphans(self) -> int:
         freed = 0

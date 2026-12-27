@@ -95,3 +95,15 @@ def test_catalogue_advertises_the_third_mirror(state):
     item = api_mod._public_item(row, rows, live={"doodstream", "hoster3"})
     assert item["hd4_embed"] == "/api/public/embed/7/5"
     assert item["hd4_type"] == "iframe"
+
+
+def test_rows_imported_without_a_site_get_the_site_that_owns_their_url(state):
+    site = state.db.add_site("https://known.example/", adapter="html-list", depth=1, max_pages=2)
+    loose = state.db.add_media("https://known.example/v/9", site_id=None, title="loose")
+    other = state.db.add_media("https://elsewhere.example/v/9", site_id=None, title="other")
+
+    from onionvault.maintenance import Maintenance
+
+    assert Maintenance(state.db, state.settings, state.storage).attribute_sites() == 1
+    assert state.db.media(loose)["site_id"] == site
+    assert state.db.media(other)["site_id"] is None

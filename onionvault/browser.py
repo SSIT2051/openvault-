@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 
 BINARIES = ("chromium", "chromium-browser", "google-chrome", "chrome", "headless_shell")
 
@@ -49,10 +50,17 @@ CHALLENGE_MARKERS = (
 
 def _challenged(dom: str) -> bool:
     """Whether the page is an anti-bot interstitial rather than the site."""
-    if len(dom) < 3000:
+    if len(dom) < 800:
+        # An empty or truncated body is as useless as an interstitial.
         return True
     lowered = dom[:4000].lower()
     return any(marker in lowered for marker in CHALLENGE_MARKERS)
+
+
+# Chromium refuses a second instance on one profile directory and silently waits
+# for the lock, which is how five download threads sat on jav.guru for hours.
+_RENDER_LOCK = threading.Lock()
+_RENDER_LOCK_WAIT = 30
 
 
 def render_dom(url: str, *, wait_ms: int = 12000, timeout: int = 90) -> str:
@@ -66,9 +74,14 @@ def render_dom(url: str, *, wait_ms: int = 12000, timeout: int = 90) -> str:
     exe = binary()
     if not exe:
         return None
+    if not _RENDER_LOCK.acquire(timeout=_RENDER_LOCK_WAIT):
+        # Another render holds the profile; this fetch goes without a browser
+        # rather than deadlocking the whole download queue behind it.
+        return None
     try:
         from playwright.sync_api import sync_playwright
     except Exception:
+        _RENDER_LOCK.release()
         return None
     try:
         directory = profile_dir()
@@ -97,6 +110,8 @@ def render_dom(url: str, *, wait_ms: int = 12000, timeout: int = 90) -> str:
                 context.close()
     except Exception:
         return None
+    finally:
+        _RENDER_LOCK.release()
 
 
 def dump_dom(url: str, *, wait_ms: int = 12000, timeout: int = 60) -> str:

@@ -358,3 +358,30 @@ def test_expire_long_jobs_frees_a_slot_that_never_finishes(state):
     assert state.db.job(int(job["id"]))["status"] == "failed"
     assert state.db.media(int(job["media_id"]))["status"] == "failed"
     assert "gave up after 120 minutes" in state.db.job(int(job["id"]))["error"]
+
+
+def test_a_slow_site_cannot_take_every_download_slot(state):
+    """jav.guru pages that never resolve used to hold all the slots."""
+    slow = state.db.add_site(
+        "https://slow.example/", adapter="html-list", config={"max_active": 1}, depth=1, max_pages=2
+    )
+    fast = state.db.add_site("https://fast.example/", adapter="html-list", depth=1, max_pages=2)
+    for number in range(1, 4):
+        state.db.add_media(f"https://slow.example/v/{number}", site_id=slow, title=f"s{number}")
+        state.db.add_media(f"https://fast.example/v/{number}", site_id=fast, title=f"f{number}")
+    state.db.queue_downloads(10)
+
+    first = state.db.claim_job("download", "sandbox")
+    assert first is not None
+    claimed = [first]
+    while (job := state.db.claim_job("download", "sandbox")) is not None:
+        claimed.append(job)
+        if len(claimed) > 8:
+            break
+    slow_running = sum(
+        1
+        for job in claimed
+        if (state.db.media(int(job["media_id"]))["site_id"]) == slow
+    )
+    assert slow_running == 1
+    assert len(claimed) >= 4

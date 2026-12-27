@@ -631,11 +631,24 @@ class Db:
         lease = lease_id or uuid.uuid4().hex
         now = utcnow()
         pinned = "" if local_only else "AND COALESCE(json_extract(payload, '$.local_only'), 0) = 0 "
+        # A site whose pages rarely resolve would otherwise take every slot: the
+        # per-site ``max_active`` keeps it to one while the rest of the queue
+        # moves. Zero means no ceiling, which is what every other site wants.
+        cap = (
+            "(SELECT COALESCE(json_extract(s.config, '$.max_active'), 0) "
+            "FROM media m LEFT JOIN sites s ON s.id = m.site_id WHERE m.id = jobs.media_id)"
+        )
+        running_for_site = (
+            "(SELECT COUNT(*) FROM jobs j2 JOIN media m2 ON m2.id = j2.media_id "
+            "WHERE j2.kind = jobs.kind AND j2.status = 'running' "
+            "AND m2.site_id IS (SELECT site_id FROM media WHERE id = jobs.media_id))"
+        )
+        capped = f"AND ({cap} = 0 OR {cap} > {running_for_site}) "
         row = self.one(
             "UPDATE jobs SET status = 'running', node = ?, lease_id = ?, heartbeat_at = ?, "
             "attempts = attempts + 1, updated_at = ?, started_at = ?, error = '' "
             "WHERE id = (SELECT id FROM jobs WHERE kind = ? AND status = 'queued' "
-            "AND (run_after = '' OR run_after <= ?) " + pinned + "ORDER BY id LIMIT 1) "
+            "AND (run_after = '' OR run_after <= ?) " + pinned + capped + "ORDER BY id LIMIT 1) "
             "RETURNING *",
             (node, lease, now, now, now, kind, now),
         )
