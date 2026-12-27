@@ -162,15 +162,17 @@ def test_catalogue_coverage_counts_hosts(tmp_path):
     db = Db(tmp_path / "ov.db")
     only_one = db.add_media("https://example.com/v/1")
     two_hosts = db.add_media("https://example.com/v/2")
-    db.set_host(only_one, "doodstream", remote_id="d1", url="https://dood.example/e/d1", status="uploaded")
-    db.set_host(two_hosts, "doodstream", remote_id="d2", url="https://dood.example/e/d2", status="uploaded")
+    db.set_host(only_one, "byse", remote_id="b1", url="https://byse.example/d/b1", status="uploaded")
+    db.set_host(two_hosts, "byse", remote_id="b2", url="https://byse.example/d/b2", status="uploaded")
     db.set_host(two_hosts, "streamtape", remote_id="s2", url="https://st.example/e/s2", status="uploaded")
     db.set_status(only_one, "uploaded")
     db.set_status(two_hosts, "uploaded")
 
     coverage = db.catalogue_coverage()
     assert coverage["total"] == 2
+    # HD1 is Byse and HD2 Streamtape; a slot nobody holds reads zero.
     assert coverage["hd1"] == 2 and coverage["hd2"] == 1
+    assert coverage["hd3"] == 0 and coverage["hd5"] == 0
     assert coverage["both"] == 1
     assert db.tag_counts(5) == []
 

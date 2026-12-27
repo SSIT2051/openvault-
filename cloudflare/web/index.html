@@ -23,7 +23,7 @@
   {"@context":"https://schema.org","@type":"WebSite","name":"OnionVault","url":"https://onionvault-web.pages.dev/","potentialAction":{"@type":"SearchAction","target":"https://onionvault-web.pages.dev/?q={search_term_string}","query-input":"required name=search_term_string"}}
   </script>
   <link rel="preconnect" href="https://onionvault-api.pns2051gaimer.workers.dev" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=10">
+  <link rel="stylesheet" href="/style.css?v=11">
 </head>
 <body>
   <div class="top-bar">
@@ -215,7 +215,11 @@
       </div>
       <div class="player-stage" id="player-stage">
         <video id="player-video" class="player-video" playsinline preload="metadata" controls controlslist="nodownload" disablepictureinpicture></video>
-        <iframe id="player-frame" class="player-frame" title="Video player" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-presentation" hidden></iframe>
+        <!-- The hoster's own player runs unsandboxed: a sandbox without popups,
+             forms and modals is exactly what makes these embeds answer
+             "The player didn't load", and a blocked popup is the hoster's
+             problem, not ours. -->
+        <iframe id="player-frame" class="player-frame" title="Video player" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen hidden></iframe>
         <div class="player-loading" id="player-loading" hidden><span></span></div>
         <div class="player-mode" id="player-mode">HD 1</div>
         <div class="player-error" id="player-error" hidden></div>
@@ -223,10 +227,7 @@
       <div class="player-meta">
         <div class="player-sources" id="player-sources" role="group" aria-label="Video mirror"></div>
         <div class="player-actions">
-          <label class="player-clean" title="Streams the file directly from this site instead of the hoster's player">
-            <input type="checkbox" id="player-clean" />
-            <span>No ads</span>
-          </label>
+          <button class="btn ghost" type="button" id="player-next">Not playing? Next mirror</button>
           <a class="btn ghost" id="player-open" target="_blank" rel="noopener noreferrer">Open mirror</a>
           <button class="btn ghost" type="button" id="player-copy">Copy link</button>
         </div>
@@ -236,7 +237,7 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=17" defer></script>
+  <script src="/app.js?v=19" defer></script>
   <script src="/analytics.js" defer></script>
 </body>
 </html>

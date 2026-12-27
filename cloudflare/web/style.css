@@ -718,19 +718,6 @@ button { font: inherit; color: inherit; }
 
 .player-actions { display: flex; align-items: center; gap: 8px; }
 
-.player-clean {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 10px;
-  font-size: 13px;
-  color: var(--muted, #9aa4b2);
-  cursor: pointer;
-  user-select: none;
-}
-
-.player-clean input { accent-color: var(--accent, #f0a03c); }
-
 .player-tags { padding: 0 18px 16px; }
 
 /* ---------------------------------------------------------------- states */

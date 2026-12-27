@@ -496,7 +496,40 @@ class Db:
             (int(limit),),
         )
 
-    def queue_downloads(self, limit: int) -> int:
+    def size_estimate(self, media: dict[str, Any]) -> int:
+        """What a row probably weighs, from the sizes the crawl index already holds.
+
+        Fifty thousand imported rows carry no size at all, and a reservation of
+        nothing lets ten of them start at once and fill the disk. The mean of the
+        sizes this site does report is the estimate: honest for a site of
+        full-length films, cheap for a site of shorts.
+        """
+        site_id = media.get("site_id")
+        if site_id:
+            value = self.scalar(
+                "SELECT CAST(AVG(size) AS INTEGER) FROM media WHERE site_id = ? AND size > 0",
+                (int(site_id),),
+                default=0,
+            )
+            if value:
+                return int(value)
+        return int(self.scalar("SELECT CAST(AVG(size) AS INTEGER) FROM media WHERE size > 0", default=0) or 0)
+
+    def wide_download_queued(self, wide_bytes: int) -> bool:
+        """Is a download big enough to own the disk already waiting or running?"""
+        if wide_bytes <= 0:
+            return False
+        return bool(
+            self.scalar(
+                "SELECT 1 FROM jobs j JOIN media m ON m.id = j.media_id "
+                "WHERE j.kind = 'download' AND j.status IN ('queued', 'running') "
+                "AND m.size >= ? LIMIT 1",
+                (int(wide_bytes),),
+                default=0,
+            )
+        )
+
+    def queue_downloads(self, limit: int, wide_bytes: int = 0) -> int:
         """Queue pending rows up to ``limit`` in one statement.
 
         The cap has to live inside the INSERT: reading the queue depth and then
@@ -522,7 +555,7 @@ class Db:
             "SELECT 'download', m.id, "
             "CASE WHEN COALESCE(json_extract(si.config, '$.local_only'), 0) = 1 "
             "THEN '{\"local_only\": 1}' ELSE '{}' END, ?, ? FROM ("
-            "  SELECT id, status, site_id, ROW_NUMBER() OVER ("
+            "  SELECT id, status, site_id, size, ROW_NUMBER() OVER ("
             "    PARTITION BY COALESCE(site_id, -1) ORDER BY id) AS place FROM media"
             ") m LEFT JOIN sites si ON si.id = m.site_id "
             "WHERE m.status = 'pending' AND NOT EXISTS ("
@@ -534,9 +567,24 @@ class Db:
             "AND (" + live + " OR NOT EXISTS ("
             "  SELECT 1 FROM jobs f WHERE f.media_id = m.id AND f.kind = 'download' "
             "  AND f.status = 'failed')) "
-            "ORDER BY " + live + " DESC, m.place, m.id LIMIT ?"
+            # A row big enough to need the disk to itself goes to the head of the
+            # queue, and only one such row is ever queued, so a stream of 20 MB
+            # clips cannot hold every slot while a 15 GB row waits behind them.
+            "AND (? <= 0 OR m.size < ? OR (NOT EXISTS ("
+            "  SELECT 1 FROM jobs wq JOIN media wm ON wm.id = wq.media_id "
+            "  WHERE wq.kind = 'download' AND wq.status IN ('queued','running') "
+            "  AND wm.size >= ?) AND m.id = ("
+            "    SELECT m2.id FROM media m2 WHERE m2.status = 'pending' AND m2.size >= ? "
+            "    ORDER BY m2.size DESC, m2.id LIMIT 1))) "
+            "ORDER BY " + ("(m.size >= ?) DESC, " if wide_bytes > 0 else "") + live + " DESC, m.place, m.id LIMIT ?"
         )
-        cur = self.execute(sql, (now, now, now, limit, limit * 4, limit))
+        args: list[Any] = [
+            now, now, now, limit, limit * 4, wide_bytes, wide_bytes, wide_bytes, wide_bytes
+        ]
+        if wide_bytes > 0:
+            args.append(wide_bytes)
+        args.append(limit)
+        cur = self.execute(sql, tuple(args))
         return int(cur.rowcount or 0)
 
     def orphaned_downloads(self, limit: int) -> list[dict[str, Any]]:
@@ -1170,16 +1218,16 @@ class Db:
         playable = len(rows)
         both = sum(1 for row in rows if int(row["hosts"]) >= 2)
         all_hosts = sum(1 for row in rows if int(row["hosts"]) >= 3)
-        # Three mirrors and three slots: Doodstream, Streamtape, Byse. The
-        # retired UpVid and GoFile copies are not counted as working mirrors.
+        # One number per public slot, in slot order: HD1 Byse, HD2 Streamtape,
+        # HD3 AnonMP4, HD4 UpVid, HD5 Doodstream. Retired hosts are not counted.
         out = {
             "total": playable,
-            "hd1": per_host.get("doodstream", 0),
+            "hd1": per_host.get("byse", 0),
             "hd2": per_host.get("streamtape", 0),
-            "hd3": per_host.get("byse", 0),
-            "hd4": 0,
-            "hd5": 0,
-            "backup": 0,
+            "hd3": per_host.get("anonmp4", 0),
+            "hd4": per_host.get("upvid", 0),
+            "hd5": per_host.get("doodstream", 0),
+            "backup": per_host.get("byse_backup", 0),
             "both": both,
             "all_hosts": all_hosts,
         }

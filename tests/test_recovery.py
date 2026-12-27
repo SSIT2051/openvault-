@@ -120,17 +120,19 @@ def test_audit_clears_down_state_when_the_host_returns(state, mock):
 
 
 def test_pause_and_down_both_block_uploads(state):
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": ""})
-    assert hosts.upload_order(state.settings) == ["doodstream"]
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "", "anonmp4_enabled": "0", "byse_key": ""})
+    # AnonMP4 needs no key, so it is switched off here to leave one host alone.
+    assert hosts.upload_order(state.settings) == []
+    assert hosts.fallback_hosts(state.settings) == ["doodstream"]
 
     hosts.pause_host(state.settings, "doodstream", minutes=5)
-    assert hosts.upload_order(state.settings) == []
+    assert hosts.fallback_hosts(state.settings) == []
     hosts.resume_host(state.settings, "doodstream")
 
     hosts.mark_down(state.settings, "doodstream", "boom")
-    assert hosts.upload_order(state.settings) == []
+    assert hosts.fallback_hosts(state.settings) == []
     hosts.clear_down(state.settings, "doodstream")
-    assert hosts.upload_order(state.settings) == ["doodstream"]
+    assert hosts.fallback_hosts(state.settings) == ["doodstream"]
 
 
 # ------------------------------------------------------------------ third host
@@ -143,7 +145,7 @@ def test_third_host_uploads_with_configured_branding(state, mock):
         {
             "hoster3_name": "VidHide",
             "hoster3_key": "vh-key",
-            "hoster3_api": mock.url + "/uv",
+            "hoster3_api": mock.url + "/hoster3",
             "hoster3_domain": "vidhide.example",
             "hoster3_embed": "{domain}/v/{code}",
         }
@@ -176,9 +178,9 @@ def test_repair_downloads_from_a_live_mirror(state, mock):
     media_id = state.db.add_media("https://mirror.example/dead-page", site_id=site_id, title="lost copy")
     state.db.update_media(media_id, status="uploaded", size=len(MP4_BYTES))
     state.db.set_host(media_id, "streamtape", remote_id="keep1", url="https://streamtape.example/v/keep1")
-    state.db.clear_host(media_id, "doodstream")
+    state.db.clear_host(media_id, "byse")
 
-    job_id = state.db.enqueue("download", media_id, {"host": "doodstream", "reason": "repair"})
+    job_id = state.db.enqueue("download", media_id, {"host": "byse", "reason": "repair"})
     job = state.db.claim_job("download", "sandbox")
     assert job["id"] == job_id
 
@@ -192,8 +194,8 @@ def test_repair_downloads_from_a_live_mirror(state, mock):
             break
         state.pipeline.run_upload_job(upload)
     rows = state.db.hosts_for(media_id)
-    assert rows["doodstream"]["status"] == "uploaded"
-    assert rows["doodstream"]["remote_id"].startswith("dood")
+    assert rows["byse"]["status"] == "uploaded"
+    assert rows["byse"]["embed"].startswith("https://byse.example/e/")
 
 
 def test_mirror_sources_prefers_streamtape(state, mock):
@@ -347,21 +349,21 @@ def test_domain_live_flags_a_reused_domain(monkeypatch):
 def test_catalogue_hides_dead_host_links(state, monkeypatch):
     from onionvault import hosts as host_mod
 
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "", "upvid_key": "k"})
-    state.settings.set_many({"doodstream_domain": "dood.example", "upvid_domain": "dead.example"})
-    monkeypatch.setattr(host_mod, "domain_live", lambda domain, **kw: domain == "dood.example")
+    state.settings.set_many({"byse_key": "k", "streamtape_key": "", "upvid_key": "k", "anonmp4_enabled": "0"})
+    state.settings.set_many({"byse_domain": "byse.example", "upvid_domain": "dead.example"})
+    monkeypatch.setattr(host_mod, "domain_live", lambda domain, **kw: domain == "byse.example")
 
     media = {
         "id": 7, "title": "clip", "page_url": "https://site.example/v/7", "size": 10,
         "duration": 5, "tags": "", "filename": "clip", "created_at": "",
     }
     rows = {
-        "doodstream": {"host": "doodstream", "url": "https://dood.example/e/abc", "status": "uploaded"},
+        "byse": {"host": "byse", "url": "https://byse.example/d/abc", "embed": "https://byse.example/e/abc", "status": "uploaded"},
         "upvid": {"host": "upvid", "url": "https://upvidcdn.example/m/x.mp4", "status": "uploaded"},
     }
     item = api._public_item(media, rows, set(host_mod.playback_hosts(state.settings)))
     assert item["hd1_embed"], "live host still advertised"
-    assert item["hd3_embed"] == "" and item["backup_stream"] == "", "dead host must not be advertised"
+    assert item["hd4_embed"] == "" and item["hd4_open"] == "", "dead host must not be advertised"
 
 
 # ------------------------------------------------------------- cron keepalive
@@ -469,10 +471,10 @@ def test_playback_ok_keeps_hosts_whose_domain_is_unset(state, monkeypatch):
 def test_catalogue_keeps_rows_for_hosts_without_credentials(state, monkeypatch):
     from onionvault import hosts as host_mod
 
-    state.settings.set_many({"doodstream_key": "", "upvid_key": ""})
+    state.settings.set_many({"doodstream_key": "", "upvid_key": "", "anonmp4_enabled": "0"})
     monkeypatch.setattr(
         host_mod, "_DOMAINS",
-        {"dood.watch": (9e9, True), "upvid.pro": (9e9, False)},
+        {"dood.watch": (9e9, True), "upvid.io": (9e9, False)},
     )
     live = set(host_mod.live_hosts(state.settings))
     assert "doodstream" in live, "an unconfigured hoster can still have playing rows"

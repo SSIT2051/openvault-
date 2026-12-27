@@ -84,7 +84,7 @@ def _pipeline(state, clients=None):
 
 
 def _clients(state, **kwargs):
-    return {key: StandingHost(state.settings, key, **kwargs) for key in ("doodstream", "streamtape")}
+    return {key: StandingHost(state.settings, key, **kwargs) for key in ("byse", "streamtape")}
 
 
 def _media_with_file(state, media_id, size=2048):
@@ -136,11 +136,11 @@ def test_an_inconclusive_verification_is_not_a_failure(state):
 
     pipe.queue_uploads(media_id)
     job = state.db.claim_job("upload", "sandbox")
-    clients["doodstream"].reachable = False  # the check cannot see the hoster
+    clients["byse"].reachable = False  # the check cannot see the hoster
     pipe.run_upload_job(job)
 
     rows = state.db.hosts_for(media_id)
-    assert rows["doodstream"]["status"] == "uploaded"
+    assert rows["byse"]["status"] == "uploaded"
     assert path.exists(), "the other hoster has not taken the file yet"
     warnings = state.db.query("SELECT message FROM events WHERE level = 'warn' AND kind = 'upload'")
     assert any("inconclusive" in row["message"] for row in warnings)
@@ -153,8 +153,8 @@ def test_verification_says_missing_and_the_row_stays(state):
             self.files.pop(result.remote_id, None)
             return result
 
-    clients = {"doodstream": Liar(state.settings, "doodstream"), "streamtape": StandingHost(state.settings, "streamtape")}
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    clients = {"byse": Liar(state.settings, "byse"), "streamtape": StandingHost(state.settings, "streamtape")}
+    state.settings.set_many({"byse_key": "k", "streamtape_key": "k"})
     pipe = _pipeline(state, clients)
     media_id = state.db.add_media(page_url="https://site.example/v/2", title="clip")
     path = _media_with_file(state, media_id)
@@ -166,19 +166,19 @@ def test_verification_says_missing_and_the_row_stays(state):
             break
         pipe.run_upload_job(job)
 
-    dood = state.db.hosts_for(media_id)["doodstream"]
-    assert dood["status"] == "failed"
-    assert "read back" in dood["error"]
+    liar = state.db.hosts_for(media_id)["byse"]
+    assert liar["status"] == "failed"
+    assert "read back" in liar["error"]
     assert path.exists()
 
 
 def test_a_dead_hoster_does_not_hold_the_disk_hostage(state):
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    state.settings.set_many({"byse_key": "k", "streamtape_key": "k"})
     clients = _clients(state)
     pipe = _pipeline(state, clients)
     media_id = state.db.add_media(page_url="https://site.example/v/3", title="clip")
     path = _media_with_file(state, media_id)
-    state.db.set_host(media_id, "doodstream", status="uploaded", url="https://d1/e/1")
+    state.db.set_host(media_id, "byse", status="uploaded", url="https://d1/e/1")
     state.db.set_host(media_id, "streamtape", status="deferred", error="down")
     hosts.pause_host(state.settings, "streamtape", minutes=5)
 
@@ -189,10 +189,10 @@ def test_a_dead_hoster_does_not_hold_the_disk_hostage(state):
 
 
 def test_the_repair_pass_brings_the_missing_mirror_back(state):
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k", "upvid_key": "k"})
+    state.settings.set_many({"byse_key": "k", "streamtape_key": "k", "upvid_key": "k"})
     media_id = state.db.add_media(page_url="https://site.example/v/4", title="clip")
     state.db.update_media(media_id, status="uploaded", local_path="")
-    state.db.set_host(media_id, "doodstream", status="uploaded", url="https://d1/e/1")
+    state.db.set_host(media_id, "byse", status="uploaded", url="https://d1/e/1")
     # a copy on another hoster is what makes the row fetchable again
     state.db.set_host(media_id, "byse", status="uploaded", remote_id="b1", url="https://b1/e/1")
 
@@ -219,7 +219,7 @@ def test_reservations_stop_a_second_download_that_cannot_fit(state, monkeypatch)
         int(1 * 1024 ** 3) + int(1.5 * 1024 ** 3),
         pending=pipe._inflight_bytes(job["id"] + 1),
     )
-    assert admitted is False and "budget" in reason
+    assert admitted is False and "capacity" in reason
 
 
 def test_a_local_download_is_counted_once(state, monkeypatch):
@@ -276,7 +276,7 @@ def test_crawler_refuses_to_treat_a_listing_as_media(state):
 
 
 def test_a_burst_of_rows_completes_without_leaks(state):
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    state.settings.set_many({"byse_key": "k", "streamtape_key": "k"})
     clients = _clients(state)
     pipe = _pipeline(state, clients)
     media = []
@@ -299,8 +299,8 @@ def test_a_burst_of_rows_completes_without_leaks(state):
 
 def test_an_oversized_file_skips_only_the_small_hoster(state):
     clients = _clients(state)
-    clients["doodstream"].ceiling = 1024 * 1024
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    clients["byse"].ceiling = 1024 * 1024
+    state.settings.set_many({"byse_key": "k", "streamtape_key": "k"})
     pipe = _pipeline(state, clients)
     media_id = state.db.add_media(page_url="https://site.example/v/big", title="huge")
     path = _media_with_file(state, media_id, size=2 * 1024 * 1024)
@@ -313,16 +313,16 @@ def test_an_oversized_file_skips_only_the_small_hoster(state):
         pipe.run_upload_job(job)
 
     rows = state.db.hosts_for(media_id)
-    assert rows["doodstream"]["status"] == "skipped"
+    assert rows["byse"]["status"] == "skipped"
     assert rows["streamtape"]["status"] == "uploaded"
     assert state.db.media(media_id)["status"] == "uploaded"
     assert not path.exists()
 
 
 def test_a_flaky_hoster_eventually_takes_the_file(state):
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    state.settings.set_many({"byse_key": "k", "streamtape_key": "k"})
     clients = _clients(state)
-    clients["doodstream"].fail_times = 2  # two refusals, then it works
+    clients["byse"].fail_times = 2  # two refusals, then it works
     pipe = _pipeline(state, clients)
     media_id = state.db.add_media(page_url="https://site.example/flaky", title="clip")
     _media_with_file(state, media_id)
@@ -336,7 +336,7 @@ def test_a_flaky_hoster_eventually_takes_the_file(state):
         pipe.run_upload_job(job)
 
     rows = state.db.hosts_for(media_id)
-    assert rows["doodstream"]["status"] == "uploaded"
+    assert rows["byse"]["status"] == "uploaded"
     assert rows["streamtape"]["status"] == "uploaded"
     assert state.db.media(media_id)["status"] == "uploaded"
 
@@ -361,7 +361,7 @@ def test_parallel_downloads_keep_the_disk_under_the_budget(state, monkeypatch):
 
 
 def test_a_long_burst_stays_bounded_and_clean(state):
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
+    state.settings.set_many({"byse_key": "k", "streamtape_key": "k"})
     clients = _clients(state)
     pipe = _pipeline(state, clients)
     media = []
@@ -393,10 +393,10 @@ def test_a_hoster_outage_window_grows_but_stays_bounded(state):
     from onionvault import hosts as host_mod
 
     state.settings.set("host_down_minutes", "15")
-    first = host_mod.mark_down(state.settings, "doodstream", "boom")
-    second = host_mod.mark_down(state.settings, "doodstream", "boom")
+    first = host_mod.mark_down(state.settings, "byse", "boom")
+    second = host_mod.mark_down(state.settings, "byse", "boom")
     for _ in range(4):
-        last = host_mod.mark_down(state.settings, "doodstream", "boom")
+        last = host_mod.mark_down(state.settings, "byse", "boom")
 
     def minutes(stamp: str) -> float:
         from datetime import datetime, timezone
@@ -406,9 +406,9 @@ def test_a_hoster_outage_window_grows_but_stays_bounded(state):
     assert minutes(first) <= 6, "the first hit must not lock the hoster for long"
     assert minutes(second) > 6
     assert minutes(last) <= 16, "the window is capped"
-    assert host_mod.is_down(state.settings, "doodstream")
-    host_mod.clear_down(state.settings, "doodstream")
-    assert not host_mod.is_down(state.settings, "doodstream")
+    assert host_mod.is_down(state.settings, "byse")
+    host_mod.clear_down(state.settings, "byse")
+    assert not host_mod.is_down(state.settings, "byse")
 
 
 def test_orphan_cleanup_leaves_a_fresh_part_file_alone(state):
@@ -431,7 +431,7 @@ def test_a_redownloaded_file_is_uploaded_again_before_any_purge(state):
     pipe = _pipeline(state, clients)
     media_id = state.db.add_media(page_url="https://site.example/v/42", title="clip")
     old = _media_with_file(state, media_id)
-    state.db.set_host(media_id, "doodstream", status="uploaded", url="https://old.example/1")
+    state.db.set_host(media_id, "byse", status="uploaded", url="https://old.example/1")
     state.db.set_host(media_id, "streamtape", status="uploaded", url="https://old.example/2")
 
     pipe.db.clear_hosts(media_id)
@@ -447,7 +447,7 @@ def test_a_redownloaded_file_is_uploaded_again_before_any_purge(state):
             break
         pipe.run_upload_job(job)
     assert not old.exists(), "the file is purged once real copies exist"
-    assert clients["doodstream"].uploads == 1, "the new file was uploaded, not assumed"
+    assert clients["byse"].uploads == 1, "the new file was uploaded, not assumed"
 
 
 def test_part_fragments_of_idle_rows_are_reaped_after_a_short_grace(state):
@@ -497,8 +497,8 @@ def test_a_purged_file_sends_the_late_hoster_back_for_the_bytes(state):
     pipe = _pipeline(state, clients)
     media_id = state.db.add_media(page_url="https://site.example/v/9", title="clip")
     path = _media_with_file(state, media_id)
-    state.db.set_host(media_id, "doodstream", status="uploaded", remote_id="doodstream-1",
-                      url="https://doodstream.example/e/doodstream-1")
+    state.db.set_host(media_id, "byse", status="uploaded", remote_id="byse-1",
+                      url="https://byse.example/e/byse-1")
     path.unlink()
 
     state.db.enqueue("upload", media_id, {"host": "streamtape"})

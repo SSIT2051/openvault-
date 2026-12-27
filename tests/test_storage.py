@@ -39,7 +39,7 @@ def test_can_admit_respects_budget(state):
 
     state.settings.set("storage_budget_gb", 0)
     ok, reason = storage.can_admit(0)
-    assert ok is False and "budget" in reason
+    assert ok is False and "capacity" in reason
 
 
 def test_purge_uploaded_only_touches_mirrored_media(state):

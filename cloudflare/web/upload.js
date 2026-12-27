@@ -147,8 +147,11 @@
       const links = document.getElementById('mirror-links');
       links.replaceChildren();
       const rows = [
-        ['HD 1 · Doodstream', item.hd1_open],
+        ['HD 1 · Byse', item.hd1_open],
         ['HD 2 · Streamtape', item.hd2_open],
+        ['HD 3 · AnonMP4', item.hd3_open],
+        ['HD 4 · UpVid', item.hd4_open],
+        ['HD 5 · Doodstream', item.hd5_open],
       ];
       rows.forEach(([label, href]) => {
         if (!href) return;

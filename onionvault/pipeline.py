@@ -188,17 +188,10 @@ class Pipeline:
         self.db.heartbeat(job_id, job.get("lease_id", ""), "download")
 
         size_hint = int(media.get("size") or 0)
-        budget = self.storage.settings.budget_bytes()
         inflight = self._inflight_bytes(job_id)
-        # A big file is legal on its own: the headroom is only insisted on when
-        # somebody else is already downloading, so a 9 GB row can still run when
-        # the disk is otherwise empty instead of waiting for a space that never
-        # appears.
-        headroom = int(self.settings.float("download_reserve_gb") * 1024 ** 3)
-        if budget < 4 * 1024 ** 3 or not inflight:
-            headroom = 0
-        if size_hint and size_hint > min(budget, self.settings.max_file_bytes()):
-            # No amount of waiting makes this file fit in the budget.
+        max_file = self.settings.max_file_bytes()
+        if size_hint and size_hint > max_file:
+            # No amount of waiting makes this file fit in the capacity.
             self.db.set_status(media_id, "failed", "file is larger than the storage budget")
             self.db.job_fail(job_id, "file is larger than the storage budget", retry=False)
             self.db.event(
@@ -207,17 +200,24 @@ class Pipeline:
                 level="warn", meta={"media_id": media_id, "bytes": size_hint},
             )
             return "failed"
-        need = size_hint + headroom
+        # A row the crawl index never measured still has to reserve something.
+        # Ten of them starting at a 256 MB floor is how a 19 GiB disk filled
+        # itself with four films and then evicted them all.
+        estimated = size_hint or self.db.size_estimate(media)
         # The reservation is held until the file is on disk: a download whose
         # size is not known yet still occupies a slot, so the pool cannot all
         # start against the same free space.
-        hold = max(need, self.storage.reservation_floor())
+        hold = max(min(estimated, max_file) if estimated else 0, self.storage.reservation_floor())
         admitted, reason = self.storage.try_reserve(hold, pending=inflight)
         if not admitted:
-            self.storage.evict_to_fit(hold or self.settings.max_file_bytes())
+            self.storage.evict_to_fit(hold or max_file)
             admitted, reason = self.storage.try_reserve(hold, pending=inflight)
         if not admitted:
-            self.db.job_defer(job_id, reason)
+            # Waiting for space is not a failure, and a wide row comes straight
+            # back once the small downloads that own the disk are gone.
+            self.db.job_defer(
+                job_id, reason, backoff_seconds=self.settings.int("storage_defer_seconds")
+            )
             self.db.set_status(media_id, "downloaded" if media.get("local_path") else "pending", reason)
             return "deferred"
 
@@ -558,6 +558,7 @@ class Pipeline:
             self.db.event("upload", f"#{media_id} -> {host} failed: {exc}", level="warn", meta={"media_id": media_id})
             if status == "failed":
                 self.db.set_status(media_id, "downloaded", str(exc))
+                self._maybe_purge(media_id)
             return status
 
         verdict = client.verify(result)
@@ -577,6 +578,7 @@ class Pipeline:
             )
             if status == "failed":
                 self.db.set_status(media_id, "downloaded", message)
+                self._maybe_purge(media_id)
             return status
 
         hosts.note_success(self.settings, host)
@@ -625,6 +627,47 @@ class Pipeline:
         if not targets:
             self.db.update_media(
                 media_id, status="downloaded", error="no hoster configured"
+            )
+        else:
+            self._queue_fallback(media_id, existing)
+        return queued
+
+    def _queue_fallback(self, media_id: int, rows: dict[str, dict[str, Any]] | None = None) -> list[str]:
+        """Hand a row to Doodstream, but only once the clean mirrors gave up.
+
+        The four clean hosters are tried first; this runs each time one of their
+        jobs settles, and queues Doodstream when the row still cannot reach the
+        minimum number of copies and nothing else is in flight.
+        """
+        mirrors = self.targets()
+        floor = max(1, self.settings.int("min_mirror_copies"))
+        rows = rows if rows is not None else self.db.hosts_for(media_id)
+        held = [host for host in mirrors if (rows.get(host) or {}).get("status") in ("uploaded", "skipped")]
+        if len(held) >= floor:
+            return []
+        busy = self.db.one(
+            "SELECT id FROM jobs WHERE kind = 'upload' AND media_id = ? AND status IN ('queued', 'running')",
+            (media_id,),
+        )
+        if busy:
+            return []
+        settled = {str((rows.get(host) or {}).get("status") or "") for host in mirrors}
+        # Nothing queued and a mirror still unaccounted for means the order has
+        # not finished yet: wait for its own job rather than paying for Dood.
+        if "" in settled or "deferred" in settled:
+            return []
+        queued: list[str] = []
+        for host in hosts.fallback_hosts(self.settings, self.clients()):
+            if (rows.get(host) or {}).get("status") in ("uploaded", "skipped"):
+                continue
+            if self.db.enqueue("upload", media_id, {"host": host, "reason": "fallback"}):
+                queued.append(host)
+        if queued:
+            self.db.event(
+                "upload",
+                f"#{media_id} clean mirrors came up short, asking {', '.join(queued)}",
+                level="warn",
+                meta={"media_id": media_id, "hosts": queued},
             )
         return queued
 
@@ -702,10 +745,12 @@ class Pipeline:
         if len(held) == len(targets):
             return True, rows
         missing = [host for host in targets if host not in held]
+        # A mirror that answered "failed" or "lost" is not going to appear on
+        # its own; waiting for it kept the local file forever.
         excused = all(
             hosts.is_down(self.settings, host)
             or hosts.is_paused(self.settings, host)
-            or rows.get(host, {}).get("status") in ("deferred", "skipped")
+            or rows.get(host, {}).get("status") in ("deferred", "skipped", "failed", "lost")
             for host in missing
         )
         floor = max(1, self.settings.int("min_mirror_copies"))
@@ -725,6 +770,10 @@ class Pipeline:
                 )
         else:
             self.db.mark_uploading(media_id)
+            try:
+                self._queue_fallback(media_id, rows)
+            except Exception as exc:  # a full queue must not kill the worker
+                self.db.event("upload", f"fallback check for #{media_id} failed: {exc}", level="warn")
 
     # ----------------------------------------------------------------- crawl
 

@@ -210,38 +210,126 @@ def install_hosters(mock: MockHTTP, prefix: str = "") -> dict[str, str]:
 
     mock.route("POST", f"{prefix}/st/upload", st_upload)
 
-    # --- UpVid (XFileSharing style) --------------------------------------
-    for slug in ("uv",):
-        host = "upvid"
-        mock.route(
-            "GET",
-            f"{prefix}/{slug}/upload/server",
-            lambda req, slug=slug: (200, {"result": f"{base}{prefix}/{slug}/upload", "sess_id": "sess"}, {}),
-        )
-        mock.route("GET", f"{prefix}/{slug}/file/delete", lambda req: (200, {"result": "ok"}, {}))
-        mock.route(
-            "GET",
-            f"{prefix}/{slug}/file/list",
-            lambda req, host=host: (
-                200,
-                {
-                    "result": {
-                        "files": [
-                            {"file_code": code, "size": 4096}
-                            for code in mock.state["files"].get(host, {})
-                        ]
-                    }
-                },
-                {},
-            ),
-        )
+    # --- UpVid (multipart: ticket, part PUTs, complete, processed) --------
+    def uv_start(req: dict[str, Any]):
+        payload = json.loads(req["body"] or b"{}")
+        size = int(payload.get("size") or 0)
+        part_size = 4096
+        parts = max(1, -(-size // part_size))
+        code = f"uv{len(mock.state['files'].get('upvid', {})) + 1}"
+        mock.state.setdefault("uv_uploads", {})[code] = {"size": size, "parts": parts}
+        return 201, {
+            "uploadId": f"ticket-{code}",
+            "publicId": code,
+            "partSize": part_size,
+            "parts": [
+                {"partNumber": n, "url": f"{base}{prefix}/uv/part/{code}/{n}"}
+                for n in range(1, parts + 1)
+            ],
+        }, {}
 
-        def xf_upload(req: dict[str, Any], host=host):
-            code = f"{host[:2]}{len(mock.state['files'].get(host, {})) + 1}"
-            mock.state["files"].setdefault(host, {})[code] = len(req["body"])
-            return 200, {"file_code": code, "file_status": "OK"}, {}
+    def uv_part(req: dict[str, Any]):
+        mock.state.setdefault("uv_parts", []).append(len(req["body"]))
+        number = req["path"].rsplit("/", 1)[-1]
+        return 200, {"ok": True}, {"ETag": f'"etag-{number}"'}
 
-        mock.route("POST", f"{prefix}/{slug}/upload", xf_upload)
+    def uv_complete(req: dict[str, Any]):
+        ticket = req["path"].split("/")[-2]
+        code = ticket.split("-", 1)[-1]
+        return 200, {"publicId": code, "status": "processing"}, {}
+
+    def uv_status(req: dict[str, Any]):
+        code = req["path"].split("/")[-2]
+        if code not in mock.state.get("uv_uploads", {}):
+            return 404, {"error": "not_found"}, {}
+        return 200, {"publicId": code, "status": "live", "reason": None}, {}
+
+    def uv_file(req: dict[str, Any]):
+        code = req["path"].rsplit("/", 1)[-1]
+        if code not in mock.state.get("uv_uploads", {}):
+            return 404, {"error": "not_found"}, {}
+        mock.state["files"].setdefault("upvid", {})[code] = 4096
+        return 200, {
+            "publicId": code,
+            "status": "live",
+            "url": f"{base}{prefix}/media/{code}.mp4",
+            "pageUrl": f"https://upvid.example/f/{code}",
+            "thumbnailUrl": f"https://upvid.example/t/{code}.webp",
+            "embedUrl": None,
+        }, {}
+
+    def uv_uploads_any(req: dict[str, Any]):
+        # The router only understands prefix wildcards, so the ticket id and
+        # the trailing action are read off the path.
+        if req["path"].endswith("/complete"):
+            return uv_complete(req)
+        return 404, {"error": "not found"}, {}
+
+    def uv_files_any(req: dict[str, Any]):
+        if req["path"].endswith("/status"):
+            return uv_status(req)
+        return uv_file(req)
+
+    mock.route("POST", f"{prefix}/uv/uploads", uv_start)
+    mock.route("POST", f"{prefix}/uv/uploads/*", uv_uploads_any)
+    mock.route("PUT", f"{prefix}/uv/part/*", uv_part)
+    mock.route("GET", f"{prefix}/uv/files/*", uv_files_any)
+    mock.route(
+        "GET",
+        f"{prefix}/uv/me/files",
+        lambda req: (
+            200,
+            {
+                "page": 1,
+                "pageSize": 50,
+                "total": len(mock.state.get("uv_uploads", {})),
+                "files": [
+                    {"publicId": code, "name": f"{code}.mp4", "sizeBytes": 4096, "status": "live"}
+                    for code in mock.state.get("uv_uploads", {})
+                ],
+            },
+            {},
+        ),
+    )
+    mock.route("DELETE", f"{prefix}/uv/files/*", lambda req: (200, {"ok": True}, {}))
+
+    # --- hoster3 (a rebrand of the XFileSharing client) -------------------
+    mock.route(
+        "GET",
+        f"{prefix}/hoster3/upload/server",
+        lambda req: (200, {"result": f"{base}{prefix}/hoster3/upload", "sess_id": "sess"}, {}),
+    )
+
+    def hoster3_upload(req: dict[str, Any]):
+        code = f"vh{len(mock.state['files'].get('hoster3', {})) + 1}"
+        mock.state["files"].setdefault("hoster3", {})[code] = len(req["body"])
+        return 200, {"result": {"file_code": code, "file_status": "OK"}}, {}
+
+    mock.route("POST", f"{prefix}/hoster3/upload", hoster3_upload)
+    # The router only knows trailing wildcards, so this serves the CDN mp4 that
+    # UpVid hands back for any file it holds.
+    mock.route("GET", f"{prefix}/media/*", lambda req: (200, MP4_BYTES, {"Content-Type": "video/mp4"}))
+
+    # --- AnonMP4 (one multipart POST, no key) -----------------------------
+    def amp_upload(req: dict[str, Any]):
+        code = f"amp{len(mock.state['files'].get('anonmp4', {})) + 1}"
+        mock.state["files"].setdefault("anonmp4", {})[code] = 4096
+        return 200, {
+            "success": True,
+            "video_id": code,
+            "url": f"https://anonmp4.example/v/{code}",
+            "embed": f"https://anonmp4.example/embed/{code}",
+            "delete_token": "tok",
+        }, {}
+
+    def amp_info(req: dict[str, Any]):
+        code = req["path"].rsplit("/", 1)[-1]
+        if code not in mock.state.get("files", {}).get("anonmp4", {}):
+            return 404, {"success": False, "error": "not_found"}, {}
+        return 200, {"success": True, "video_id": code}, {}
+
+    mock.route("POST", f"{prefix}/amp/upload", amp_upload)
+    mock.route("GET", f"{prefix}/amp/info/*", amp_info)
 
     # --- Byse (real REST API: parts, remote pulls, clones) ----------------
     def byse_file(code: str, size: int = 4096) -> dict[str, Any]:
@@ -329,6 +417,7 @@ def install_hosters(mock: MockHTTP, prefix: str = "") -> dict[str, str]:
         "doodstream_api": f"{base}{prefix}/dood",
         "streamtape_api": f"{base}{prefix}/st",
         "upvid_api": f"{base}{prefix}/uv",
+        "anonmp4_api": f"{base}{prefix}/amp",
         "byse_api": f"{base}{prefix}/byse",
         "base": base,
         "prefix": prefix,
@@ -353,6 +442,9 @@ def hoster_settings(mock: MockHTTP, prefix: str = "") -> dict[str, Any]:
         "upvid_key": "uv-key",
         "upvid_api": endpoints["upvid_api"],
         "upvid_domain": "https://upvid.example",
+        "anonmp4_enabled": "1",
+        "anonmp4_api": endpoints["anonmp4_api"],
+        "anonmp4_domain": "https://anonmp4.example",
         "primary_host": "doodstream",
     }
 

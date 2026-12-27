@@ -435,6 +435,10 @@ class Downloader:
                 return self._decorate(result, resolution, media)
             except DownloadError as exc:
                 errors.append(f"yt-dlp first: {exc}")
+                if "Unsupported URL" in str(exc):
+                    self._unsupported_pages.add(
+                        html_page.canonical_host(media.get("page_url") or "")
+                    )
 
         for item in candidates[:4]:
             url = item["url"]
@@ -575,9 +579,16 @@ class Downloader:
         "beeg.com",
     )
 
+    # Sites yt-dlp refuses at the page level ("ERROR: Unsupported URL"). It keeps
+    # a blocklist, and jav.guru is on it, so every big row of that site burned an
+    # attempt on a request that cannot succeed before the manifest was tried.
+    _unsupported_pages: set[str] = set()
+
     def _prefer_ytdlp(self, media: dict[str, Any], candidates: list[str]) -> bool:
         """Tube sites serve a 360p file inline; yt-dlp negotiates the real ladder."""
         host = html_page.canonical_host(media.get("page_url") or "")
+        if host in self._unsupported_pages:
+            return False
         if any(host == name or host.endswith("." + name) for name in self.TUBE_HOSTS):
             return True
         site = self._site(media)

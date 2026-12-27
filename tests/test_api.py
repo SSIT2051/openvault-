@@ -68,6 +68,21 @@ def _published(state, mock, count=2):
             url=f"https://byse.example/e/b{index}",
             embed=f"https://byse.example/e/b{index}",
         )
+        state.db.set_host(
+            media_id,
+            "anonmp4",
+            remote_id=f"a{index}",
+            url=f"https://anonmp4.example/v/a{index}",
+            embed=f"https://anonmp4.example/embed/a{index}",
+        )
+        state.db.set_host(
+            media_id,
+            "upvid",
+            remote_id=f"uv{index}",
+            url=f"https://upvid.example/media/uv{index}.mp4",
+            embed=f"https://upvid.example/media/uv{index}.mp4",
+            thumb=f"https://upvid.example/t/uv{index}.webp",
+        )
         state.db.set_status(media_id, "uploaded")
         ids.append(media_id)
     return ids
@@ -112,7 +127,8 @@ def test_status_reports_state(admin, state):
     body = admin.get("/api/status").json()
     assert body["user"] == "admin"
     assert body["pipeline"]["running"] is False
-    assert body["pipeline"]["upload_blocked"] == "no hoster configured"
+    # AnonMP4 takes uploads without a key, so there is always a hoster to use.
+    assert body["pipeline"]["upload_blocked"] == ""
     assert "storage" in body["pipeline"]
     assert body["media"]["total"] == 0
     assert body["cloud"]["turso"]["ok"] is False
@@ -211,8 +227,10 @@ def test_events_endpoint(admin, state):
 def test_hosts_endpoints(admin, state, mock):
     state.settings.set_many(hoster_settings(mock))
     body = admin.get("/api/hosts").json()
-    assert body["mirrors"] == ["doodstream", "streamtape", "byse"]
-    assert {"doodstream", "streamtape", "byse"} <= set(body["configured"])
+    # Priority order: the cleanest player first, Doodstream only as a fallback.
+    assert body["mirrors"] == ["byse", "streamtape", "anonmp4", "upvid"]
+    assert body["fallback"] == ["doodstream"]
+    assert {"doodstream", "streamtape", "byse", "anonmp4", "upvid"} <= set(body["configured"])
     assert body["hosts"]["doodstream"]["label"]
     assert body["paused"]["doodstream"] in {"", None}
 
@@ -265,14 +283,16 @@ def test_public_catalog_filters_and_item(anon, state, mock):
     assert len(body["items"]) == 1
     item = body["items"][0]
     assert item["id"] == ids[1]
-    for key in ("hd1_embed", "hd2_embed", "hd2_stream", "hd3_embed", "backup_embed", "thumb"):
+    for key in ("hd1_embed", "hd2_embed", "hd3_embed", "hd4_embed", "hd5_embed", "thumb"):
         assert key in item
 
     item = anon.get(f"/api/public/catalog/{ids[0]}").json()["item"]
     assert item["title"] == "Video 1"
+    # HD1 is Byse, HD2 Streamtape, HD5 Doodstream; each slot is its own page.
     assert item["hd1_open"] == f"/api/public/embed/{ids[0]}/1"
-    assert item["hd3_stream"] == ""
-    assert item["backup_stream"] == ""
+    assert item["hd1_type"] == "iframe"
+    assert item["hd5_open"] == f"/api/public/embed/{ids[0]}/5"
+    assert item["hd4_type"] == "video", "UpVid plays its CDN mp4 in a video element"
 
     tagged = anon.get("/api/public/catalog", params={"tag": "action"}).json()
     assert tagged["total"] == 2
@@ -295,13 +315,19 @@ def test_public_embed_and_stream(anon, state, mock):
 
     redirect = anon.get(f"/api/public/embed/{media_id}/1", follow_redirects=False)
     assert redirect.status_code == 302
-    assert redirect.headers["location"] == "https://doodstream.com/e/d1"
+    assert redirect.headers["location"] == "https://byse.example/e/b1"
 
     redirect = anon.get(f"/api/public/embed/{media_id}/2", follow_redirects=False)
     assert redirect.headers["location"] == "https://streamtape.com/e/s1"
 
     assert anon.get(f"/api/public/embed/{media_id}/3", follow_redirects=False).headers["location"] == (
-        "https://byse.example/e/b1"
+        "https://anonmp4.example/embed/a1"
+    )
+    assert anon.get(f"/api/public/embed/{media_id}/4", follow_redirects=False).headers["location"] == (
+        "https://upvid.example/media/uv1.mp4"
+    )
+    assert anon.get(f"/api/public/embed/{media_id}/5", follow_redirects=False).headers["location"] == (
+        "https://doodstream.com/e/d1"
     )
 
     stream = anon.get(f"/api/public/stream/{media_id}", follow_redirects=False)
@@ -458,35 +484,28 @@ def test_node_connection_reset_does_not_spend_an_attempt(anon, state):
     assert row["attempts"] == 0
 
 
-def test_the_player_streams_the_file_without_loading_the_hoster_page(state, anon, mock):
+
+
+
+
+def test_the_viewer_keeps_the_hosters_own_player(state, anon, mock):
+    """No proxied stream: the site hands the player over to the hoster."""
     state.settings.set_many(hoster_settings(mock))
-    media_id = state.db.add_media(f"{mock.url}/site/v/7", title="Proxied Clip")
+    media_id = state.db.add_media(f"{mock.url}/site/v/7", title="Plain Clip")
     state.db.update_media(media_id, size=len(MP4_BYTES), duration=42)
     state.db.set_host(
         media_id,
         "streamtape",
-        remote_id="stproxied",
-        url=f"{mock.url}/streamtape/e/stproxied",
-        embed=f"{mock.url}/streamtape/e/stproxied",
+        remote_id="stplain",
+        url=f"{mock.url}/streamtape/e/stplain",
+        embed=f"{mock.url}/streamtape/e/stplain",
     )
     state.db.set_status(media_id, "uploaded")
 
-    answer = anon.get(f"/api/public/play/{media_id}/2")
-
-    assert answer.status_code == 200
-    assert answer.headers["content-type"].startswith("video/mp4")
-    assert answer.content[:8] == MP4_BYTES[:8]
-    # the bytes came straight from the file, never from a player page
-    assert not [entry for entry in mock.log if "/e/stproxied" in entry["path"]]
-
-
-def test_a_copy_without_a_direct_link_answers_409(state, anon):
-    media_id = state.db.add_media("https://site/v/8", title="Embed Only")
-    state.db.set_host(
-        media_id, "byse", remote_id="byseembed", url="https://byse.example/d/x", embed="https://byse.example/e/x"
-    )
-    state.db.set_status(media_id, "uploaded")
-    assert anon.get(f"/api/public/play/{media_id}/3").status_code == 409
+    assert anon.get(f"/api/public/play/{media_id}/2").status_code == 404
+    embed = anon.get(f"/api/public/embed/{media_id}/2", follow_redirects=False)
+    assert embed.status_code == 302
+    assert embed.headers["location"].endswith("/streamtape/e/stplain")
 
 
 def test_the_public_status_hides_queue_failures(state, anon):
@@ -503,53 +522,12 @@ def test_the_public_status_hides_queue_failures(state, anon):
     assert set(body["queues"]) == {"download", "upload", "crawl"}
 
 
-def _proxied(state, mock, remote_id: str) -> int:
-    state.settings.set_many(hoster_settings(mock))
-    media_id = state.db.add_media(f"{mock.url}/site/v/{remote_id}", title=f"Clip {remote_id}")
-    state.db.update_media(media_id, size=len(MP4_BYTES), duration=42)
-    state.db.set_host(media_id, "streamtape", remote_id=remote_id, url=f"{mock.url}/e/{remote_id}")
-    state.db.set_status(media_id, "uploaded")
-    return media_id
 
 
-def test_a_seek_past_the_end_stays_a_416(state, anon, mock):
-    media_id = _proxied(state, mock, "st416")
-    mock.route("GET", "/media/restored.mp4", lambda req: (416, b"", {"Content-Range": "bytes */100"}))
-
-    answer = anon.get(f"/api/public/play/{media_id}/2", headers={"Range": "bytes=999999-"})
-
-    assert answer.status_code == 416
 
 
-def test_a_link_the_hoster_retired_is_not_reused(state, anon, mock):
-    from onionvault import api as api_mod
-
-    media_id = _proxied(state, mock, "stdead")
-    mock.route("GET", "/media/restored.mp4", lambda req: (404, b"", {}))
-
-    assert anon.get(f"/api/public/play/{media_id}/2").status_code == 502
-    assert ("streamtape", "stdead") not in api_mod._play_links
-
-    before = len([entry for entry in mock.log if entry["path"].endswith("/st/file/dlticket")])
-    assert anon.get(f"/api/public/play/{media_id}/2").status_code == 502
-    after = len([entry for entry in mock.log if entry["path"].endswith("/st/file/dlticket")])
-    assert after > before, "the second attempt resolves the link again"
 
 
-def test_the_number_of_proxied_streams_is_capped(state, anon, mock):
-    from onionvault import api as api_mod
-
-    media_id = _proxied(state, mock, "stbusy")
-    held = []
-    try:
-        for _ in range(api_mod.MAX_PLAY_STREAMS):
-            assert api_mod._play_slots.acquire(blocking=False)
-            held.append(True)
-        assert anon.get(f"/api/public/play/{media_id}/2").status_code == 503
-    finally:
-        for _ in held:
-            api_mod._play_slots.release()
-    assert anon.get(f"/api/public/play/{media_id}/2").status_code == 200
 
 
 def test_a_thumb_is_only_served_for_a_published_row(state, anon):

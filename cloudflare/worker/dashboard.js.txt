@@ -58,7 +58,7 @@
     el('status-cards').innerHTML = [
       card('Pipeline', pipeline.running ? 'running' : 'stopped', workers),
       card('Storage', storage.used_human || '—', `${storage.budget_human || '—'} budget · ${storage.free_human || '—'} free`),
-      card('Catalogue', Number(remote.total || 0).toLocaleString(), `HD1 ${remote.hd1 || 0} · HD2 ${remote.hd2 || 0} · HD3 ${remote.hd3 || 0} · HD4 ${remote.hd4 || 0}`),
+      card('Catalogue', Number(remote.total || 0).toLocaleString(), `HD1 ${remote.hd1 || 0} · HD2 ${remote.hd2 || 0} · HD3 ${remote.hd3 || 0} · HD4 ${remote.hd4 || 0} · HD5 ${remote.hd5 || 0}`),
       card('Queue', `${(status.queues?.download?.queued || 0).toLocaleString()} dl`, `${(status.queues?.upload?.queued || 0).toLocaleString()} up queued`),
       card('Pending media', Number(media.pending || 0).toLocaleString(), `${Number(media.failed || 0).toLocaleString()} failed`),
       card('Hosters', Object.values(status.targets || {}).filter(Boolean).length + ' / 4', pipeline.upload_blocked || 'configured'),
@@ -157,25 +157,49 @@
   }
 
   async function loadHosts(audit = null) {
-    const data = audit || { audit: {} };
     if (!audit) {
       const meta = await api('/api/hosts');
-      el('hosts-table').querySelector('tbody').innerHTML = Object.entries(meta.hosts || {}).map(([key, spec]) => `
-        <tr><td>${spec.label}</td><td>${spec.slot}</td>
-        <td><span class="badge ${(meta.active || []).includes(key) ? 'ok' : (meta.configured || []).includes(key) ? 'warn' : 'bad'}">${
-          (meta.active || []).includes(key) ? 'active' : (meta.configured || []).includes(key) ? 'idle' : 'no key'
-        }</span></td>
-        <td colspan="3">${(meta.down || {})[key] ? `<span class="badge warn">down until ${meta.down[key].replace('T', ' ').slice(0, 16)}</span>` : ''}</td>
-        <td><button class="ghost" data-resume="${key}">resume</button></td></tr>`).join('');
-      return;
+      const counts = meta.counts || {};
+      const rows = Object.entries(meta.hosts || {})
+        .sort((a, b) => (a[1].slot || 99) - (b[1].slot || 99));
+      el('hosts-table').querySelector('tbody').innerHTML = rows.map(([key, spec]) => {
+        const state = (meta.down || {})[key]
+          ? `<span class="badge warn">down until ${meta.down[key].replace('T', ' ').slice(0, 16)}</span>`
+          : (meta.paused || {})[key]
+            ? `<span class="badge warn">paused until ${meta.paused[key].replace('T', ' ').slice(0, 16)}</span>`
+            : (meta.active || []).includes(key)
+              ? '<span class="badge ok">active</span>'
+              : (meta.configured || []).includes(key)
+                ? '<span class="badge warn">idle</span>'
+                : '<span class="badge bad">no key</span>';
+        const count = counts[key] || {};
+        return `<tr><td>${spec.label}</td>
+          <td>${spec.slot || '—'}</td>
+          <td>${spec.role}</td>
+          <td>${state}</td>
+          <td>${Number(count.files || 0).toLocaleString()}</td>
+          <td>${Number(count.rows || 0).toLocaleString()}</td>
+          <td>${Number(count.missing || 0).toLocaleString()}</td>
+          <td><button class="ghost" data-resume="${key}">resume</button></td></tr>`;
+      }).join('');
+      const order = (meta.mirrors || []).map((key) => (meta.hosts[key] || {}).label || key);
+      const fallback = (meta.fallback || []).map((key) => (meta.hosts[key] || {}).label || key);
+      el('hosts-summary').textContent = order.length
+        ? `Upload order: ${order.join(' → ')}${fallback.length ? `, then ${fallback.join(', ')} only when the rest come up short` : ''}`
+        : 'No hoster is configured yet.';
+    } else {
+      el('hosts-table').querySelector('tbody').innerHTML = Object.entries(data.audit || {})
+        .sort((a, b) => (a[1].slot || 99) - (b[1].slot || 99))
+        .map(([key, row]) => `<tr><td>${row.label}</td>
+          <td>${row.slot || '—'}</td>
+          <td>${row.role}</td>
+          <td>${row.ok ? '<span class="badge ok">reachable</span>' : `<span class="badge warn">${(row.detail || 'unknown').slice(0, 40)}</span>`}</td>
+          <td>${Number(row.db_rows || 0).toLocaleString()}</td>
+          <td>${Number(row.db_rows || 0).toLocaleString()}</td>
+          <td>${Number(row.missing_rows || 0).toLocaleString()}</td>
+          <td><button class="ghost" data-resume="${key}">resume</button></td></tr>`).join('');
+      el('hosts-summary').textContent = 'Live probe: every hoster answered just now.';
     }
-    el('hosts-table').querySelector('tbody').innerHTML = Object.entries(data.audit || {}).map(([key, row]) => `
-      <tr><td>${row.label}</td><td>${row.slot}</td>
-      <td><span class="badge ${row.configured ? 'ok' : 'bad'}">${row.configured ? 'yes' : 'no'}</span></td>
-      <td>${row.ok ? '<span class="badge ok">reachable</span>' : `<span class="badge warn">${(row.detail || 'unknown').slice(0, 40)}</span>`}</td>
-      <td>${row.db_rows}</td><td>${row.missing_rows}</td>
-      <td>${row.paused_until ? `<span class="badge warn">paused ${row.paused_until}</span>` : ''}</td>
-      <td><button class="ghost" data-resume="${key}">resume</button></td></tr>`).join('');
     document.querySelectorAll('[data-resume]').forEach((button) => button.addEventListener('click', async () => {
       await api(`/api/hosts/${button.dataset.resume}/resume`, { method: 'POST', body: '{}' });
       loadHosts();
@@ -292,7 +316,7 @@
     ['advanced', 'Advanced', false],
   ];
   const SETTINGS_HELP = {
-    primary_host: 'Uploads start here, then the other hosters get a copy.',
+    primary_host: 'Unused: the order is fixed at Byse, Streamtape, AnonMP4, UpVid, then Doodstream last.',
     min_mirror_copies: 'How many hosters must hold a video before the local file is deleted.',
     doodstream_key: 'Doodstream: My Account → API key.',
     streamtape_key: 'Streamtape: My Account → API details.',
@@ -334,7 +358,7 @@
   const SETTINGS_UNITS = { _gb: ' GiB', _mb: ' MiB', _seconds: ' s', _minutes: ' min', _hours: ' h', _ms: ' ms' };
   const HIDDEN_SETTING = /(_down_|_pause_until$|down_until$|down_hits$|down_detail$|^keepalive|_last_at$|^sniff_empty_|_at$)/;
   const SETTING_GROUP_RULES = [
-    ['hosters', /^(doodstream|streamtape|byse|upvid|hoster3|buzzheavier)_|^primary_host$|^min_mirror_copies$|^upload_(max|timeout|stale)/],
+    ['hosters', /^(doodstream|streamtape|byse|upvid|anonmp4|hoster3|buzzheavier)_|^primary_host$|^min_mirror_copies$|^upload_(max|timeout|stale)/],
     ['sources', /^(crawl_|sniffer_|clearance_|impersonate$|user_agent$|proxy$|tor_socks$|clearnet_via_tor$|ytdlp_cookies$|chromium_path$|http_timeout$)/],
     ['cloud', /^(supabase_|turso_|sync_|backup_)/],
     ['site', /^(site_name$|public_base_url$|auth_|session_hours$|bot_|vps_)/],

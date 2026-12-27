@@ -33,7 +33,7 @@ def test_oversized_file_skips_the_small_host_but_still_purges(state, mock):
     state.db.update_media(media_id, local_path=str(path), status="downloading")
 
     pipeline = _pipeline(state)
-    for host in ("doodstream", "streamtape"):
+    for host in ("streamtape", "anonmp4"):
         state.db.set_host(media_id, host, status="uploaded", url="https://x/1")
 
     ceiling = ByseClient(state.settings).max_upload_bytes()
@@ -46,8 +46,10 @@ def test_oversized_file_skips_the_small_host_but_still_purges(state, mock):
     host = json.loads(job["payload"])["host"]
     assert host == "byse"
 
-    # The upload itself refuses, marks the slot skipped, and the row becomes purgeable.
-    state.db.set_host(media_id, host, status="skipped", error="too big")
+    # The upload itself refuses and marks the slot skipped; the other mirrors
+    # already hold the film, so the row is purgeable without UpVid's copy.
+    state.db.set_host(media_id, "byse", status="skipped", error="too big")
+    state.db.set_host(media_id, "upvid", status="failed", error="no room")
     complete, rows = pipeline.media_mirror_state(media_id)
     assert complete is True, rows
 

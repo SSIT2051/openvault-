@@ -28,15 +28,16 @@
   const miniList = el('mini-list');
   const catList = el('cat-list');
   const toastEl = el('toast');
-  const cleanToggle = el('player-clean');
 
   let seq = 0;
   let toastTimer = 0;
   let slideTimer = 0;
-  let hls = null;
   let activeItem = null;
   let activeSource = null;
-  let videoErrorHandler = null;
+  let mirrorList = [];
+  let mirrorIndex = 0;
+  let mirrorTries = 0;
+  let frameTimer = 0;
 
   // ------------------------------------------------------------ formatting
 
@@ -81,11 +82,30 @@
     });
   }
 
+  // Slot order is the order a viewer should try them: the hoster with the
+  // quietest player first, Doodstream last.
+  const MIRROR_SLOTS = [
+    ['hd1', 'HD 1', 'Byse'],
+    ['hd2', 'HD 2', 'Streamtape'],
+    ['hd3', 'HD 3', 'AnonMP4'],
+    ['hd4', 'HD 4', 'UpVid'],
+    ['hd5', 'HD 5', 'Doodstream'],
+  ];
+
   function mirrors(item) {
     const out = [];
-    if (item.hd1_embed) out.push({ key: 'hd1', label: 'HD 1', host: 'Doodstream', kind: 'embed', embed: url(item.hd1_embed), open: url(item.hd1_open) });
-    if (item.hd2_embed) out.push({ key: 'hd2', label: 'HD 2', host: 'Streamtape', kind: 'embed', embed: url(item.hd2_embed), open: url(item.hd2_open), stream: url(item.hd2_stream), play: url(item.hd2_play), type: item.hd2_type });
-    if (item.hd3_embed) out.push({ key: 'hd3', label: 'HD 3', host: 'Byse', kind: 'embed', embed: url(item.hd3_embed), open: url(item.hd3_open), play: url(item.hd3_play) });
+    MIRROR_SLOTS.forEach(([key, label, host]) => {
+      const embed = url(item[key + '_embed']);
+      if (!embed) return;
+      out.push({
+        key,
+        label,
+        host,
+        embed,
+        open: url(item[key + '_open']) || embed,
+        type: item[key + '_type'] || 'iframe',
+      });
+    });
     return out;
   }
 
@@ -460,84 +480,84 @@
 
   // ------------------------------------------------------------ player
 
-  function loadHls() {
-    if (window.Hls) return Promise.resolve(window.Hls);
-    return new Promise((resolve, reject) => {
-      const script = document.createElement('script');
-      script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js';
-      script.onload = () => resolve(window.Hls);
-      script.onerror = reject;
-      document.head.append(script);
-    });
-  }
-
   function stage() {
-    if (hls) {
-      hls.destroy();
-      hls = null;
-    }
     const video = el('player-video');
     const frame = el('player-frame');
     video.pause();
     video.removeAttribute('src');
+    video.onerror = null;
     video.load();
-    video.hidden = false;
+    video.hidden = true;
+    frame.onload = null;
     frame.hidden = true;
     frame.src = 'about:blank';
     el('player-error').hidden = true;
     el('player-loading').hidden = true;
+    if (frameTimer) {
+      clearTimeout(frameTimer);
+      frameTimer = 0;
+    }
   }
 
-  async function play(source) {
+  function settleAllMirrors() {
+    el('player-error').hidden = false;
+    el('player-error').textContent = mirrorList.length
+      ? 'None of the mirrors would play. Open one directly instead.'
+      : 'No mirror is online for this video yet.';
+  }
+
+  // A mirror that will not play used to be a dead end: the viewer saw the
+  // hoster's own "The player didn't load" and nothing else. Now every open
+  // keeps the full list, and a failure moves to the next mirror, once round.
+  function nextMirror() {
+    if (!mirrorList.length) return;
+    if (mirrorTries >= mirrorList.length) {
+      settleAllMirrors();
+      return;
+    }
+    mirrorTries += 1;
+    mirrorIndex = (mirrorIndex + 1) % mirrorList.length;
+    play(mirrorList[mirrorIndex]);
+  }
+
+  function play(source) {
     if (!source) return;
     activeSource = source;
+    const at = mirrorList.indexOf(source);
+    if (at >= 0) mirrorIndex = at;
     stage();
     el('player-mode').textContent = source.label;
-    el('player-open').href = source.open || source.embed || '#';
+    el('player-open').href = source.open || source.embed;
+    el('player-next').hidden = mirrorList.length < 2;
     el('player-sources').querySelectorAll('.source-btn').forEach((button) => {
       button.classList.toggle('is-active', button.dataset.key === source.key);
     });
-    // Direct streaming plays in a plain video element: no hoster page, so no
-    // pop-ups and no ad overlays either. It is opt-in, because keeping the file
-    // off the hosters' own player is what made them treat us as an ad blocker;
-    // the sandboxed frame below already drops their pop-ups and redirects.
-    if (source.play && cleanToggle && cleanToggle.checked) {
-      const video = el('player-video');
-      if (videoErrorHandler) video.removeEventListener('error', videoErrorHandler);
-      videoErrorHandler = () => {
-        if (activeSource !== source || !source.embed) return;
-        const frame = el('player-frame');
-        frame.src = source.embed;
-        frame.hidden = false;
-        video.hidden = true;
-      };
-      video.addEventListener('error', videoErrorHandler, { once: true });
-      video.src = source.play;
+    const video = el('player-video');
+    const frame = el('player-frame');
+    // UpVid hands out a plain mp4 on a CDN, so it plays in a video element and
+    // no hoster page loads at all. Every other mirror is its own player.
+    if (source.type === 'video') {
+      video.onerror = () => nextMirror();
+      video.src = source.embed;
+      video.hidden = false;
       video.play().catch(() => {});
       return;
     }
-    if (source.stream && source.type === 'hls') {
-      try {
-        const Hls = await loadHls();
-        const video = el('player-video');
-        if (Hls && Hls.isSupported()) {
-          hls = new Hls({ maxBufferLength: 20 });
-          hls.loadSource(source.stream);
-          hls.attachMedia(video);
-          hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
-          return;
-        }
-        video.src = source.stream;
-        video.play().catch(() => {});
-        return;
-      } catch (error) {
-        /* fall through to the frameable mirror */
+    frame.onload = () => {
+      if (frameTimer) {
+        clearTimeout(frameTimer);
+        frameTimer = 0;
       }
-    }
-    const frame = el('player-frame');
+    };
     frame.src = source.embed;
     frame.hidden = false;
-    el('player-video').hidden = true;
+    // A cross-origin frame reports no error, so a hoster that never answers at
+    // all is caught by the missing load event. A blank page that did load still
+    // needs the button, which is why it stays in sight.
+    frameTimer = window.setTimeout(() => {
+      frameTimer = 0;
+      nextMirror();
+    }, 15000);
   }
 
   function showPlayer(item) {
@@ -547,6 +567,9 @@
     el('player-eyebrow').textContent = [Number(item.views) > 0 ? `${count(item.views)} views` : '', ago(item.created_at)]
       .filter(Boolean).join(' · ');
     const list = mirrors(item);
+    mirrorList = list;
+    mirrorIndex = 0;
+    mirrorTries = 0;
     const box = el('player-sources');
     box.replaceChildren();
     list.forEach((source) => {
@@ -555,7 +578,10 @@
       button.className = 'source-btn';
       button.dataset.key = source.key;
       button.textContent = `${source.label} · ${source.host}`;
-      button.addEventListener('click', () => play(source));
+      button.addEventListener('click', () => {
+        mirrorTries = 0;
+        play(source);
+      });
       box.append(button);
     });
     const tagBox = el('player-tags');
@@ -569,25 +595,19 @@
     el('player').hidden = false;
     document.body.style.overflow = 'hidden';
     if (!list.length) {
-      el('player-error').hidden = false;
-      el('player-error').textContent = 'No mirror is online for this video yet.';
+      el('player-next').hidden = true;
+      settleAllMirrors();
       return;
     }
     const saved = localStorage.getItem('ov_source');
-    play(list.find((source) => source.key === saved) || list.find((source) => source.key === 'hd2') || list[0]);
-  }
-
-  if (cleanToggle) {
-    cleanToggle.checked = localStorage.getItem('ov_clean') === '1';
-    cleanToggle.addEventListener('change', () => {
-      localStorage.setItem('ov_clean', cleanToggle.checked ? '1' : '0');
-      if (activeSource) play(activeSource);
-    });
+    play(list.find((source) => source.key === saved) || list[0]);
   }
 
   function closePlayer() {
     el('player').hidden = true;
     document.body.style.overflow = '';
+    mirrorList = [];
+    mirrorTries = 0;
     stage();
     if (location.hash.startsWith('#v=')) history.replaceState(null, '', location.pathname + location.search);
   }
@@ -663,6 +683,10 @@
   el('empty-clear').addEventListener('click', resetFilters);
 
   el('player-close').addEventListener('click', closePlayer);
+  el('player-next').addEventListener('click', () => {
+    mirrorTries = 0;
+    nextMirror();
+  });
   el('player').addEventListener('click', (event) => {
     if (event.target && event.target.id === 'player') closePlayer();
   });

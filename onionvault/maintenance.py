@@ -267,7 +267,9 @@ class Maintenance:
         pipeline crawled, queued nothing new and looked idle. Deferred jobs are
         still bounded, just by their own larger allowance.
         """
-        queued = self.db.queue_downloads(self.settings.int("max_download_queue"))
+        queued = self.db.queue_downloads(
+            self.settings.int("max_download_queue"), wide_bytes=self.storage.wide_bytes()
+        )
         if queued:
             self.db.event("maintenance", f"Queued {queued} downloads", meta={"queued": queued})
         return queued

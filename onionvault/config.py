@@ -26,10 +26,23 @@ DEFAULTS: dict[str, Any] = {
     "tor_socks": "socks5://127.0.0.1:9050",
     "crawl_delay_seconds": 0.5,
     # storage
-    "storage_budget_gb": 11.0,
+    "storage_budget_gb": 19.0,
+    # Never promised to a download: the disk still has to hold logs, the DB and
+    # the ffmpeg scratch file while a file is being written.
+    "storage_headroom_gb": 1.0,
+    # A download this big owns the disk: nothing else starts until it is done,
+    # so an 18 GB row is not starved by a stream of 20 MB ones.
+    "wide_download_share": 0.5,
     "min_free_gb": 1.0,
     "min_mirror_copies": "2",
     "download_reserve_gb": 1.5,
+    # A download that cannot be admitted yet comes back quickly: the file that
+    # blocks it is usually minutes from finishing, not hours.
+    "storage_defer_seconds": 60,
+    # Repairing a mirror by downloading the film again is the expensive path.
+    # It waits until no new content is queued, and it never runs for the
+    # fallback hosters, whose copies are the cheapest to lose.
+    "repair_download_requires_idle": True,
     "ghost_part_hours": "6",
     "max_file_gb": 10.0,
     "delete_after_upload": True,
@@ -78,8 +91,8 @@ DEFAULTS: dict[str, Any] = {
     # crawl defaults for new sites
     "default_depth": -1,
     "default_max_pages": 0,
-    # hosters
-    "primary_host": "doodstream",
+    # hosters: slot order is priority order, cleanest player first
+    "primary_host": "byse",
     "doodstream_key": "",
     "impersonate": "chrome",
     "validate_downloads": True,
@@ -95,8 +108,14 @@ DEFAULTS: dict[str, Any] = {
     "upvid_key": "",
     "upvid_user": "",
     "upvid_pass": "",
-    "upvid_api": "https://upvid.pro/api",
-    "upvid_domain": "upvid.pro",
+    "upvid_api": "https://upvid.io/api",
+    "upvid_domain": "upvid.io",
+    "upvid_poll_seconds": "5",
+    "upvid_process_minutes": "20",
+    # AnonMP4: no key to keep, 20 GB a file
+    "anonmp4_enabled": True,
+    "anonmp4_api": "https://anonmp4api.xyz",
+    "anonmp4_domain": "anonmp4.to",
     # third upload slot: any XFileSharing clone, set in the dashboard
     "hoster3_name": "",
     "hoster3_key": "",
@@ -292,8 +311,27 @@ class Settings:
     def budget_bytes(self) -> int:
         return int(self.float("storage_budget_gb") * GB)
 
+    def capacity_bytes(self) -> int:
+        """What downloads may occupy: the budget minus the headroom.
+
+        With a 19 GiB budget and a 1 GiB headroom a single file may reserve 18 GiB,
+        which is the point: the biggest row gets the disk, nothing else.
+        """
+        budget = self.budget_bytes()
+        headroom = int(self.float("storage_headroom_gb") * GB)
+        if budget <= 0:
+            return 0
+        # The headroom never eats more than a tenth of the budget: a 1 GiB test
+        # budget must not lose half of itself to a 1 GiB headroom.
+        return max(0, budget - min(headroom, budget // 10))
+
     def max_file_bytes(self) -> int:
-        return int(self.float("max_file_gb") * GB)
+        """One file can never reserve more than the capacity."""
+        configured = int(self.float("max_file_gb") * GB)
+        capacity = self.capacity_bytes()
+        if configured <= 0:
+            return capacity
+        return min(configured, capacity)
 
     def min_free_bytes(self) -> int:
         return int(self.float("min_free_gb") * GB)

@@ -30,9 +30,11 @@ def test_a_visitor_upload_is_published_on_the_two_public_mirrors(wired, client):
     assert response.status_code == 200, response.text
     body = response.json()
     item = body["item"]
-    assert item["hd1_embed"].endswith("/1")
+    # A visitor's clip lands on Streamtape (HD2) and, as the fallback, Doodstream
+    # (HD5); the crawler-only mirrors stay empty for this row.
     assert item["hd2_embed"].endswith("/2")
-    assert item["hd3_embed"] == ""
+    assert item["hd5_embed"].endswith("/5")
+    assert item["hd1_embed"] == "" and item["hd3_embed"] == "" and item["hd4_embed"] == ""
     assert sorted(body["uploads"]) == ["doodstream", "streamtape"]
     assert body["uploads"]["doodstream"] == "ok"
     assert body["uploads"]["streamtape"] == "ok"
@@ -67,7 +69,8 @@ def test_a_visitor_upload_never_reaches_byse(wired, client, monkeypatch):
     response = post(client)
     assert response.status_code == 200, response.text
     media_id = int(response.json()["item"]["id"])
-    assert seen == ["doodstream", "streamtape"]
+    # The clean mirror goes first and Doodstream, the fallback, second.
+    assert seen == ["streamtape", "doodstream"]
     assert wired.db.hosts_for(media_id)["byse"]["status"] == "skipped"
 
 

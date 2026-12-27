@@ -30,6 +30,7 @@ class Storage:
         # complete yet. Without it two workers both see free space, both start,
         # and the pair overshoots the budget by a whole file each.
         self._reserved = 0
+        self._widest = 0
         self._reserve_lock = threading.RLock()
 
     def try_reserve(self, size: int, *, pending: int = 0) -> tuple[bool, str]:
@@ -38,11 +39,14 @@ class Storage:
             admitted, reason = self.can_admit(size, pending=pending)
             if admitted:
                 self._reserved += max(0, int(size))
+                self._widest = max(getattr(self, "_widest", 0), int(size))
             return admitted, reason
 
     def release(self, size: int) -> None:
         with self._reserve_lock:
             self._reserved = max(0, self._reserved - max(0, int(size)))
+            if self._reserved == 0:
+                self._widest = 0
 
     def reserved_bytes(self) -> int:
         with self._reserve_lock:
@@ -79,18 +83,42 @@ class Storage:
             )
         )
 
+    def capacity_bytes(self) -> int:
+        return self.settings.capacity_bytes()
+
+    def wide_bytes(self) -> int:
+        """From here a download is a wide one and runs alone."""
+        share = self.settings.float("wide_download_share")
+        return int(self.capacity_bytes() * min(1.0, max(0.0, share)))
+
     def can_admit(self, size: int, *, pending: int = 0) -> tuple[bool, str]:
-        """May a download of ``size`` bytes start, given ``pending`` reservations?"""
-        budget = self.settings.budget_bytes()
+        """May a download of ``size`` bytes start, given ``pending`` reservations?
+
+        The concurrency follows from the arithmetic instead of a worker count:
+        three 20 MB rows fit at once, two 8 GiB rows do not, and an 18 GiB row
+        only ever runs alone.
+        """
+        capacity = self.capacity_bytes()
         used = self.used_bytes() + max(0, pending) + self.reserved_bytes()
-        if used >= budget:
-            return False, f"storage budget {human(budget)} reached"
-        if size > 0 and used + size > budget:
-            return False, f"storage budget {human(budget)} would be exceeded"
+        wide = self.wide_bytes()
+        if size > capacity:
+            return False, f"{human(size)} is larger than the {human(capacity)} capacity"
+        if self.reserved_bytes() > 0 and self._widest_running() >= wide:
+            return False, "a wide download owns the disk"
+        if size >= wide and self.reserved_bytes() > 0:
+            return False, "a wide download needs the disk to itself"
+        if used >= capacity:
+            return False, f"storage capacity {human(capacity)} reached"
+        if size > 0 and used + size > capacity:
+            return False, f"storage capacity {human(capacity)} would be exceeded"
         free = self.free_bytes()
         if size > 0 and free - size < self.settings.min_free_bytes():
             return False, f"disk free space below min_free_gb ({human(free)} free)"
         return True, ""
+
+    def _widest_running(self) -> int:
+        """The largest reservation still outstanding, so a wide job can be seen."""
+        return getattr(self, "_widest", 0)
 
     # ----------------------------------------------------------------- action
 
@@ -180,6 +208,7 @@ class Storage:
             "used_human": human(used),
             "active_bytes": self.active_bytes(),
             "budget_bytes": self.settings.budget_bytes(),
+            "capacity_human": human(self.capacity_bytes()),
             "budget_human": human(self.settings.budget_bytes()),
             "free_bytes": int(disk.free),
             "free_human": human(disk.free),

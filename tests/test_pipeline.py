@@ -66,18 +66,20 @@ def test_full_pipeline_download_upload_purge(wired, mock):
     for row in wired.db.media_list(limit=10):
         media_id = int(row["id"])
         host_rows = wired.db.hosts_for(media_id)
-        assert set(host_rows) == {"doodstream", "streamtape", "byse"}
+        assert set(host_rows) == {"byse", "streamtape", "anonmp4", "upvid"}
         assert all(entry["status"] == "uploaded" for entry in host_rows.values())
-        assert host_rows["doodstream"]["url"].startswith("https://dood.example/e/")
-        assert host_rows["streamtape"]["url"].startswith("https://streamtape.example/v/")
         assert host_rows["byse"]["embed"].startswith("https://byse.example/e/")
+        assert host_rows["streamtape"]["url"].startswith("https://streamtape.example/v/")
+        assert host_rows["anonmp4"]["embed"].startswith("https://anonmp4.example/embed/")
+        assert host_rows["upvid"]["url"].startswith(mock.url)
         # delete_after_upload purges the local copy once every mirror exists
         assert row["local_path"] == ""
         assert not (wired.home / "media" / row["filename"]).exists() if row["filename"] else True
 
-    assert mock.state["files"]["doodstream"]
+    # Four mirrors take each film, so Doodstream is never needed as a fallback.
+    assert not mock.state["files"].get("doodstream")
     assert wired.db.job_counts()["download"]["done"] == 2
-    assert wired.db.job_counts()["upload"]["done"] == 6
+    assert wired.db.job_counts()["upload"]["done"] == 8
 
     kinds = {event["kind"] for event in wired.db.events(limit=50)}
     assert {"crawl", "download", "upload", "purge"} <= kinds
@@ -110,8 +112,8 @@ def test_paused_host_defers_only_that_mirror(wired, mock):
 
     media_id = int(download["media_id"])
     rows = wired.db.hosts_for(media_id)
-    assert rows["doodstream"]["status"] == "uploaded"
     assert rows["streamtape"]["status"] == "uploaded"
+    assert rows["anonmp4"]["status"] == "uploaded"
     assert "byse" not in rows or rows["byse"]["status"] != "uploaded"
     # A paused host is skipped, so the media counts as fully mirrored on the
     # hosts that are usable; the repair pass adds the paused one later.
@@ -136,14 +138,17 @@ def test_upload_failure_marks_media_downloaded(wired, mock):
     wired.pipeline.run_download_job(job)
     media_id = int(job["media_id"])
 
-    mock.route("POST", "/dood/upload", lambda req: (500, {"error": "boom"}, {}))
+    mock.route("PUT", "/uv/part/*", lambda req: (500, {"error": "boom"}, {}))
     drain(wired.pipeline, kinds=("upload",))
 
     rows = wired.db.hosts_for(media_id)
-    assert rows["doodstream"]["status"] == "failed"
-    assert rows["doodstream"]["error"]
+    assert rows["upvid"]["status"] == "failed"
+    assert rows["upvid"]["error"]
     assert rows["byse"]["status"] == "uploaded"
-    assert wired.db.media(media_id)["status"] in {"downloaded", "uploading"}
+    # One stubborn mirror does not hold the row hostage: three others already
+    # hold the film, and the retry keeps its place in the queue.
+    assert sum(1 for entry in rows.values() if entry["status"] == "uploaded") == 3
+    assert wired.db.media(media_id)["status"] in {"uploading", "uploaded", "purged"}
 
 
 def test_remote_worker_claims_and_completes_over_http(wired, mock):
@@ -167,7 +172,7 @@ def test_remote_worker_claims_and_completes_over_http(wired, mock):
         payload = claimed.json()
         job = payload["job"]
         assert payload["media"]["page_url"].endswith("/site/v/1")
-        assert set(payload["upload"]) == {"doodstream", "streamtape", "byse"}
+        assert set(payload["upload"]) == {"byse", "streamtape", "anonmp4", "upvid"}
 
         completed = client.post(
             "/api/worker/complete",
@@ -178,13 +183,14 @@ def test_remote_worker_claims_and_completes_over_http(wired, mock):
         assert completed.status_code == 200, completed.text
         body = completed.json()
         assert body["uploads"] == {
-            "doodstream": "ok",
-            "streamtape": "ok",
             "byse": "ok",
+            "streamtape": "ok",
+            "anonmp4": "ok",
+            "upvid": "ok",
         }
         media_id = body["media_id"]
         rows = wired.db.hosts_for(media_id)
-        assert len(rows) == 3
+        assert len(rows) == 4
         assert wired.db.job(int(job["id"]))["status"] == "done"
 
 
@@ -248,8 +254,8 @@ def test_maintenance_refills_lost_upload_jobs(wired, mock):
 
     wired.db.execute("DELETE FROM jobs WHERE kind = 'upload'")
     queued = wired.maintenance.refill_uploads()
-    assert queued == 3
-    assert wired.db.job_counts()["upload"]["queued"] == 3
+    assert queued == 4
+    assert wired.db.job_counts()["upload"]["queued"] == 4
     assert wired.db.media(media_id)["status"] == "uploading"
 
 
@@ -334,8 +340,8 @@ def test_a_file_larger_than_the_budget_fails_instead_of_waiting_forever(state, m
     assert state.db.job(job_id)["status"] == "failed"
 
 
-def test_a_file_over_the_dood_limit_skips_only_doodstream(wired, mock):
-    wired.settings.set("doodstream_max_mb", "1")
+def test_a_file_over_one_hosts_limit_skips_only_that_host(wired, mock):
+    wired.settings.set("byse_max_mb", "1")
     media_id = wired.db.add_media(page_url=f"{mock.url}/site/media/1", title="Big clip")
     path = wired.home / "big.mp4"
     path.write_bytes(b"0" * (2 * 1024 * 1024))
@@ -345,9 +351,10 @@ def test_a_file_over_the_dood_limit_skips_only_doodstream(wired, mock):
     drain(wired.pipeline)
 
     rows = wired.db.hosts_for(media_id)
-    assert rows["doodstream"]["status"] == "skipped"
-    assert "limit" in rows["doodstream"]["error"]
+    assert rows["byse"]["status"] == "skipped"
+    assert "limit" in rows["byse"]["error"]
     assert rows["streamtape"]["status"] == "uploaded"
+    assert rows["anonmp4"]["status"] == "uploaded"
     assert wired.db.media(media_id)["status"] in ("uploaded", "purged")
 
 

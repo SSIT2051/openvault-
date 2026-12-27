@@ -45,6 +45,11 @@ HOST_COLUMNS = {
         "url": "byse_url",
         "embed": "byse_embed",
     },
+    "anonmp4": {
+        "remote_id": "anonmp4_id",
+        "url": "anonmp4_url",
+        "embed": "anonmp4_embed",
+    },
     "byse_backup": {
         "remote_id": "byse_backup_id",
         "url": "byse_backup_url",

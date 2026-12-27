@@ -58,54 +58,6 @@ STATIC_DIR = Path(__file__).parent / "static"
 # A visitor upload lands on these two hosters only; Byse is for the crawler.
 PUBLIC_UPLOAD_HOSTS = ("streamtape", "doodstream")
 
-# A signed hoster link is good for about an hour; hold it just under that so a
-# viewer seeks within one session without re-resolving on every range request.
-PLAY_LINK_TTL = 45 * 60
-_play_links: dict[tuple[str, str], tuple[float, str]] = {}
-_play_lock = threading.Lock()
-# One proxied view is a whole video file pulled through this box, so the count
-# is capped: past it the player falls back to the hoster's own page.
-MAX_PLAY_STREAMS = 8
-_play_slots = threading.BoundedSemaphore(MAX_PLAY_STREAMS)
-
-
-def _forget_play_link(host: str, remote_id: str) -> None:
-    with _play_lock:
-        _play_links.pop((host, remote_id), None)
-
-
-def _play_direct_link(state: AppState, host: str, media: dict[str, Any], row: dict[str, Any]) -> str:
-    """The hoster's own file link, resolved for this server's address.
-
-    Doodstream has no such link (its download page is a captcha wall), and Byse
-    only hands one out with Premium API, so both answer with an empty string and
-    the caller falls back to the hoster's player.
-    """
-    remote_id = str((row or {}).get("remote_id") or "")
-    if not remote_id:
-        return ""
-    key = (host, remote_id)
-    now = time.time()
-    with _play_lock:
-        hit = _play_links.get(key)
-        if hit and hit[0] > now:
-            return hit[1]
-    client = hosts.clients(state.settings).get(host)
-    link = ""
-    try:
-        if host == "streamtape":
-            link = client.source_url(media, row) or ""
-        elif host == "byse":
-            link = client.stream_url(remote_id, viewer_ip="127.0.0.1") or ""
-    except Exception:
-        link = ""
-    if link:
-        with _play_lock:
-            _play_links[key] = (now + PLAY_LINK_TTL, link)
-            if len(_play_links) > 4096:
-                for stale in [k for k, v in _play_links.items() if v[0] <= now]:
-                    _play_links.pop(stale, None)
-    return link
 ALLOWED_UPLOAD_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".ts"}
 CORS_HEADERS = {"access-control-allow-origin": "*"}
 PUBLIC_PREFIXES = (
@@ -555,92 +507,6 @@ def create_app(state: AppState | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="no stream")
         return RedirectResponse(target, status_code=302)
 
-    @app.api_route("/api/public/play/{media_id}", methods=["GET", "HEAD"])
-    @app.api_route("/api/public/play/{media_id}/{slot}", methods=["GET", "HEAD"])
-    def public_play(media_id: int, request: Request, slot: int = 2):
-        """Stream the file through this server, so no hoster page loads.
-
-        The hoster's player is where the pop-ups and redirects come from; the
-        bytes themselves carry no advertising.
-        """
-        mapping = {1: "doodstream", 2: "streamtape", 3: "byse"}
-        host = mapping.get(int(slot))
-        if not host:
-            raise HTTPException(status_code=404, detail="bad slot")
-        media = state.db.media(media_id)
-        if not media:
-            raise HTTPException(status_code=404, detail="no stream")
-        row = (state.db.hosts_for(media_id) or {}).get(host) or {}
-        if (row or {}).get("status") not in ("uploaded", None):
-            raise HTTPException(status_code=404, detail="not mirrored")
-        target = _play_direct_link(state, host, media, row)
-        if not target:
-            raise HTTPException(status_code=409, detail="no direct link")
-
-        wanted = request.headers.get("range") or ""
-        held = request.method != "HEAD"
-        if held and not _play_slots.acquire(blocking=False):
-            raise HTTPException(status_code=503, detail="too many streams, try another mirror")
-        released = threading.Event()
-
-        def release() -> None:
-            if held and not released.is_set():
-                released.set()
-                _play_slots.release()
-
-        try:
-            upstream = requests.get(
-                target,
-                headers={"Range": wanted} if wanted else {},
-                stream=True,
-                timeout=(10, 90),
-                allow_redirects=True,
-            )
-        except requests.RequestException as exc:
-            release()
-            raise HTTPException(status_code=502, detail=f"hoster did not answer: {str(exc)[:80]}") from exc
-        if upstream.status_code == 416:
-            # A seek past the end is the browser's business, not a dead mirror.
-            upstream.close()
-            release()
-            return Response(
-                status_code=416, headers={"Content-Range": upstream.headers.get("Content-Range", "")}
-            )
-        if upstream.status_code >= 400:
-            upstream.close()
-            # The cached link may be the expired thing, not the file.
-            _forget_play_link(host, str((row or {}).get("remote_id") or ""))
-            release()
-            raise HTTPException(status_code=502, detail="hoster refused the stream")
-        headers = {
-            key: upstream.headers[key]
-            for key in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified")
-            if key in upstream.headers
-        }
-        headers.setdefault("Content-Type", "video/mp4")
-        headers["Accept-Ranges"] = "bytes"
-        headers["Cache-Control"] = "private, max-age=0, no-store"
-        headers["X-Robots-Tag"] = "noindex"
-        if not held:
-            upstream.close()
-            return Response(status_code=upstream.status_code, headers=headers)
-
-        def chunks():
-            try:
-                for chunk in upstream.iter_content(256 * 1024):
-                    if chunk:
-                        yield chunk
-            finally:
-                upstream.close()
-                release()
-
-        return StreamingResponse(
-            chunks(),
-            status_code=upstream.status_code,
-            headers=headers,
-            media_type=headers["Content-Type"],
-        )
-
     @app.get("/api/public/upvid/{media_id}")
     def public_upvid(media_id: int):
         hosts_rows = state.db.hosts_for(media_id)
@@ -652,15 +518,15 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/public/embed/{media_id}/{slot}")
     def public_embed(media_id: int, slot: int):
-        # Slots 1-3 are the mirrors the site links to. The rest are kept so a
-        # link handed out before the three-mirror redesign still resolves.
+        # Slots 1-5 are the mirrors the site links to, in priority order. The
+        # rest are kept so a link handed out before a redesign still resolves.
         mapping = {
-            1: "doodstream",
+            1: "byse",
             2: "streamtape",
-            3: "byse",
-            4: "byse",
+            3: "anonmp4",
+            4: "upvid",
+            5: "doodstream",
             6: "byse",
-            5: "hoster3",
             7: "byse_backup",
         }
         host = mapping.get(int(slot))
@@ -946,16 +812,18 @@ def create_app(state: AppState | None = None) -> FastAPI:
     @app.get("/api/hosts")
     def list_hosts():
         host_clients = hosts.clients(state.settings)
-        live = [h for h in hosts.MIRROR_HOSTS if h in hosts.HOSTS]
+        live = [h for h in (*hosts.MIRROR_HOSTS, *hosts.FALLBACK_HOSTS) if h in hosts.HOSTS]
         return {
             "hosts": {key: hosts.HOSTS[key].__dict__ for key in live},
             "configured": [h for h in hosts.configured_hosts(state.settings, host_clients) if h in live],
             "mirrors": hosts.upload_order(state.settings, host_clients),
+            "fallback": hosts.fallback_hosts(state.settings, host_clients),
             "active": [h for h in hosts.active_hosts(state.settings, host_clients) if h in live],
             "retired": sorted(set(hosts.HOSTS) - set(live)),
             "paused": {h: hosts.pause_until(state.settings, h) for h in live},
             "down": {h: hosts.down_until(state.settings, h) for h in live},
             "playback": {h: hosts.playback_ok(state.settings, h, host_clients) for h in live},
+            "counts": hosts.row_counts(state.db),
         }
 
     @app.post("/api/hosts/audit")
@@ -1269,45 +1137,23 @@ def _public_item(
             else ""
         ),
         "thumb_splash": bool(media.get("thumb_splash")),
-        "hd1_embed": "",
-        "hd1_open": "",
-        "hd2_embed": "",
-        "hd2_open": "",
-        "hd2_stream": "",
-        "hd2_type": "",
-        "hd2_play": "",
-        "hd3_embed": "",
-        "hd3_open": "",
-        "hd3_stream": "",
-        "hd3_type": "",
-        "hd3_play": "",
-        "play": "",
-        "backup_embed": "",
-        "backup_open": "",
-        "backup_stream": "",
-        "backup_type": "",
     }
-    if (host_rows.get("doodstream") or {}).get("url"):
-        item["hd1_embed"] = f"/api/public/embed/{media_id}/1"
-        item["hd1_open"] = f"/api/public/embed/{media_id}/1"
-    if (host_rows.get("streamtape") or {}).get("url"):
-        item["hd2_embed"] = f"/api/public/embed/{media_id}/2"
-        item["hd2_open"] = f"/api/public/embed/{media_id}/2"
-        if media.get("url"):
-            item["hd2_stream"] = f"/api/public/stream/{media_id}"
-            item["hd2_type"] = "hls"
-        if (host_rows.get("streamtape") or {}).get("remote_id"):
-            # Streamed by this server: no hoster page, so no ad breaks or pop-ups.
-            item["hd2_play"] = f"/api/public/play/{media_id}/2"
-    byse = host_rows.get("byse") or {}
-    if byse.get("embed") or byse.get("url"):
-        # Byse owns a player, so the copy is frameable instead of a download page.
-        item["hd3_open"] = str(byse.get("embed") or byse.get("url"))
-        item["hd3_embed"] = f"/api/public/embed/{media_id}/3"
-        item["hd3_type"] = "iframe"
-        if byse.get("remote_id"):
-            item["hd3_play"] = f"/api/public/play/{media_id}/3"
-    item["play"] = item["hd2_play"] or item["hd3_play"]
+    # One slot per mirror, in priority order. The site plays each hoster's own
+    # player; UpVid's copy is a plain CDN mp4, so it gets a video element. Every
+    # slot is present so the page can read a missing one as "not offered".
+    for slot in range(1, len(hosts.PUBLIC_SLOTS) + 1):
+        item[f"hd{slot}_embed"] = ""
+        item[f"hd{slot}_open"] = ""
+        item[f"hd{slot}_type"] = ""
+    for slot in range(1, len(hosts.PUBLIC_SLOTS) + 1):
+        host = hosts.PUBLIC_SLOTS.get(f"hd{slot}")
+        row = host_rows.get(host) or {}
+        target = str(row.get("embed") or row.get("url") or "")
+        if not target:
+            continue
+        item[f"hd{slot}_embed"] = f"/api/public/embed/{media_id}/{slot}"
+        item[f"hd{slot}_open"] = f"/api/public/embed/{media_id}/{slot}"
+        item[f"hd{slot}_type"] = "video" if host == "upvid" else "iframe"
     return item
 
 
@@ -1323,7 +1169,7 @@ def _worker_media(media: dict[str, Any]) -> dict[str, Any]:
 
 
 def _worker_upload_config(settings: Settings) -> dict[str, Any]:
-    """Keys a remote worker needs, for the three mirrors only.
+    """Keys a remote worker needs, for the mirror hosters only.
 
     A retired hoster can still have a key in the settings file; sending it here
     made nodes upload to a service the site no longer reads.
@@ -1389,6 +1235,7 @@ def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:
             "hd2": coverage["hd2"],
             "hd3": coverage["hd3"],
             "hd4": coverage["hd4"],
+            "hd5": coverage["hd5"],
             "backup": coverage["backup"],
         },
         "keepalive_at": state.settings.str("keepalive_at"),

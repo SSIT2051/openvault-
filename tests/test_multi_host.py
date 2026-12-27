@@ -82,16 +82,17 @@ def test_catalogue_advertises_the_third_mirror(state):
 
     row = {"id": 7, "title": "t", "page_url": "https://x.example/v/1"}
     rows = {
-        "doodstream": {"url": "https://dood.example/e/1", "status": "uploaded"},
         "byse": {"url": "https://byse.example/f/abc", "embed": "https://byse.example/e/abc"},
+        "doodstream": {"url": "https://dood.example/e/1", "status": "uploaded"},
     }
     item = api_mod._public_item(row, rows, live={"doodstream", "byse"})
+    # Byse now leads the page and Doodstream is the last slot.
     assert item["hd1_embed"] == "/api/public/embed/7/1"
-    assert item["hd3_open"] == "https://byse.example/e/abc"
-    assert item["hd3_embed"] == "/api/public/embed/7/3"
-    assert item["hd3_type"] == "iframe"
-    # A hoster that is not one of the three mirrors is never advertised.
-    assert "hd4_open" not in item
+    assert item["hd1_type"] == "iframe"
+    assert item["hd5_embed"] == "/api/public/embed/7/5"
+    # A slot nobody filled stays empty rather than missing.
+    assert item["hd3_open"] == "" and item["hd3_embed"] == ""
+    assert "hd1_open" in item and item["hd1_open"] == "/api/public/embed/7/1"
 
 
 def test_rows_imported_without_a_site_get_the_site_that_owns_their_url(state):
