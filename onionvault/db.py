@@ -171,6 +171,13 @@ class Db:
             }
             if "run_after" not in columns:
                 self.execute("ALTER TABLE jobs ADD COLUMN run_after TEXT NOT NULL DEFAULT ''")
+            if "started_at" not in columns:
+                self.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''")
+                # Attempts already running get a fresh window from now, not from
+                # whenever they were claimed under the old schema.
+                self.execute(
+                    "UPDATE jobs SET started_at = updated_at WHERE status = 'running' AND started_at = ''"
+                )
 
     def close(self) -> None:
         conn = getattr(self._local, "conn", None)
@@ -626,11 +633,11 @@ class Db:
         pinned = "" if local_only else "AND COALESCE(json_extract(payload, '$.local_only'), 0) = 0 "
         row = self.one(
             "UPDATE jobs SET status = 'running', node = ?, lease_id = ?, heartbeat_at = ?, "
-            "attempts = attempts + 1, updated_at = ?, error = '' "
+            "attempts = attempts + 1, updated_at = ?, started_at = ?, error = '' "
             "WHERE id = (SELECT id FROM jobs WHERE kind = ? AND status = 'queued' "
             "AND (run_after = '' OR run_after <= ?) " + pinned + "ORDER BY id LIMIT 1) "
             "RETURNING *",
-            (node, lease, now, now, kind, now),
+            (node, lease, now, now, now, kind, now),
         )
         return row
 
@@ -816,6 +823,32 @@ class Db:
             # The node died; another one should pick the work up at once.
             self.job_defer(job["id"], "lease expired", backoff_seconds=0)
         return len(stale)
+
+    def expire_long_jobs(self, max_minutes: int) -> int:
+        """Fail attempts that have been running far longer than any download takes.
+
+        A jav.guru page whose player never resolves sat in a slot for nine hours
+        while its worker kept heart-beating, so the queue looked idle and three
+        slots were gone. The lease check cannot see this: the heartbeat is fresh
+        because the same attempt is still alive. Returns how many were expired.
+        """
+        if max_minutes <= 0:
+            return 0
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=max_minutes)).isoformat(
+            timespec="seconds"
+        )
+        expired = 0
+        for job in self.running_jobs():
+            started = job.get("started_at") or job["updated_at"]
+            if started and started >= cutoff:
+                continue
+            reason = f"gave up after {max_minutes} minutes"
+            status = self.job_fail(int(job["id"]), reason, retry=False)
+            media_id = int(job.get("media_id") or 0)
+            if media_id:
+                self.set_status(media_id, "failed" if status == "failed" else "pending", reason)
+            expired += 1
+        return expired
 
     def reset_all_running(self, reason: str = "control restart") -> int:
         jobs = self.running_jobs()

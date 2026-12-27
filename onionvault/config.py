@@ -42,6 +42,7 @@ DEFAULTS: dict[str, Any] = {
     "monitor_workers": 1,
     "sequential_mode": False,
     "max_download_queue": 1000,
+    "max_job_minutes": 120,
     "max_download_attempts": 3,
     # A site that mints a tracking token per visit stores the same video again;
     # this pass folds those rows back into one.

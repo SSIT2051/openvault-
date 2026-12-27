@@ -341,3 +341,20 @@ def test_a_remote_node_is_not_handed_a_pinned_job(tmp_path):
     assert db.claim_job("download", "vps-node") is None
     job = db.claim_job("download", "sandbox", local_only=True)
     assert int(job["media_id"]) == int(pinned)
+
+
+def test_expire_long_jobs_frees_a_slot_that_never_finishes(state):
+    """A download that hangs heart-beats forever and holds its slot."""
+    site = state.db.add_site("https://hang.example/", adapter="html-list", depth=1, max_pages=2)
+    state.db.add_media("https://hang.example/v/1", site_id=site, title="stuck")
+    state.db.queue_downloads(2)
+    job = state.db.claim_job("download", "sandbox")
+    assert state.db.expire_long_jobs(120) == 0
+
+    state.db.execute(
+        "UPDATE jobs SET started_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (job["id"],)
+    )
+    assert state.db.expire_long_jobs(120) == 1
+    assert state.db.job(int(job["id"]))["status"] == "failed"
+    assert state.db.media(int(job["media_id"]))["status"] == "failed"
+    assert "gave up after 120 minutes" in state.db.job(int(job["id"]))["error"]

@@ -128,6 +128,7 @@ class Maintenance:
     def tick(self, *, force: bool = False) -> dict[str, Any]:
         out: dict[str, Any] = {"at": utcnow()}
         out["stale_jobs"] = self.db.reset_stale_jobs(self.settings.int("job_lease_seconds"))
+        out["expired_jobs"] = self.db.expire_long_jobs(self.settings.int("max_job_minutes"))
         out["pruned_nodes"] = self.db.prune_nodes()
         out["rescued_downloads"] = self.rescue_stale_downloads()
         out["adopted"] = self.adopt_stray_files()
