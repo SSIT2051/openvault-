@@ -1,260 +1,219 @@
-(() => {
+(function () {
   'use strict';
 
-  const storedApi = localStorage.getItem('onionvault_api') || '';
-  const apiOverride = new URLSearchParams(location.search).get('api') ||
-    (/prod-runtime\.all-hands\.dev|\/\/work-\d/.test(storedApi) ? '' : storedApi);
-  const API = (apiOverride || 'https://onionvault-api.pns2051gaimer.workers.dev').replace(/\/+$/, '');
-  const PAGE_SIZE = 24;
-  const JUNK_TAGS = new Set([
-    'all tags', 'hd videos', 'videos', 'video', 'porn', 'sex', 'free porn',
-    'watch free', 'full video', 'new', 'latest', 'best', 'old'
-  ]);
+  const API = 'https://onionvault-api.pns2051gaimer.workers.dev';
+  const PAGE = 24;
+  const JUNK = new Set(['hd', 'hq', 'full', 'free', 'new', 'latest', 'best', 'porn', 'sex', 'video', 'videos', 'watch', 'update', 'uncensored']);
+  const SORTS = { latest: 'Latest videos', best: 'Most popular', old: 'Oldest' };
+  const state = { q: '', tag: '', sort: 'latest', page: 1, pages: 1, items: [], home: true };
 
-  const state = { q: '', tag: '', sort: 'latest', page: 1, pages: 1, items: [] };
-  const visibleTags = (tags) => (tags || []).filter((t) => {
-    const tag = String(t || '').trim();
-    return tag && tag.length <= 24 && /^[\x20-\x7E]+$/.test(tag);
-  });
   const el = (id) => document.getElementById(id);
+  const esc = (v) => String(v == null ? '' : v);
+  const url = (p) => (!p ? '' : /^https?:/i.test(p) ? p : API + p);
+
   const grid = el('grid');
   const empty = el('empty');
   const loadMore = el('load-more');
-  const resultLabel = el('result-label');
+  const label = el('result-label');
+  const title = el('result-title');
   const clearFilters = el('clear-filters');
-  document.querySelectorAll('.dashboard-link').forEach((node) => { node.href = API + '/dashboard'; });
+  const searchForm = el('search-form');
   const searchInput = el('search-input');
-  const searchClear = el('search-clear');
-  const sortSelect = el('sort-select');
   const tagList = el('tag-list');
-  const player = el('player');
-  const video = el('player-video');
-  const frame = el('player-frame');
-  const playerLoading = el('player-loading');
-  const playerMode = el('player-mode');
-  const playerError = el('player-error');
-  const controls = el('player-controls');
-  let requestSeq = 0;
-  let activeItem = null;
-  let activeSource = '';
-  let searchTimer = 0;
+  const slider = el('slider');
+  const featured = el('featured');
+  const popularSection = el('popular-section');
+  const popularGrid = el('popular-grid');
+  const miniList = el('mini-list');
+  const catList = el('cat-list');
+  const toastEl = el('toast');
+
+  let seq = 0;
   let toastTimer = 0;
-  let playerTimer = 0;
+  let slideTimer = 0;
   let hls = null;
-  let meta = null;
+  let activeItem = null;
+  let activeSource = null;
 
-  const esc = (value) => String(value == null ? '' : value);
-  const mediaUrl = (path) => !path ? '' : (/^https?:\/\//i.test(path) ? path : API + path);
-  const cleanTitle = (title) => esc(title)
-    .replace(/\s*[-–—|⋆]\s*(Jav Guru|Cosplaytele|91porna|91porn|Pornhub|XVideos|XNXX).*$/i, '')
-    .replace(/\s+/g, ' ')
-    .trim();
+  // ------------------------------------------------------------ formatting
 
-  function humanDuration(seconds) {
-    const n = Number(seconds) || 0;
-    if (!n) return '';
-    const h = Math.floor(n / 3600);
-    const m = Math.floor((n % 3600) / 60);
-    const s = Math.floor(n % 60);
-    return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-             : `${m}:${String(s).padStart(2, '0')}`;
+  function duration(seconds) {
+    const total = Math.round(Number(seconds) || 0);
+    if (!total) return '';
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
   }
 
-  function humanCount(n) {
-    n = Number(n) || 0;
-    if (n >= 1e6) return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(/\.0$/, '') + 'm';
-    if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1).replace(/\.0$/, '') + 'k';
-    return String(n);
+  function count(n) {
+    const value = Number(n) || 0;
+    if (value >= 1e6) return (value / 1e6).toFixed(1).replace('.0', '') + 'M';
+    if (value >= 1e3) return (value / 1e3).toFixed(1).replace('.0', '') + 'K';
+    return String(value);
   }
 
-  function timeAgo(iso) {
-    if (!iso) return '';
-    const t = Date.parse(iso);
-    if (!Number.isFinite(t)) return '';
-    const diff = Math.max(0, Date.now() - t);
-    const days = Math.floor(diff / 86400000);
-    if (days < 1) return 'today';
-    if (days < 30) return `${days}d ago`;
-    const months = Math.floor(days / 30);
-    if (months < 12) return `${months}mo ago`;
-    return `${Math.floor(months / 12)}y ago`;
+  function ago(iso) {
+    const then = Date.parse(iso || '');
+    if (!then) return '';
+    const days = Math.floor((Date.now() - then) / 86400000);
+    if (days <= 0) return 'today';
+    if (days === 1) return 'yesterday';
+    if (days < 30) return days + ' days ago';
+    if (days < 365) return Math.round(days / 30) + ' months ago';
+    return Math.round(days / 365) + ' years ago';
   }
 
-  function showToast(message) {
-    const toast = el('toast');
-    toast.textContent = message;
-    toast.classList.add('show');
+  function clean(text) {
+    return esc(text)
+      .replace(/\[[^\]]{0,24}\]|\([^)]{0,24}\)\s*$|\b(HD|UHD|4K|1080p|720p|480p)\b/gi, ' ')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+  }
+
+  function tags(items) {
+    return (items || []).filter((t) => {
+      const tag = String(t || '').trim().toLowerCase();
+      return tag && tag.length < 20 && !JUNK.has(tag) && /^[\x20-\x7e]+$/.test(tag);
+    });
+  }
+
+  function mirrors(item) {
+    const out = [];
+    if (item.hd1_embed) out.push({ key: 'hd1', label: 'HD 1', host: 'Doodstream', kind: 'embed', embed: url(item.hd1_embed), open: url(item.hd1_open) });
+    if (item.hd2_embed) out.push({ key: 'hd2', label: 'HD 2', host: 'Streamtape', kind: 'embed', embed: url(item.hd2_embed), open: url(item.hd2_open), stream: url(item.hd2_stream), type: item.hd2_type });
+    if (item.hd3_embed) out.push({ key: 'hd3', label: 'HD 3', host: 'Byse', kind: 'embed', embed: url(item.hd3_embed), open: url(item.hd3_open) });
+    return out;
+  }
+
+  function toast(message) {
+    if (!toastEl) return;
+    toastEl.textContent = message;
+    toastEl.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
   }
 
-  function setHash(extra = {}) {
-    const params = new URLSearchParams();
-    if (state.q) params.set('q', state.q);
-    if (state.tag) params.set('tag', state.tag);
-    if (state.sort !== 'latest') params.set('sort', state.sort);
-    if (extra.v) params.set('v', extra.v);
-    const hash = params.toString();
-    history.replaceState(null, '', hash ? '#' + hash : location.pathname + location.search);
-  }
+  // ------------------------------------------------------------ cards
 
-  function readHash() {
-    const params = new URLSearchParams(location.hash.replace(/^#/, ''));
-    state.q = params.get('q') || '';
-    state.tag = params.get('tag') || '';
-    state.sort = params.get('sort') || 'latest';
-    return params.get('v') || '';
-  }
-
-  function syncControls() {
-    searchInput.value = state.q;
-    searchClear.hidden = !state.q;
-    sortSelect.value = state.sort;
-    [...document.querySelectorAll('.navlink')].forEach((b) => {
-      const tag = b.dataset.tag || '';
-      const sort = b.dataset.sort || '';
-      b.classList.toggle('is-active', tag ? tag === state.tag : (!state.tag && sort === state.sort));
-    });
-    [...tagList.querySelectorAll('.tag')].forEach((b) => {
-      b.classList.toggle('is-active', (b.dataset.tag || '') === state.tag);
-    });
-    const filtered = Boolean(state.q || state.tag || state.sort !== 'latest');
-    clearFilters.hidden = !filtered;
-  }
-
-  function skeleton() {
-    grid.replaceChildren();
-    for (let i = 0; i < 8; i++) {
-      const card = document.createElement('div');
-      card.className = 'card skeleton';
-      const thumb = document.createElement('div');
-      thumb.className = 'thumb';
-      const line = document.createElement('div');
-      line.className = 'line';
-      const shortLine = document.createElement('div');
-      shortLine.className = 'line short';
-      card.append(thumb, line, shortLine);
-      grid.append(card);
-    }
-  }
-
-  function makeBadge(label, kind) {
-    const span = document.createElement('span');
-    span.className = 'badge ' + kind;
-    span.textContent = label;
-    return span;
-  }
-
-  function cardFor(item) {
-    const card = document.createElement('article');
-    card.className = 'card';
-
-    const link = document.createElement('a');
-    link.className = 'card-link';
-    link.href = '#v=' + item.id;
-    link.addEventListener('click', (event) => {
-      event.preventDefault();
-      openPlayer(item);
-    });
-
-    const thumb = document.createElement('div');
-    thumb.className = 'thumb' + (item.thumb_splash ? ' splash' : '');
+  function thumbFor(item, eager) {
+    const box = document.createElement('div');
+    box.className = 'thumb';
     const fallback = document.createElement('div');
     fallback.className = 'thumb-fallback';
-    fallback.textContent = 'OV';
-    thumb.append(fallback);
-
+    const initial = (clean(item.title) || 'OV').replace(/[^\p{L}\p{N}]/gu, '').slice(0, 2) || 'OV';
+    fallback.textContent = initial;
+    const hue = (Number(item.id) * 47) % 360;
+    fallback.style.background =
+      `linear-gradient(135deg, hsl(${hue} 28% 22%) 0%, hsl(${(hue + 40) % 360} 30% 13%) 100%)`;
+    box.append(fallback);
     if (item.thumb) {
       const img = document.createElement('img');
-      img.loading = item.id > 6 ? 'lazy' : 'eager';
+      img.src = url(item.thumb);
+      img.alt = '';
+      img.loading = eager ? 'eager' : 'lazy';
       img.decoding = 'async';
       img.referrerPolicy = 'no-referrer';
-      img.alt = '';
-      img.src = mediaUrl(item.thumb);
+      img.width = 320;
+      img.height = 200;
+      if (eager) img.fetchPriority = 'high';
       img.addEventListener('load', () => fallback.remove(), { once: true });
       img.addEventListener('error', () => img.remove(), { once: true });
-      thumb.append(img);
+      box.append(img);
     }
-
-    const badges = document.createElement('div');
-    badges.className = 'badges';
-    if (item.hd1_embed) badges.append(makeBadge('HD 1', 'ds'));
-    if (item.hd2_embed || item.hd2_stream) badges.append(makeBadge('HD 2', 'st'));
-    if (item.hd3_embed || item.hd3_stream) badges.append(makeBadge('HD 3', 'up'));
-    if (item.hd4_embed) badges.append(makeBadge('HD 4', 'by'));
-    if (item.hd5_embed || item.backup_embed) badges.append(makeBadge('Backup', 'bk'));
-    thumb.append(badges);
-
-    // Hover previews use the direct native Streamtape stream. The host's own
-    // video element renders the first frames; no custom player is involved.
-    const previewSrc = item.hd2_stream;
-    if (previewSrc) {
-      let preview = null;
-      let previewTimer = 0;
-      thumb.addEventListener('pointerenter', () => {
-        if (preview) return;
-        previewTimer = setTimeout(() => {
-          preview = document.createElement('video');
-          preview.className = 'card-preview';
-          preview.muted = true;
-          preview.loop = true;
-          preview.playsInline = true;
-          preview.preload = 'metadata';
-          preview.src = mediaUrl(previewSrc);
-          preview.addEventListener('loadeddata', () => {
-            if (!preview || !preview.isConnected) return;
-            thumb.classList.add('previewing');
-            preview.play().catch(() => {});
-          });
-          thumb.append(preview);
-        }, 280);
-      });
-      thumb.addEventListener('pointerleave', () => {
-        clearTimeout(previewTimer);
-        thumb.classList.remove('previewing');
-        if (preview) {
-          preview.pause();
-          preview.removeAttribute('src');
-          preview.load();
-          preview.remove();
-          preview = null;
-        }
-      });
-    }
-
-    const duration = humanDuration(item.duration);
-    if (duration) {
+    const time = duration(item.duration);
+    if (time) {
       const badge = document.createElement('span');
       badge.className = 'duration';
-      badge.textContent = duration;
-      thumb.append(badge);
+      badge.textContent = time;
+      box.append(badge);
     }
-
-    const title = document.createElement('h3');
-    title.className = 'card-title';
-    title.textContent = cleanTitle(item.title) || 'Untitled video';
-
-    const metaLine = document.createElement('p');
-    metaLine.className = 'card-meta';
-    const views = document.createElement('span');
-    views.textContent = humanCount(item.views) + ' views';
-    const dot = document.createElement('span');
-    dot.className = 'dot';
-    dot.textContent = '·';
-    const age = document.createElement('span');
-    age.textContent = timeAgo(item.created_at);
-    metaLine.append(views, dot, age);
-
-    const tags = document.createElement('p');
-    tags.className = 'card-tags';
-    tags.textContent = visibleTags(item.tags).slice(0, 4).join(' · ');
-
-    link.append(thumb, title, metaLine, tags);
-    card.append(link);
-    return card;
+    const list = mirrors(item);
+    if (list.length) {
+      const hd = document.createElement('span');
+      hd.className = 'hd-mark';
+      hd.textContent = 'HD';
+      box.append(hd);
+    }
+    return box;
   }
 
-  async function fetchJSON(path) {
+  function open(item) {
+    if (item && item.id) location.hash = 'v=' + item.id;
+    showPlayer(item);
+  }
+
+  function card(item, eager) {
+    const wrap = document.createElement('article');
+    wrap.className = 'card';
+    const link = document.createElement('a');
+    link.className = 'card-link';
+    link.href = '/?v=' + item.id;
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      open(item);
+    });
+
+    const h3 = document.createElement('h3');
+    h3.className = 'card-title';
+    h3.textContent = clean(item.title) || 'Untitled video';
+
+    const meta = document.createElement('p');
+    meta.className = 'card-meta';
+    const bits = [];
+    if (Number(item.views) > 0) bits.push(`${count(item.views)} views`);
+    bits.push(ago(item.created_at) || 'new');
+    const hosts = mirrors(item).length;
+    if (hosts) bits.push(`${hosts} mirror${hosts > 1 ? 's' : ''}`);
+    meta.textContent = bits.join(' · ');
+
+    link.append(thumbFor(item, eager), h3, meta);
+
+    const tagText = tags(item.tags).slice(0, 3).join(' · ');
+    if (tagText) {
+      const line = document.createElement('p');
+      line.className = 'card-tags';
+      line.textContent = tagText;
+      link.append(line);
+    }
+    wrap.append(link);
+    return wrap;
+  }
+
+  function mini(item) {
+    const li = document.createElement('li');
+    const link = document.createElement('a');
+    link.className = 'mini';
+    link.href = '/?v=' + item.id;
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      open(item);
+    });
+    const h3 = document.createElement('h3');
+    h3.textContent = clean(item.title) || 'Untitled video';
+    const meta = document.createElement('span');
+    meta.className = 'mini-meta';
+    meta.textContent = `${count(item.views)} views`;
+    const body = document.createElement('div');
+    body.append(h3, meta);
+
+    const box = thumbFor(item, false);
+    box.className = 'mini-thumb';
+    const time = duration(item.duration);
+    if (time) {
+      const badge = document.createElement('span');
+      badge.className = 'duration';
+      badge.textContent = time;
+      box.append(badge);
+    }
+    link.append(box, body);
+    li.append(link);
+    return li;
+  }
+
+  // ------------------------------------------------------------ data
+
+  async function getJSON(path) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20000);
     try {
@@ -266,460 +225,475 @@
     }
   }
 
-  async function load(reset = true) {
+  function skeletons(target, n) {
+    target.replaceChildren();
+    for (let i = 0; i < n; i += 1) {
+      const item = document.createElement('article');
+      item.className = 'card';
+      item.innerHTML = '<div class="thumb"></div><h3 class="card-title"></h3><p class="card-meta"></p>';
+      target.append(item);
+    }
+  }
+
+  async function load(reset) {
     if (reset) {
       state.page = 1;
       state.items = [];
-      skeleton();
+      skeletons(grid, 8);
     }
-    const seq = ++requestSeq;
-    const params = new URLSearchParams({ page: state.page, limit: PAGE_SIZE, sort: state.sort });
+    const ticket = ++seq;
+    const params = new URLSearchParams({ page: state.page, limit: PAGE, sort: state.sort });
     if (state.q) params.set('q', state.q);
     if (state.tag) params.set('tag', state.tag);
 
     try {
-      const data = await fetchJSON('/api/public/catalog?' + params.toString());
-      if (seq !== requestSeq) return;
+      const data = await getJSON('/api/public/catalog?' + params);
+      if (ticket !== seq) return;
       state.pages = data.pages || 1;
       state.items = reset ? data.items : state.items.concat(data.items);
       if (reset) grid.replaceChildren();
-      data.items.forEach((item) => grid.append(cardFor(item)));
-      const start = (data.page - 1) * data.limit + 1;
-      const end = Math.min(data.total, start + data.items.length - 1);
-      resultLabel.textContent = data.total
-        ? `${data.total.toLocaleString()} videos${state.q ? ` for “${state.q}”` : ''} · showing ${start}–${end}`
-        : 'No videos';
+      data.items.forEach((item, index) => grid.append(card(item, index < 4)));
+      const first = (data.page - 1) * (data.limit || PAGE) + 1;
+      const last = Math.min(data.total, first + data.items.length - 1);
+      label.textContent = data.total
+        ? `${data.total.toLocaleString()} videos${state.q ? ` for “${state.q}”` : ''} · showing ${first}–${last}`
+        : 'Nothing here yet';
       empty.hidden = data.total !== 0;
       loadMore.hidden = data.page >= data.pages || data.total === 0;
+      clearFilters.hidden = !(state.q || state.tag || state.sort !== 'latest');
+      if (reset) setHash();
     } catch (error) {
-      if (seq !== requestSeq) return;
+      if (ticket !== seq) return;
       grid.replaceChildren();
       empty.hidden = false;
       loadMore.hidden = true;
-      resultLabel.textContent = 'Could not load the library';
-      showToast('Connection failed. Try again.');
+      label.textContent = 'Could not load the library';
+      toast('Connection failed — try again.');
     }
   }
 
-  function renderTags(tags) {
-    tagList.replaceChildren();
-    const chips = [{ tag: 'japanese', count: tags.find((t) => t.tag === 'japanese')?.count || 0 }];
-    const seen = new Set(['japanese']);
-    for (const item of tags) {
-      const tag = String(item.tag || '').trim();
-      if (!tag || tag.length > 24 || !/^[\x20-\x7E]+$/.test(tag)) continue;
-      if (seen.has(tag.toLowerCase()) || JUNK_TAGS.has(tag.toLowerCase())) continue;
-      seen.add(tag.toLowerCase());
-      chips.push(item);
-      if (chips.length >= 14) break;
+  // The thumb proxy answers with an SVG placeholder when a row has no usable
+  // picture, so a hero candidate is only used once its bytes prove to be a
+  // real image.
+  async function heroItems(items) {
+    const candidates = items.filter((item) => item.thumb).slice(0, 10);
+    const checked = await Promise.all(
+      candidates.map(async (item) => {
+        try {
+          const response = await fetch(url(item.thumb), { cache: 'force-cache' });
+          const type = response.headers.get('content-type') || '';
+          return type.startsWith('image/') && !type.includes('svg') ? item : null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+    // With too few real pictures the hero would be a large empty panel, so the
+    // page simply starts at the grid instead.
+    const good = checked.filter(Boolean);
+    return good.length >= 2 ? good.slice(0, 6) : [];
+  }
+
+  async function loadSidebar() {
+    const widget = miniList.closest('.widget');
+    try {
+      const best = await getJSON('/api/public/catalog?limit=12&sort=best');
+      const items = best.items || [];
+      miniList.replaceChildren();
+      items.slice(0, 5).forEach((item) => miniList.append(mini(item)));
+      popularGrid.replaceChildren();
+      items.slice(0, 8).forEach((item) => popularGrid.append(card(item, false)));
+      popularSection.hidden = !items.length;
+      if (widget) widget.hidden = !items.length;
+    } catch (error) {
+      popularSection.hidden = true;
+      if (widget) widget.hidden = true;
     }
-    for (const item of chips) {
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'tag' + (item.tag === 'japanese' ? ' tag-jp' : '');
-      button.dataset.tag = item.tag;
-      button.textContent = item.tag === 'japanese' ? 'Japanese' : item.tag;
-      button.title = `${item.count.toLocaleString()} videos`;
-      button.addEventListener('click', () => {
-        state.tag = state.tag === item.tag ? '' : item.tag;
-        if (state.tag === 'japanese') state.sort = 'latest';
-        setHash();
-        syncControls();
-        load();
+  }
+
+  async function loadHome() {
+    if (state.q || state.tag) {
+      featured.hidden = true;
+      return;
+    }
+    try {
+      const latest = await getJSON('/api/public/catalog?limit=8&sort=latest');
+      renderSlider(await heroItems(latest.items || []));
+    } catch (error) {
+      featured.hidden = true;
+    }
+  }
+
+  function renderSlider(items) {
+    if (!items.length) {
+      featured.hidden = true;
+      return;
+    }
+    slider.replaceChildren();
+    slider.scrollLeft = 0;
+    items.slice(0, 6).forEach((item, index) => {
+      const slide = document.createElement('a');
+      slide.className = 'slide';
+      slide.href = '/?v=' + item.id;
+      slide.addEventListener('click', (event) => {
+        event.preventDefault();
+        open(item);
       });
-      tagList.append(button);
+      if (item.thumb) {
+        const img = document.createElement('img');
+        img.src = url(item.thumb);
+        img.alt = '';
+        img.decoding = 'async';
+        img.referrerPolicy = 'no-referrer';
+        if (index === 0) {
+          img.fetchPriority = 'high';
+        } else {
+          img.loading = 'lazy';
+        }
+        img.addEventListener('error', () => img.remove(), { once: true });
+        slide.append(img);
+      }
+      const body = document.createElement('div');
+      body.className = 'slide-body';
+      const kicker = document.createElement('span');
+      kicker.className = 'kicker';
+      kicker.textContent = index === 0 ? 'Featured' : 'New';
+      const h2 = document.createElement('h2');
+      h2.textContent = clean(item.title) || 'Untitled video';
+      const meta = document.createElement('p');
+      const parts = [duration(item.duration) || 'HD'];
+      if (Number(item.views) > 0) parts.push(`${count(item.views)} views`);
+      const mirrorCount = mirrors(item).length;
+      if (mirrorCount) parts.push(`${mirrorCount} mirror${mirrorCount > 1 ? 's' : ''}`);
+      meta.textContent = parts.join(' · ');
+      body.append(kicker, h2, meta);
+      slide.append(body);
+      slider.append(slide);
+    });
+    featured.hidden = false;
+    clearInterval(slideTimer);
+    slideTimer = setInterval(() => {
+      if (document.hidden) return;
+      const width = slider.clientWidth;
+      const next = slider.scrollLeft + width >= slider.scrollWidth - 8 ? 0 : slider.scrollLeft + width;
+      slider.scrollTo({ left: next, behavior: 'smooth' });
+    }, 7000);
+  }
+
+  async function loadMeta() {
+    try {
+      const data = await getJSON('/api/public/catalog/meta');
+      const chips = (data.tags || [])
+        .map((row) => ({ tag: String(row.tag || '').trim(), count: Number(row.count) || 0 }))
+        .filter((row) => row.tag && row.tag.length < 20 && /^[\x20-\x7e]+$/.test(row.tag) && !JUNK.has(row.tag.toLowerCase()))
+        .slice(0, 10);
+
+      tagList.replaceChildren();
+      chips.forEach((row) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'tag';
+        button.textContent = row.tag;
+        button.title = `${row.count.toLocaleString()} videos`;
+        button.addEventListener('click', () => {
+          state.tag = state.tag === row.tag ? '' : row.tag;
+          state.home = !state.tag;
+          syncChips();
+          load(true);
+          if (state.tag) window.scrollTo({ top: el('results-section').offsetTop - 70, behavior: 'smooth' });
+        });
+        button.dataset.tag = row.tag;
+        tagList.append(button);
+      });
+
+      catList.replaceChildren();
+      chips.slice(0, 8).forEach((row) => {
+        const li = document.createElement('li');
+        const link = document.createElement('a');
+        link.href = `/?tag=${encodeURIComponent(row.tag)}`;
+        link.addEventListener('click', (event) => {
+          event.preventDefault();
+          state.tag = row.tag;
+          searchInput.value = '';
+          state.q = '';
+          syncChips();
+          load(true);
+        });
+        const name = document.createElement('span');
+        name.textContent = row.tag;
+        const n = document.createElement('span');
+        n.className = 'count';
+        n.textContent = count(row.count);
+        link.append(name, n);
+        li.append(link);
+        catList.append(li);
+      });
+    } catch (error) {
+      /* the catalogue still works without the sidebar */
     }
-    syncControls();
   }
 
-  function sourceList(item) {
-    const out = [];
-    if (item.hd1_embed) out.push({
-      key: 'hd1', label: 'Doodstream', kind: 'embed',
-      embed: mediaUrl(item.hd1_embed), open: mediaUrl(item.hd1_open),
+  function syncChips() {
+    tagList.querySelectorAll('.tag').forEach((chip) => {
+      chip.classList.toggle('is-active', chip.dataset.tag === state.tag);
     });
-    if (item.hd2_embed) out.push({
-      key: 'hd2', label: 'Streamtape', kind: 'embed',
-      embed: mediaUrl(item.hd2_embed), open: mediaUrl(item.hd2_open),
-    });
-    // UpVid direct CDN URLs expire; its frameable /e/ player is stable and
-    // still uses the host's own video controls.
-    if (item.hd3_embed) out.push({
-      key: 'hd3', label: 'UpVid', kind: 'embed',
-      embed: mediaUrl(item.hd3_embed), open: mediaUrl(item.hd3_open),
-    });
-    else if (item.hd3_stream) out.push({
-      key: 'hd3', label: 'UpVid', kind: 'stream', stream: mediaUrl(item.hd3_stream),
-      type: 'video', native: true, open: mediaUrl(item.hd3_open),
-    });
-    if (item.hd4_embed) out.push({
-      key: 'hd4', label: 'Byse', kind: 'embed',
-      embed: mediaUrl(item.hd4_embed), open: mediaUrl(item.hd4_open),
-    });
-    if (item.hd5_embed || item.backup_embed) out.push({
-      key: 'hd5', label: 'Byse backup', kind: 'embed',
-      embed: mediaUrl(item.hd5_embed || item.backup_embed),
-      open: mediaUrl(item.hd5_open || item.backup_open),
-    });
-    return out;
+    title.textContent = state.q ? `Search: ${state.q}` : state.tag ? `Category: ${state.tag}` : (SORTS[state.sort] || 'Latest videos');
   }
 
-  function preferredSource(sources) {
-    const saved = localStorage.getItem('ov_source') || '';
-    // UpVid is the primary hoster; Streamtape and Doodstream are fallbacks.
-    if (saved && saved !== 'hd1') {
-      const match = sources.find((s) => s.key === saved);
-      if (match) return match;
+  function setHash() {
+    const params = new URLSearchParams();
+    if (state.q) params.set('q', state.q);
+    if (state.tag) params.set('tag', state.tag);
+    if (state.sort && state.sort !== 'latest') params.set('sort', state.sort);
+    const query = params.toString();
+    if (location.hash.startsWith('#v=')) return;
+    history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
+  }
+
+  function readQuery() {
+    const params = new URLSearchParams(location.search);
+    state.q = params.get('q') || '';
+    state.tag = params.get('tag') || '';
+    state.sort = SORTS[params.get('sort')] ? params.get('sort') : (params.get('sort') === 'random' ? 'random' : 'latest');
+    state.home = !state.q && !state.tag;
+    searchInput.value = state.q;
+    syncChips();
+  }
+
+  // ------------------------------------------------------------ player
+
+  function loadHls() {
+    if (window.Hls) return Promise.resolve(window.Hls);
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js';
+      script.onload = () => resolve(window.Hls);
+      script.onerror = reject;
+      document.head.append(script);
+    });
+  }
+
+  function stage() {
+    if (hls) {
+      hls.destroy();
+      hls = null;
     }
-    return sources.find((s) => s.key === 'hd3')
-      || sources.find((s) => s.key === 'hd2')
-      || sources.find((s) => s.key === 'hd1')
-      || sources.find((s) => s.key === 'hd4')
-      || sources.find((s) => s.key === 'hd5')
-      || sources[0];
-  }
-
-  function setMode(label) {
-    if (playerMode) playerMode.textContent = label;
-  }
-
-  function resetStage() {
-    if (hls) { hls.destroy(); hls = null; }
+    const video = el('player-video');
+    const frame = el('player-frame');
     video.pause();
     video.removeAttribute('src');
     video.load();
-    video.controls = true;
     video.hidden = false;
     frame.hidden = true;
     frame.src = 'about:blank';
-    if (playerError) playerError.hidden = true;
-    // Native host players and the browser's <video controls> replace the old
-    // custom control bar.
-    if (controls) controls.hidden = true;
+    el('player-error').hidden = true;
+    el('player-loading').hidden = true;
   }
 
-  function failToOtherSource(source) {
-    if (source.fallbackTried) return;
-    // A stream that 410s usually means only that mirror expired. Go straight to
-    // the other mirror before falling back to the same provider's iframe.
-    if (source.kind === 'stream') {
-      const other = sourceList(activeItem || {}).find((s) => s.key !== source.key);
-      if (other) {
-        activateSource({ ...other, fallbackTried: true }, false);
-        return;
-      }
-      if (source.embed) {
-        activateSource({ ...source, kind: 'embed', fallbackTried: true }, false);
-        return;
-      }
-    }
-    const other = sourceList(activeItem || {}).find((s) => s.key !== source.key);
-    if (!other) {
-      playerLoading.hidden = true;
-      if (playerError) {
-        playerError.hidden = false;
-        playerError.textContent = 'This source did not load. Use “Open source”.';
-      }
-      return;
-    }
-    showToast(`${source.label} did not load — trying ${other.label}`);
-    activateSource(other, false);
-  }
-
-  function activateSource(source, remember = true) {
-    if (!activeItem) return;
-    activeSource = source.key;
-    if (remember) localStorage.setItem('ov_source', source.key);
-    clearTimeout(playerTimer);
-    resetStage();
-    setMode(source.label);
-    playerLoading.hidden = false;
-    // Do not leave a grey loading layer over the host's own player if its
-    // iframe event never reaches us (common with ad-gated hosts).
-    playerTimer = setTimeout(() => { playerLoading.hidden = true; }, 2500);
-    [...el('player-sources').querySelectorAll('.source-button')].forEach((button) => {
-      button.classList.toggle('is-active', button.dataset.source === source.key);
+  async function play(source) {
+    if (!source) return;
+    activeSource = source;
+    stage();
+    el('player-mode').textContent = source.label;
+    el('player-open').href = source.open || source.embed || '#';
+    el('player-sources').querySelectorAll('.source-btn').forEach((button) => {
+      button.classList.toggle('is-active', button.dataset.key === source.key);
     });
-    el('player-open').href = source.open || source.embed || source.stream;
-
-    if (source.kind === 'stream') {
-      if (controls) controls.hidden = true;
-      video.hidden = false;
-      video.controls = true;
-      if (source.type === 'hls' && window.Hls && window.Hls.isSupported()) {
-        hls = new window.Hls({ maxBufferLength: 30, maxMaxBufferLength: 60, startLevel: -1 });
-        hls.loadSource(source.stream);
-        hls.attachMedia(video);
-        hls.on(window.Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
-        hls.on(window.Hls.Events.ERROR, (_event, data) => {
-          if (data.fatal) failToOtherSource(source);
-        });
-      } else {
+    if (source.stream && source.type === 'hls') {
+      try {
+        const Hls = await loadHls();
+        const video = el('player-video');
+        if (Hls && Hls.isSupported()) {
+          hls = new Hls({ maxBufferLength: 20 });
+          hls.loadSource(source.stream);
+          hls.attachMedia(video);
+          hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+          return;
+        }
         video.src = source.stream;
         video.play().catch(() => {});
+        return;
+      } catch (error) {
+        /* fall through to the frameable mirror */
       }
-      const reveal = () => { clearTimeout(playerTimer); playerLoading.hidden = true; };
-      video.onloadedmetadata = reveal;
-      video.oncanplay = reveal;
-      video.onloadeddata = reveal;
-      video.onerror = () => { if (activeSource === source.key) failToOtherSource(source); };
-      return;
     }
-
-    frame.hidden = false;
+    const frame = el('player-frame');
     frame.src = source.embed;
-    frame.onload = () => { clearTimeout(playerTimer); playerLoading.hidden = true; };
+    frame.hidden = false;
+    el('player-video').hidden = true;
   }
 
-  function openPlayer(item) {
+  function showPlayer(item) {
+    if (!item) return;
     activeItem = item;
-    el('player-title').textContent = cleanTitle(item.title) || 'Video';
-    const sources = sourceList(item);
+    el('player-title').textContent = clean(item.title) || 'Untitled video';
+    el('player-eyebrow').textContent = [Number(item.views) > 0 ? `${count(item.views)} views` : '', ago(item.created_at)]
+      .filter(Boolean).join(' · ');
+    const list = mirrors(item);
     const box = el('player-sources');
     box.replaceChildren();
-    for (const source of sources) {
+    list.forEach((source) => {
       const button = document.createElement('button');
       button.type = 'button';
-      button.className = 'source-button';
-      button.dataset.source = source.key;
-      button.textContent = source.label;
-      button.addEventListener('click', () => activateSource(source));
+      button.className = 'source-btn';
+      button.dataset.key = source.key;
+      button.textContent = `${source.label} · ${source.host}`;
+      button.addEventListener('click', () => play(source));
       box.append(button);
+    });
+    const tagBox = el('player-tags');
+    tagBox.replaceChildren();
+    tags(item.tags).slice(0, 8).forEach((tag) => {
+      const chip = document.createElement('span');
+      chip.className = 'tag';
+      chip.textContent = tag;
+      tagBox.append(chip);
+    });
+    el('player').hidden = false;
+    document.body.style.overflow = 'hidden';
+    if (!list.length) {
+      el('player-error').hidden = false;
+      el('player-error').textContent = 'No mirror is online for this video yet.';
+      return;
     }
-    const tags = el('player-tags');
-    tags.replaceChildren();
-    for (const tag of visibleTags(item.tags).slice(0, 16)) {
-      const span = document.createElement('span');
-      span.className = 'tag';
-      span.textContent = tag;
-      tags.append(span);
-    }
-    player.hidden = false;
-    document.body.classList.add('locked');
-    const source = preferredSource(sources);
-    if (source) activateSource(source, false);
-    else {
-      playerLoading.hidden = true;
-      if (playerError) {
-        playerError.hidden = false;
-        playerError.textContent = 'No playable source is available yet.';
-      }
-    }
-    setHash({ v: item.id });
-    el('player-close').focus();
+    const saved = localStorage.getItem('ov_source');
+    play(list.find((source) => source.key === saved) || list.find((source) => source.key === 'hd2') || list[0]);
   }
 
   function closePlayer() {
-    player.hidden = true;
-    resetStage();
-    activeItem = null;
-    activeSource = '';
-    document.body.classList.remove('locked');
-    document.body.classList.remove('theater');
-    setHash();
-  }
-
-  function formatTime(seconds) {
-    if (!Number.isFinite(seconds)) return '0:00';
-    const s = Math.max(0, Math.floor(seconds));
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    const r = s % 60;
-    return h ? `${h}:${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`
-             : `${m}:${String(r).padStart(2, '0')}`;
-  }
-
-  function bindPlayerControls() {
-    el('pc-play').addEventListener('click', () => {
-      if (video.paused) video.play().catch(() => {}); else video.pause();
-    });
-    video.addEventListener('play', () => { el('pc-play').textContent = '❚❚'; });
-    video.addEventListener('pause', () => { el('pc-play').textContent = '▶'; });
-    video.addEventListener('timeupdate', () => {
-      el('pc-time').textContent = `${formatTime(video.currentTime)} / ${formatTime(video.duration)}`;
-      if (Number.isFinite(video.duration) && video.duration > 0) {
-        el('pc-seek').value = String(Math.round(video.currentTime / video.duration * 1000));
-      }
-    });
-    el('pc-seek').addEventListener('input', (event) => {
-      if (Number.isFinite(video.duration) && video.duration > 0) {
-        video.currentTime = Number(event.target.value) / 1000 * video.duration;
-      }
-    });
-    el('pc-mute').addEventListener('click', () => {
-      video.muted = !video.muted;
-      el('pc-mute').textContent = video.muted ? '🔇' : '🔊';
-    });
-    el('pc-speed').addEventListener('change', (event) => { video.playbackRate = Number(event.target.value); });
-    el('pc-theater').addEventListener('click', () => {
-      document.body.classList.toggle('theater');
-      el('pc-theater').classList.toggle('is-active', document.body.classList.contains('theater'));
-    });
-    el('pc-full').addEventListener('click', () => {
-      const stage = el('player-stage');
-      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-      else stage.requestFullscreen?.().catch(() => {});
-    });
-    document.addEventListener('keydown', (event) => {
-      if (player.hidden) return;
-      if (event.target.matches('input,select,textarea,button')) return;
-      if (event.key === ' ') { event.preventDefault(); el('pc-play').click(); }
-      if (event.key === 'ArrowRight') video.currentTime += 5;
-      if (event.key === 'ArrowLeft') video.currentTime -= 5;
-      if (event.key.toLowerCase() === 'm') el('pc-mute').click();
-      if (event.key.toLowerCase() === 'f') el('pc-full').click();
-    });
+    el('player').hidden = true;
+    document.body.style.overflow = '';
+    stage();
+    if (location.hash.startsWith('#v=')) history.replaceState(null, '', location.pathname + location.search);
   }
 
   async function openById(id) {
     if (!id) return;
     try {
-      const data = await fetchJSON('/api/public/catalog/' + encodeURIComponent(id));
-      if (data && data.item) openPlayer(data.item);
+      const data = await getJSON('/api/public/catalog/' + encodeURIComponent(id));
+      if (data && data.item) showPlayer(data.item);
     } catch (error) {
-      showToast('Video unavailable');
+      toast('That video is not available.');
     }
   }
+
+  // ------------------------------------------------------------ wiring
 
   function resetFilters() {
     state.q = '';
     state.tag = '';
     state.sort = 'latest';
-    setHash();
-    syncControls();
-    load();
+    searchInput.value = '';
+    syncChips();
+    load(true);
   }
 
-  function bind() {
-    el('age-enter').addEventListener('click', () => {
-      try { localStorage.setItem('ov_age_ok', '1'); } catch (e) {}
-      el('age-gate').hidden = true;
-      document.body.classList.remove('locked');
-    });
+  searchForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    state.q = searchInput.value.trim();
+    state.page = 1;
+    syncChips();
+    load(true);
+  });
 
-    document.querySelectorAll('[data-sort]').forEach((button) => {
-      button.addEventListener('click', () => {
-        state.sort = button.dataset.sort;
-        state.tag = '';
-        el('mobile-menu').hidden = true;
-        el('menu-button').setAttribute('aria-expanded', 'false');
-        setHash();
-        syncControls();
-        load();
-      });
-    });
-    document.querySelectorAll('[data-tag="japanese"]').forEach((button) => {
-      button.addEventListener('click', () => {
-        state.tag = 'japanese';
-        state.sort = 'latest';
-        el('mobile-menu').hidden = true;
-        el('menu-button').setAttribute('aria-expanded', 'false');
-        setHash();
-        syncControls();
-        load();
-      });
-    });
-
-    sortSelect.addEventListener('change', () => {
-      state.sort = sortSelect.value;
-      setHash();
-      syncControls();
-      load();
-    });
-
-    searchInput.addEventListener('input', () => {
-      const value = searchInput.value.trim();
-      searchClear.hidden = !value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => {
-        state.q = value;
-        setHash();
-        syncControls();
-        load();
-      }, 320);
-    });
-    el('search-form').addEventListener('submit', (event) => {
-      event.preventDefault();
-      clearTimeout(searchTimer);
-      state.q = searchInput.value.trim();
-      setHash();
-      syncControls();
-      load();
-    });
-    searchClear.addEventListener('click', () => {
-      searchInput.value = '';
+  searchInput.addEventListener('search', () => {
+    if (!searchInput.value) {
       state.q = '';
-      searchClear.hidden = true;
-      setHash();
-      syncControls();
-      load();
-      searchInput.focus();
-    });
+      syncChips();
+      load(true);
+    }
+  });
 
-    clearFilters.addEventListener('click', resetFilters);
-    el('empty-clear').addEventListener('click', resetFilters);
-    loadMore.addEventListener('click', () => {
-      state.page += 1;
-      load(false);
-    });
-
-    bindPlayerControls();
-    el('player-close').addEventListener('click', closePlayer);
-    player.addEventListener('click', (event) => {
-      if (event.target === player) closePlayer();
-    });
-    document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && !player.hidden) closePlayer();
-    });
-    el('player-copy').addEventListener('click', async () => {
-      if (!activeItem) return;
-      const sources = sourceList(activeItem);
-      const current = sources.find((s) => s.key === activeSource) || sources[0];
-      if (!current) return;
-      try {
-        await navigator.clipboard.writeText(current.open || current.url);
-        showToast('Source link copied');
-      } catch (error) {
-        showToast('Copy failed');
+  document.querySelectorAll('[data-nav]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const what = button.dataset.nav;
+      if (what === 'tag') {
+        el('tag-list').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        return;
       }
+      state.sort = what;
+      state.q = '';
+      state.tag = '';
+      searchInput.value = '';
+      syncChips();
+      load(true);
     });
+  });
 
-    el('menu-button').addEventListener('click', () => {
-      const menu = el('mobile-menu');
-      const open = menu.hidden;
-      menu.hidden = !open;
-      el('menu-button').setAttribute('aria-expanded', String(open));
+  document.querySelectorAll('[data-more]').forEach((button) => {
+    button.addEventListener('click', () => {
+      state.sort = button.dataset.more;
+      syncChips();
+      load(true);
+      window.scrollTo({ top: el('results-section').offsetTop - 70, behavior: 'smooth' });
     });
-  }
+  });
 
-  async function boot() {
-    bind();
-    const ageOk = (() => { try { return localStorage.getItem('ov_age_ok') === '1'; } catch (e) { return false; } })();
-    if (!ageOk) {
-      el('age-gate').hidden = false;
-      document.body.classList.add('locked');
-    }
+  loadMore.addEventListener('click', () => {
+    state.page += 1;
+    load(false);
+  });
 
-    const deepId = readHash();
-    syncControls();
-    skeleton();
+  clearFilters.addEventListener('click', resetFilters);
+  el('empty-clear').addEventListener('click', resetFilters);
+
+  el('player-close').addEventListener('click', closePlayer);
+  el('player').addEventListener('click', (event) => {
+    if (event.target && event.target.id === 'player') closePlayer();
+  });
+  el('player-copy').addEventListener('click', async () => {
+    const link = activeItem ? location.origin + '/?v=' + activeItem.id : location.href;
     try {
-      meta = await fetchJSON('/api/public/catalog/meta');
-      const statVideos = el('stat-videos');
-      const statMirrored = el('stat-mirrored');
-      if (statVideos) statVideos.textContent = Number(meta.total || 0).toLocaleString();
-      if (statMirrored) statMirrored.textContent = Number(meta.coverage?.both || 0).toLocaleString();
-      renderTags(meta.tags || []);
+      await navigator.clipboard.writeText(link);
+      toast('Link copied');
     } catch (error) {
-      const statVideos = el('stat-videos');
-      const statMirrored = el('stat-mirrored');
-      if (statVideos) statVideos.textContent = '—';
-      if (statMirrored) statMirrored.textContent = '—';
+      toast(link);
     }
-    await load();
-    if (deepId) openById(deepId);
+  });
+
+  el('slide-prev').addEventListener('click', () => {
+    slider.scrollBy({ left: -slider.clientWidth, behavior: 'smooth' });
+  });
+  el('slide-next').addEventListener('click', () => {
+    const atEnd = slider.scrollLeft + slider.clientWidth >= slider.scrollWidth - 8;
+    slider.scrollTo({ left: atEnd ? 0 : slider.scrollLeft + slider.clientWidth, behavior: 'smooth' });
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !el('player').hidden) closePlayer();
+    if (event.key === '/' && document.activeElement !== searchInput) {
+      event.preventDefault();
+      searchInput.focus();
+    }
+  });
+
+  function ageGate() {
+    const gate = el('age-gate');
+    if (localStorage.getItem('ov_age') === 'ok') return;
+    gate.hidden = false;
+    el('age-enter').addEventListener('click', () => {
+      localStorage.setItem('ov_age', 'ok');
+      gate.hidden = true;
+    });
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
-  else boot();
+  function start() {
+    el('year').textContent = String(new Date().getFullYear());
+    ageGate();
+    readQuery();
+    loadMeta();
+    load(false);
+    loadSidebar();
+    if (state.home) loadHome();
+    const fromHash = location.hash.startsWith('#v=') ? location.hash.slice(3) : '';
+    const fromQuery = new URLSearchParams(location.search).get('v') || '';
+    if (fromHash || fromQuery) openById(fromHash || fromQuery);
+  }
+
+  window.addEventListener('hashchange', () => {
+    if (location.hash.startsWith('#v=')) openById(location.hash.slice(3));
+    else if (!el('player').hidden) closePlayer();
+  });
+
+  start();
 })();

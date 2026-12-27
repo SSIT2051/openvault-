@@ -7,17 +7,19 @@ import json
 import os
 import shutil
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import requests
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth as auth_mod, backup, botauth, console, hosts, links, sites, tools, vps
+from . import __version__, auth as auth_mod, backup, botauth, console, download, hosts, links, sites, tools, vps
 from .cloud import CloudSync
 from .config import (
     SECRET_KEYS,
@@ -33,6 +35,11 @@ from .pipeline import NODE_LOCAL, Pipeline
 from .storage import Storage, human
 
 STATIC_DIR = Path(__file__).parent / "static"
+
+# A visitor upload lands on these two hosters only; Byse is for the crawler.
+PUBLIC_UPLOAD_HOSTS = ("streamtape", "doodstream")
+ALLOWED_UPLOAD_SUFFIXES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".ts"}
+CORS_HEADERS = {"access-control-allow-origin": "*"}
 PUBLIC_PREFIXES = (
     "/api/public/",
     "/api/health",
@@ -67,6 +74,10 @@ class AppState:
                     level="warn",
                 )
         self.worker_token = auth_mod.worker_token(str(self.home))
+        # Visitor uploads are rate limited per address; the counter lives with
+        # the app so a test never inherits another test's hits.
+        self.upload_hits: dict[str, list[float]] = {}
+        self.upload_lock = threading.Lock()
         self.db.event("app", f"OnionVault {__version__} started")
 
     def start_workers(self) -> None:
@@ -151,6 +162,11 @@ def create_app(state: AppState | None = None) -> FastAPI:
         response = await call_next(request)
         if request.url.path.startswith("/static/"):
             response.headers["cache-control"] = "no-cache"
+        # The public site runs on Pages and posts uploads to this origin, so
+        # every public answer -- errors included -- has to carry CORS.
+        if request.url.path.startswith("/api/public/"):
+            response.headers["access-control-allow-origin"] = "*"
+            response.headers["access-control-allow-headers"] = "*"
         return response
 
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -262,6 +278,118 @@ def create_app(state: AppState | None = None) -> FastAPI:
     def public_status():
         return _status_payload(state, public=True)
 
+    @app.post("/api/public/upload")
+    def public_upload(
+        request: Request,
+        file: UploadFile = File(...),
+        title: str = Form(""),
+        tags: str = Form(""),
+    ):
+        """A visitor's own video, published on Streamtape and Doodstream only.
+
+        The bytes come straight from the browser: the Worker in front of the site
+        refuses bodies over 100 MB and a real video is two gigabytes, so the page
+        posts to this origin and the file is streamed to disk here before the two
+        hosters take it. Byse is never used for these, which is why the row is
+        written with it already skipped.
+        """
+        client = request.client.host if request.client else "?"
+        now = time.time()
+        with state.upload_lock:
+            hits = [stamp for stamp in state.upload_hits.get(client, []) if now - stamp < 3600]
+            if len(hits) >= max(1, state.settings.int("upload_max_per_hour")):
+                raise HTTPException(status_code=429, detail="upload limit reached, try again later")
+            hits.append(now)
+            state.upload_hits[client] = hits
+
+        suffix = Path(file.filename or "").suffix.lower() or ".mp4"
+        if suffix not in ALLOWED_UPLOAD_SUFFIXES:
+            raise HTTPException(status_code=415, detail="only video files are accepted")
+
+        limit_bytes = max(1, state.settings.int("upload_max_mb")) * 1024 * 1024
+        uploads = Path(state.home) / "uploads"
+        uploads.mkdir(parents=True, exist_ok=True)
+        staged = uploads / f"{uuid4().hex}{suffix}"
+        size = 0
+        with open(staged, "wb") as handle:
+            while True:
+                chunk = file.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > limit_bytes:
+                    handle.close()
+                    staged.unlink(missing_ok=True)
+                    raise HTTPException(status_code=413, detail=f"file is larger than {state.settings.int('upload_max_mb')} MB")
+                handle.write(chunk)
+        if size == 0:
+            staged.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="empty file")
+
+        probe = download.probe_video(staged)
+        seconds = float(probe.get("duration") or 0)
+        min_seconds = state.settings.int("min_upload_seconds")
+        min_mb = state.settings.int("min_upload_mb")
+        if min_seconds and seconds and seconds < min_seconds:
+            staged.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail=f"clip is shorter than {min_seconds} seconds")
+        if min_mb and size < min_mb * 1024 * 1024:
+            staged.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail=f"file is smaller than {min_mb} MB")
+        if probe and probe.get("ok") is False:
+            staged.unlink(missing_ok=True)
+            raise HTTPException(status_code=415, detail="that file is not playable video")
+
+        twin = state.db.find_content_duplicate(0, seconds, size) if seconds else None
+        if twin:
+            staged.unlink(missing_ok=True)
+            row = state.db.public_item(int(twin))
+            if row:
+                item = _public_item(row, state.db.hosts_for(int(twin)), set(hosts.live_hosts(state.settings)))
+                return JSONResponse({"ok": True, "duplicate": True, "item": item}, headers=CORS_HEADERS)
+
+        clean_title = (title or "").strip()[:180] or Path(file.filename or "Upload").stem[:180]
+        media_id = state.db.add_media(
+            f"upload:{uuid4().hex}",
+            title=clean_title,
+            source="user upload",
+            tags=",".join(tag.strip()[:40] for tag in tags.split(",") if tag.strip())[:300],
+            kind="file",
+            # Claiming the row as uploading keeps the maintenance pass from
+            # queuing the same file for a second, concurrent mirror run.
+            status="uploading",
+        )
+        if not media_id:
+            staged.unlink(missing_ok=True)
+            raise HTTPException(status_code=409, detail="could not store the upload")
+        state.db.update_media(
+            media_id,
+            local_path=str(staged),
+            filename=staged.name,
+            size=size,
+            bytes_done=size,
+            duration=seconds,
+            uploader="public",
+        )
+        # Byse is booked as skipped before anything is uploaded, so the repair
+        # pass never queues these rows onto a hoster the visitor did not choose.
+        state.db.set_host(media_id, "byse", status="skipped")
+
+        results = state.pipeline.upload_to_hosts(media_id, staged, only=list(PUBLIC_UPLOAD_HOSTS))
+        ok_hosts = [host for host, result in results.items() if result == "ok"]
+        state.db.event("upload", f"visitor upload #{media_id} ({human(size)}) -> {', '.join(ok_hosts) or 'nothing'}")
+        if ok_hosts:
+            staged.unlink(missing_ok=True)
+            state.db.update_media(media_id, status="uploaded", local_path="", error="")
+        else:
+            staged.unlink(missing_ok=True)
+            state.db.update_media(media_id, status="failed", error="hosters refused the upload")
+            raise HTTPException(status_code=502, detail="the mirror hosts refused the upload, try again")
+
+        row = state.db.public_item(media_id)
+        item = _public_item(row, state.db.hosts_for(media_id), set(hosts.live_hosts(state.settings))) if row else {}
+        return JSONResponse({"ok": True, "item": item, "uploads": results}, headers=CORS_HEADERS)
+
     @app.get("/api/public/thumb/{media_id}")
     def public_thumb(media_id: int):
         row = state.db.media(media_id)
@@ -330,13 +458,15 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/public/embed/{media_id}/{slot}")
     def public_embed(media_id: int, slot: int):
+        # Slots 1-3 are the mirrors the site links to. The rest are kept so a
+        # link handed out before the three-mirror redesign still resolves.
         mapping = {
             1: "doodstream",
             2: "streamtape",
-            3: "upvid",
-            4: "upvid",
-            5: "hoster3",
+            3: "byse",
+            4: "byse",
             6: "byse",
+            5: "hoster3",
             7: "byse_backup",
         }
         host = mapping.get(int(slot))
@@ -604,15 +734,17 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/hosts")
     def list_hosts():
-        specs = {key: spec.__dict__ for key, spec in hosts.HOSTS.items()}
         host_clients = hosts.clients(state.settings)
+        live = [h for h in hosts.MIRROR_HOSTS if h in hosts.HOSTS]
         return {
-            "hosts": specs,
-            "configured": hosts.configured_hosts(state.settings, host_clients),
-            "active": hosts.active_hosts(state.settings, host_clients),
-            "paused": {h: hosts.pause_until(state.settings, h) for h in hosts.HOSTS},
-            "down": {h: hosts.down_until(state.settings, h) for h in hosts.HOSTS},
-            "playback": {h: hosts.playback_ok(state.settings, h, host_clients) for h in hosts.HOSTS},
+            "hosts": {key: hosts.HOSTS[key].__dict__ for key in live},
+            "configured": [h for h in hosts.configured_hosts(state.settings, host_clients) if h in live],
+            "mirrors": hosts.upload_order(state.settings, host_clients),
+            "active": [h for h in hosts.active_hosts(state.settings, host_clients) if h in live],
+            "retired": sorted(set(hosts.HOSTS) - set(live)),
+            "paused": {h: hosts.pause_until(state.settings, h) for h in live},
+            "down": {h: hosts.down_until(state.settings, h) for h in live},
+            "playback": {h: hosts.playback_ok(state.settings, h, host_clients) for h in live},
         }
 
     @app.post("/api/hosts/audit")
@@ -931,10 +1063,6 @@ def _public_item(
         "hd3_open": "",
         "hd3_stream": "",
         "hd3_type": "",
-        "hd4_embed": "",
-        "hd4_open": "",
-        "hd5_embed": "",
-        "hd5_open": "",
         "backup_embed": "",
         "backup_open": "",
         "backup_stream": "",
@@ -949,38 +1077,12 @@ def _public_item(
         if media.get("url"):
             item["hd2_stream"] = f"/api/public/stream/{media_id}"
             item["hd2_type"] = "hls"
-    upvid = host_rows.get("upvid") or {}
-    if upvid.get("url"):
-        item["hd3_embed"] = f"/api/public/embed/{media_id}/4"
-        item["hd3_open"] = f"/api/public/embed/{media_id}/4"
-        item["backup_embed"] = item["hd3_embed"]
-        item["backup_open"] = item["hd3_open"]
-        item["hd3_stream"] = f"/api/public/upvid/{media_id}"
-        item["hd3_type"] = "video"
-        item["backup_stream"] = item["hd3_stream"]
-        item["backup_type"] = "video"
     byse = host_rows.get("byse") or {}
     if byse.get("embed") or byse.get("url"):
         # Byse owns a player, so the copy is frameable instead of a download page.
-        item["hd4_open"] = str(byse.get("embed") or byse.get("url"))
-        item["hd4_embed"] = f"/api/public/embed/{media_id}/6"
-        item["hd4_type"] = "iframe"
-    spare = host_rows.get("byse_backup") or {}
-    if spare.get("embed") or spare.get("url"):
-        item["hd5_open"] = str(spare.get("embed") or spare.get("url"))
-        item["hd5_embed"] = f"/api/public/embed/{media_id}/7"
-        item["backup_embed"] = item["hd5_embed"]
-        item["backup_open"] = item["hd5_open"]
-        item["backup_type"] = "iframe"
-        item["backup_stream"] = ""
-    third = {} if byse.get("url") else (host_rows.get("hoster3") or {})
-    if third.get("url"):
-        # A keyless mirror (GoFile) answers with a download page, not a player,
-        # so it is only exposed as an open-in-a-tab source.
-        item["hd4_open"] = str(third.get("embed") or third.get("url"))
-        item["hd4_type"] = "iframe" if third.get("embed") else "page"
-        if third.get("embed"):
-            item["hd4_embed"] = f"/api/public/embed/{media_id}/5"
+        item["hd3_open"] = str(byse.get("embed") or byse.get("url"))
+        item["hd3_embed"] = f"/api/public/embed/{media_id}/3"
+        item["hd3_type"] = "iframe"
     return item
 
 
@@ -996,8 +1098,13 @@ def _worker_media(media: dict[str, Any]) -> dict[str, Any]:
 
 
 def _worker_upload_config(settings: Settings) -> dict[str, Any]:
+    """Keys a remote worker needs, for the three mirrors only.
+
+    A retired hoster can still have a key in the settings file; sending it here
+    made nodes upload to a service the site no longer reads.
+    """
     out: dict[str, Any] = {}
-    for host in hosts.configured_hosts(settings):
+    for host in hosts.upload_order(settings):
         if hosts.is_paused(settings, host):
             continue
         client = hosts.clients(settings)[host]

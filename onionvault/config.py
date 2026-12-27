@@ -60,6 +60,11 @@ DEFAULTS: dict[str, Any] = {
     # shorter than this is a preview of the film, not the film.
     "min_upload_seconds": 45,
     "min_upload_mb": 2.0,
+    # Visitor uploads land on Streamtape and Doodstream only. 2 GB covers a
+    # two-hour 720p film; the cap is here so the disk cannot be filled by one
+    # request.
+    "upload_max_mb": 2048,
+    "upload_max_per_hour": 3,
     "sniffer_enabled": True,
     "sniffer_wait_ms": 15000,
     "sniffer_timeout_ms": 45000,

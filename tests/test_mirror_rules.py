@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+import json
+
+import pytest
+
 from onionvault import maintenance as maintenance_mod
+from onionvault.hosts.byse import ByseClient
 from onionvault.pipeline import Pipeline
+
+from .helpers import MockHTTP, hoster_settings
+
+
+@pytest.fixture()
+def mock():
+    server = MockHTTP()
+    yield server
+    server.close()
 
 
 def _pipeline(state):
     return Pipeline(state.db, state.settings, state.storage, state.home / "pipeline-media")
 
 
-def test_oversized_file_skips_the_small_host_but_still_purges(state):
-    state.settings.set("hoster3_gofile", "1")
-    state.settings.set("hoster3_max_mb", "1")
+def test_oversized_file_skips_the_small_host_but_still_purges(state, mock):
+    state.settings.set_many(hoster_settings(mock))
+    state.settings.set("byse_max_mb", "1")
     media_id = state.db.add_media(page_url="https://example.com/a", title="Big")
     path = state.home / "big.mp4"
     path.write_bytes(b"0" * (2 * 1024 * 1024))
@@ -22,17 +36,15 @@ def test_oversized_file_skips_the_small_host_but_still_purges(state):
     for host in ("doodstream", "streamtape"):
         state.db.set_host(media_id, host, status="uploaded", url="https://x/1")
 
-    from onionvault.hosts.gofile import GofileClient
-
-    ceiling = GofileClient(state.settings).max_upload_bytes()
+    ceiling = ByseClient(state.settings).max_upload_bytes()
     assert ceiling == 1024 * 1024
 
     pipeline.queue_uploads(media_id)
     job = next(
         job for job in state.db.query("SELECT payload FROM jobs WHERE kind='upload' AND status='queued'")
     )
-    host = __import__("json").loads(job["payload"])["host"]
-    assert host == "hoster3"
+    host = json.loads(job["payload"])["host"]
+    assert host == "byse"
 
     # The upload itself refuses, marks the slot skipped, and the row becomes purgeable.
     state.db.set_host(media_id, host, status="skipped", error="too big")

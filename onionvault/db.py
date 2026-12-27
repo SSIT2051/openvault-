@@ -588,12 +588,16 @@ class Db:
         )
 
     def missing_host_media(self, host: str, limit: int) -> list[dict[str, Any]]:
-        """Uploaded media that has no working mirror row for ``host``."""
+        """Live media that has no working mirror row for ``host``.
+
+        ``purged`` counts: the local file is gone, but the row still plays and a
+        hoster that pulls from a URL can be given a copy without any disk.
+        """
         return self.query(
             "SELECT m.* FROM media m "
-            "WHERE m.status IN ('uploaded', 'downloaded') "
+            "WHERE m.status IN ('uploaded', 'downloaded', 'purged') "
             "AND NOT EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = m.id "
-            "   AND h.host = ? AND h.status = 'uploaded') "
+            "   AND h.host = ? AND h.status IN ('uploaded', 'failed')) "
             "ORDER BY m.size ASC LIMIT ?",
             (host, int(limit)),
         )
@@ -1112,19 +1116,16 @@ class Db:
         playable = len(rows)
         both = sum(1 for row in rows if int(row["hosts"]) >= 2)
         all_hosts = sum(1 for row in rows if int(row["hosts"]) >= 3)
-        # A slot is only reported for a hoster that actually holds copies: Byse
-        # now carries the fourth slot and its clone the backup, while the retired
-        # UpVid and GoFile hosts must not look like working mirrors.
-        fourth = per_host.get("byse") or per_host.get("hoster3", 0)
-        fifth = per_host.get("byse_backup", 0)
+        # Three mirrors and three slots: Doodstream, Streamtape, Byse. The
+        # retired UpVid and GoFile copies are not counted as working mirrors.
         out = {
             "total": playable,
             "hd1": per_host.get("doodstream", 0),
             "hd2": per_host.get("streamtape", 0),
-            "hd3": per_host.get("upvid", 0),
-            "hd4": fourth,
-            "hd5": fifth,
-            "backup": fifth or per_host.get("upvid", 0),
+            "hd3": per_host.get("byse", 0),
+            "hd4": 0,
+            "hd5": 0,
+            "backup": 0,
             "both": both,
             "all_hosts": all_hosts,
         }

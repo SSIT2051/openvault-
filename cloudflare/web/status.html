@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0f1725">
+<meta name="rating" content="adult">
+<meta name="ga-id" content="G-XXXXXXXXXX">
+<title>Status — OnionVault</title>
+<meta name="description" content="How many titles are playable and how the three mirrors are carrying them.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css?v=8">
+</head>
+<body>
+<div class="top-bar"><div class="row"><a href="/">Home</a><a href="/upload">Upload</a><a href="/status">Status</a><span class="spacer"></span><a class="upload-link" href="/">Back to the library</a></div></div>
+<header class="site-header"><div class="row branding-row"><a class="logo" href="/"><span class="mark"><svg viewBox="0 0 16 16"><path d="M5 2.5v11l9-5.5-9-5.5Z"/></svg></span><span><b>Onion</b>Vault</span></a></div></header>
+<main class="row upload-wrap"><div class="section-head"><h1>Library status</h1></div>
+<p class="section-sub" id="line">Reading the catalogue…</p>
+<div class="card-box">
+  <div class="grid" id="stats" style="grid-template-columns:repeat(2,minmax(0,1fr))"></div>
+</div>
+<p class="upload-note">Every title carries up to three independent mirrors: HD 1 on Doodstream, HD 2 on Streamtape, HD 3 on Byse. A title stays playable while any one of them is up.</p>
+<script>
+(async function(){
+  var line=document.getElementById('line'), box=document.getElementById('stats');
+  try{
+    var r=await fetch('https://onionvault-api.pns2051gaimer.workers.dev/api/public/catalog/meta');
+    var d=await r.json();
+    line.textContent=(d.total||0).toLocaleString()+' playable titles in the library.';
+    var rows=[['Titles',d.total],['HD 1 · Doodstream',d.coverage&&d.coverage.hd1],['HD 2 · Streamtape',d.coverage&&d.coverage.hd2],['HD 3 · Byse',d.coverage&&d.coverage.hd3]];
+    rows.forEach(function(pair){
+      var cell=document.createElement('div');
+      cell.innerHTML='<div style="color:#8b93a7;font-size:12px">'+pair[0]+'</div><div style="font-size:22px">'+((pair[1]||0).toLocaleString())+'</div>';
+      box.append(cell);
+    });
+  }catch(e){ line.textContent='The status feed is unreachable right now.'; }
+})();
+</script></main>
+<footer class="site-footer"><div class="row footer-bottom"><span>© <span id="year">2026</span> OnionVault. Adults only.</span><span class="badge-18">18+</span></div></footer>
+<script src="/analytics.js" defer></script>
+<script>document.getElementById('year').textContent=new Date().getFullYear();</script>
+</body>
+</html>

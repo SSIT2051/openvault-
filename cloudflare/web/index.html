@@ -3,117 +3,165 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0b0d12">
+  <meta name="theme-color" content="#0f1725">
   <meta name="color-scheme" content="dark">
   <meta name="rating" content="adult">
-  <meta name="author" content="Tahmid Ibrahim">
   <meta name="robots" content="index,follow,max-image-preview:large">
-  <meta name="description" content="OnionVault is a curated, fast-loading video library with two independent HD mirrors, instant previews and a responsive player.">
+  <meta name="description" content="OnionVault — a fast, curated video library with three independent HD mirrors on every video.">
+  <meta name="ga-id" content="G-XXXXXXXXXX">
   <meta property="og:site_name" content="OnionVault">
   <meta property="og:type" content="website">
   <meta property="og:title" content="OnionVault — fast video library">
-  <meta property="og:description" content="Curated videos, two HD mirrors, instant previews and a responsive player.">
+  <meta property="og:description" content="Curated videos, three HD mirrors per title, instant previews and a light player.">
   <meta property="og:url" content="https://onionvault-web.pages.dev/">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="canonical" href="https://onionvault-web.pages.dev/">
   <link rel="sitemap" type="application/xml" href="/sitemap.xml">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <title>OnionVault — fast video library</title>
   <script type="application/ld+json">
   {"@context":"https://schema.org","@type":"WebSite","name":"OnionVault","url":"https://onionvault-web.pages.dev/","potentialAction":{"@type":"SearchAction","target":"https://onionvault-web.pages.dev/?q={search_term_string}","query-input":"required name=search_term_string"}}
   </script>
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://onionvault-api.pns2051gaimer.workers.dev" crossorigin>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="/style.css?v=9">
-  <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.18/dist/hls.min.js" defer></script>
+  <link rel="stylesheet" href="/style.css?v=8">
 </head>
 <body>
-  <a class="skip" href="#main">Skip to content</a>
-
-  <header class="topbar">
-    <div class="topbar-inner">
-      <a class="brand" href="/" aria-label="OnionVault home">
-        <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
-          <circle cx="20" cy="20" r="19" fill="currentColor"/>
-          <path d="M16 13.5v13l11-6.5-11-6.5Z" fill="#fff"/>
-        </svg>
-        <span>OnionVault</span>
+  <div class="top-bar">
+    <div class="row">
+      <a href="/" class="hide-sm">Home</a>
+      <a href="/upload" class="hide-sm">Upload</a>
+      <a href="/status" class="hide-sm">Status</a>
+      <span class="spacer"></span>
+      <a class="upload-link" href="/upload">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Upload video
       </a>
-      <nav class="mainnav" aria-label="Browse">
-        <button class="navlink is-active" data-sort="latest">Latest</button>
-        <button class="navlink" data-sort="best">Best</button>
-        <button class="navlink" data-sort="old">Old</button>
-        <button class="navlink" data-tag="japanese">Japanese</button>
-        <a class="navlink" href="/status">Status</a>
-        <a class="navlink dashboard-link" href="#" target="_blank" rel="noopener">Dashboard</a>
-      </nav>
-      <form class="search" id="search-form" role="search">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-        <input id="search-input" type="search" placeholder="Search videos, tags" autocomplete="off" aria-label="Search videos">
-        <button type="button" class="search-clear" id="search-clear" aria-label="Clear search" hidden>&times;</button>
+    </div>
+  </div>
+
+  <header class="site-header">
+    <div class="row branding-row">
+      <a class="logo" href="/" aria-label="OnionVault home">
+        <span class="mark"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 2.5v11l9-5.5-9-5.5Z"/></svg></span>
+        <span><b>Onion</b>Vault</span>
+      </a>
+      <form class="header-search" id="search-form" role="search">
+        <input id="search-input" type="search" placeholder="Search videos, tags…" autocomplete="off" aria-label="Search videos">
+        <button type="submit" aria-label="Search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m21 21-4.3-4.3M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0Z" stroke-linecap="round"/></svg>
+        </button>
       </form>
-      <button class="menu-button" id="menu-button" aria-label="Open menu" aria-expanded="false">
-        <span></span><span></span>
-      </button>
+      <div class="header-actions">
+        <a class="btn ghost" href="/status">Status</a>
+        <a class="btn" href="/upload">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          Upload
+        </a>
+      </div>
     </div>
-    <div class="mobile-menu" id="mobile-menu" hidden>
-      <button class="navlink is-active" data-sort="latest">Latest</button>
-      <button class="navlink" data-sort="best">Best</button>
-      <button class="navlink" data-sort="old">Old</button>
-      <button class="navlink" data-tag="japanese">Japanese</button>
-      <a class="navlink" href="/status">Status</a>
-      <a class="navlink dashboard-link" href="#" target="_blank" rel="noopener">Dashboard</a>
-    </div>
+    <nav class="main-nav" aria-label="Browse">
+      <div class="row">
+        <ul>
+          <li><a class="is-active" href="/">Home</a></li>
+          <li><button type="button" data-nav="latest">Latest videos</button></li>
+          <li><button type="button" data-nav="best">Most popular</button></li>
+          <li><button type="button" data-nav="tag">Categories</button></li>
+          <li><a href="/upload">Upload</a></li>
+          <li><a href="/status">Status</a></li>
+        </ul>
+      </div>
+    </nav>
   </header>
 
-  <main id="main">
-    <section class="controls" aria-label="Filters">
-      <div class="control-row">
-        <h1 class="page-title">Videos</h1>
-        <label class="sort-select">
-          <span>Sort</span>
-          <select id="sort-select">
-            <option value="latest">Latest</option>
-            <option value="best">Best</option>
-            <option value="old">Oldest</option>
-            <option value="random">Shuffle</option>
-          </select>
-        </label>
+  <section class="featured" id="featured" aria-label="Featured videos" hidden>
+    <div class="row featured-inner">
+      <div class="slider" id="slider"></div>
+      <div class="slider-nav">
+        <button type="button" id="slide-prev" aria-label="Previous slide">‹</button>
+        <button type="button" id="slide-next" aria-label="Next slide">›</button>
       </div>
-      <div class="tags" id="tag-list" aria-label="Tags"></div>
-    </section>
-
-    <section class="results" aria-live="polite">
-      <div class="results-head">
-        <p id="result-label">Loading videos…</p>
-        <button class="text-button" id="clear-filters" hidden>Clear filters</button>
-      </div>
-      <div class="grid" id="grid"></div>
-      <div class="empty" id="empty" hidden>
-        <h2>No videos found</h2>
-        <p>Try a different search or clear the filters.</p>
-        <button class="primary" id="empty-clear">Clear filters</button>
-      </div>
-      <div class="load-wrap">
-        <button class="primary load-more" id="load-more" hidden>Load more</button>
-      </div>
-    </section>
-  </main>
-
-  <footer class="footer">
-    <div>
-      <strong>OnionVault</strong>
-      <p>A fast video library with two independent HD mirrors and instant previews.</p>
-      <p class="credit">Made by <strong>Tahmid Ibrahim</strong></p>
     </div>
-    <div class="footer-links">
-      <span>18+ only</span>
-      <a href="/privacy.html">Privacy</a>
-      <a href="/terms.html">Terms</a>
-      <a href="/dmca.html">DMCA</a>
-      <a href="/status">Status</a>
+  </section>
+
+  <div class="row site-content">
+    <main class="site-main" id="main">
+      <div class="tag-row" id="tag-list" aria-label="Categories"></div>
+
+      <section class="section" id="results-section">
+        <div class="section-head">
+          <h1 id="result-title">Latest videos</h1>
+          <button class="btn" type="button" id="clear-filters" hidden>Clear filters</button>
+        </div>
+        <p class="section-sub" id="result-label">Loading videos…</p>
+        <div class="grid" id="grid" aria-live="polite"></div>
+        <div class="empty" id="empty" hidden>
+          <h2>No videos found</h2>
+          <p>Try a different word or clear the filters.</p>
+          <button class="btn" type="button" id="empty-clear">Clear filters</button>
+        </div>
+        <div style="display:flex;justify-content:center;margin-top:22px">
+          <button class="btn" type="button" id="load-more" hidden>Load more</button>
+        </div>
+      </section>
+
+      <section class="section" id="popular-section" hidden>
+        <div class="section-head">
+          <h2>Most popular</h2>
+          <button class="btn" type="button" data-more="best">More videos</button>
+        </div>
+        <div class="grid" id="popular-grid"></div>
+      </section>
+    </main>
+
+    <aside class="widget-area">
+      <section class="widget">
+        <div class="widget-head">Most viewed</div>
+        <div class="widget-body">
+          <ul class="mini-list" id="mini-list"></ul>
+        </div>
+      </section>
+      <section class="widget">
+        <div class="widget-head">Categories</div>
+        <div class="widget-body">
+          <ul class="cat-list" id="cat-list"></ul>
+        </div>
+      </section>
+      <section class="widget">
+        <div class="widget-head">Upload a video</div>
+        <div class="widget-body">
+          <p style="margin:0 0 12px;color:#ccc;font-size:13px;line-height:1.6">
+            Your video is published on Streamtape and Doodstream, then listed in the library.
+          </p>
+          <a class="btn" href="/upload" style="width:100%">Upload a video</a>
+        </div>
+      </section>
+    </aside>
+  </div>
+
+  <footer class="site-footer">
+    <div class="row footer-main">
+      <div>
+        <h3>OnionVault</h3>
+        <p>A fast video library. Every title carries three independent HD mirrors, so a single failing host never takes a video down.</p>
+      </div>
+      <div>
+        <h3>Browse</h3>
+        <a href="/?sort=latest">Latest videos</a>
+        <a href="/?sort=best">Most popular</a>
+        <a href="/?sort=old">Oldest</a>
+        <a href="/status">Library status</a>
+      </div>
+      <div>
+        <h3>Site</h3>
+        <a href="/upload">Upload a video</a>
+        <a href="/privacy.html">Privacy</a>
+        <a href="/terms.html">Terms</a>
+        <a href="/dmca.html">DMCA</a>
+      </div>
+    </div>
+    <div class="row footer-bottom">
+      <span>© <span id="year">2026</span> OnionVault. Adults only.</span>
+      <span class="badge-18">18+</span>
     </div>
   </footer>
 
@@ -123,8 +171,8 @@
       <h2>Adults only</h2>
       <p>This library contains sexually explicit material. By entering you confirm you are at least 18 years old and it is legal to view this content where you live.</p>
       <div class="age-actions">
-        <button class="primary" id="age-enter">I am 18 or older — enter</button>
-        <a class="ghost" href="https://www.google.com/">Leave</a>
+        <button class="btn" type="button" id="age-enter">I am 18 or older — enter</button>
+        <a class="btn ghost" href="https://www.google.com/">Leave</a>
       </div>
       <small>Your choice is stored only in this browser.</small>
     </div>
@@ -137,40 +185,28 @@
           <p class="eyebrow" id="player-eyebrow">Now playing</p>
           <h2 id="player-title">Video</h2>
         </div>
-        <button class="icon-button" id="player-close" aria-label="Close player">&times;</button>
+        <button class="icon-button" type="button" id="player-close" aria-label="Close player">&times;</button>
       </div>
       <div class="player-stage" id="player-stage">
         <video id="player-video" class="player-video" playsinline preload="metadata" controls controlslist="nodownload" disablepictureinpicture></video>
         <iframe id="player-frame" class="player-frame" title="Video player" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin" hidden></iframe>
-        <div class="player-loading" id="player-loading"><span></span></div>
-        <div class="player-mode" id="player-mode">HD 2</div>
+        <div class="player-loading" id="player-loading" hidden><span></span></div>
+        <div class="player-mode" id="player-mode">HD 1</div>
         <div class="player-error" id="player-error" hidden></div>
       </div>
-      <div class="player-controls" id="player-controls" hidden>
-        <button class="pc-btn" id="pc-play" aria-label="Play or pause">▶</button>
-        <span class="pc-time" id="pc-time">0:00 / 0:00</span>
-        <input class="pc-seek" id="pc-seek" type="range" min="0" max="1000" value="0" aria-label="Seek">
-        <button class="pc-btn" id="pc-mute" aria-label="Mute">🔊</button>
-        <select class="pc-speed" id="pc-speed" aria-label="Playback speed">
-          <option value="0.75">0.75×</option><option value="1" selected>1×</option>
-          <option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option>
-        </select>
-        <button class="pc-btn" id="pc-theater" aria-label="Theater mode">▣</button>
-        <button class="pc-btn" id="pc-full" aria-label="Fullscreen">⛶</button>
-      </div>
       <div class="player-meta">
-        <div class="player-sources" id="player-sources" role="group" aria-label="Video source"></div>
+        <div class="player-sources" id="player-sources" role="group" aria-label="Video mirror"></div>
         <div class="player-actions">
-          <a class="ghost" id="player-open" target="_blank" rel="noopener noreferrer">Open source</a>
-          <button class="ghost" id="player-copy">Copy link</button>
+          <a class="btn ghost" id="player-open" target="_blank" rel="noopener noreferrer">Open mirror</a>
+          <button class="btn ghost" type="button" id="player-copy">Copy link</button>
         </div>
       </div>
       <div class="player-tags" id="player-tags"></div>
     </div>
   </div>
 
-  <div class="hover-preview" id="hover-preview" hidden><video id="hover-video" muted playsinline loop preload="metadata"></video></div>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=17" defer></script>
+  <script src="/app.js?v=8" defer></script>
+  <script src="/analytics.js" defer></script>
 </body>
 </html>

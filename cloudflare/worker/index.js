@@ -2,10 +2,10 @@ var __defProp = Object.defineProperty;
 var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
 
 // src/index.js
-import dashboardHtml from "./02270f3fdd7f9faff4c824166f2a9f1e73994e47-index.html";
-import loginHtml from "./f4fd166ec6fa00ac86087c56b3657a4572b87684-login.html";
-import dashboardCss from "./e979f25b46b1829c79f41c410b0aedbcc373ca2c-style.css.txt";
-import dashboardJs from "./130b460b351c5027c132f27b85643b496848c33f-app.js.txt";
+import dashboardHtml from "./dashboard.html";
+import loginHtml from "./login.html";
+import dashboardCss from "./dashboard.css.txt";
+import dashboardJs from "./dashboard.js.txt";
 var FALLBACK_ORIGIN = "https://origin.invalid";
 var DEFAULT_SUPABASE_URL = "https://juqofhvnnzhlewlhlkon.supabase.co";
 var DEFAULT_TABLE = "onionvault_media";
@@ -168,9 +168,9 @@ async function tursoCatalogMeta(env) {
     tursoQuery(env, `SELECT COUNT(*) AS n FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER}`),
     tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE remote_code IS NOT NULL AND remote_code != ''"),
     tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE streamtape_id IS NOT NULL AND streamtape_id != ''"),
-    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE vidmoly_id IS NOT NULL AND vidmoly_id != ''"),
-    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE upvid_id IS NOT NULL AND upvid_id != ''"),
-    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE remote_code IS NOT NULL AND remote_code != '' AND streamtape_id IS NOT NULL AND streamtape_id != '' AND upvid_id IS NOT NULL AND upvid_id != '' AND vidmoly_id IS NOT NULL AND vidmoly_id != ''"),
+    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE byse_id IS NOT NULL AND byse_id != ''"),
+    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE byse_id IS NOT NULL AND byse_id != ''"),
+    tursoQuery(env, "SELECT COUNT(*) AS n FROM onionvault_media WHERE remote_code IS NOT NULL AND remote_code != '' AND streamtape_id IS NOT NULL AND streamtape_id != '' AND byse_id IS NOT NULL AND byse_id != ''"),
     tursoQuery(env, `SELECT tags FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER} ORDER BY id DESC LIMIT 800`)
   ]);
   const counts = /* @__PURE__ */ new Map();
@@ -185,18 +185,20 @@ async function tursoCatalogMeta(env) {
   const coverage = {
     hd1: Number(hd1[0]?.n || 0),
     hd2: Number(hd2[0]?.n || 0),
-    hd3: Number(backup[0]?.n || 0),
-    hd4: Number(hd3[0]?.n || 0),
-    backup: Number(backup[0]?.n || 0),
-    both: Number(both[0]?.n || 0)
+    hd3: Number(hd3[0]?.n || 0),
+    hd4: 0,
+    hd5: 0,
+    backup: 0,
+    both: Number(both[0]?.n || 0),
+    all_hosts: Number(both[0]?.n || 0)
   };
-  return json({ total: Number(total[0]?.n || 0), coverage: { ...coverage, all_hosts: coverage.both }, tags });
+  return json({ total: Number(total[0]?.n || 0), coverage, tags });
 }
 __name(tursoCatalogMeta, "tursoCatalogMeta");
 async function tursoPublicStatus(env) {
   const [statusRows, remoteRows, totalRows] = await Promise.all([
     tursoQuery(env, "SELECT status, COUNT(*) AS n FROM onionvault_media GROUP BY status"),
-    tursoQuery(env, "SELECT SUM(CASE WHEN remote_code IS NOT NULL AND remote_code != '' THEN 1 ELSE 0 END) AS hd1, SUM(CASE WHEN streamtape_id IS NOT NULL AND streamtape_id != '' THEN 1 ELSE 0 END) AS hd2, SUM(CASE WHEN upvid_id IS NOT NULL AND upvid_id != '' THEN 1 ELSE 0 END) AS hd3, SUM(CASE WHEN vidmoly_id IS NOT NULL AND vidmoly_id != '' THEN 1 ELSE 0 END) AS hd4, COUNT(*) AS total FROM onionvault_media"),
+    tursoQuery(env, "SELECT SUM(CASE WHEN remote_code IS NOT NULL AND remote_code != '' THEN 1 ELSE 0 END) AS hd1, SUM(CASE WHEN streamtape_id IS NOT NULL AND streamtape_id != '' THEN 1 ELSE 0 END) AS hd2, SUM(CASE WHEN byse_id IS NOT NULL AND byse_id != '' THEN 1 ELSE 0 END) AS hd3, COUNT(*) AS total FROM onionvault_media"),
     tursoQuery(env, `SELECT COUNT(*) AS n FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER}`)
   ]);
   const media = Object.fromEntries(statusRows.map((r) => [r.status, Number(r.n || 0)]));
@@ -224,8 +226,9 @@ async function tursoPublicStatus(env) {
       hd1: Number(remote.hd1 || 0),
       hd2: Number(remote.hd2 || 0),
       hd3: Number(remote.hd3 || 0),
-      hd4: Number(remote.hd4 || 0),
-      backup: Number(remote.hd3 || 0)
+      hd4: 0,
+      hd5: 0,
+      backup: 0
     },
     views: { zero: 0, views: 0 },
     queues: {
@@ -240,13 +243,10 @@ async function tursoPublicStatus(env) {
       hd1: { configured: Number(remote.hd1 || 0) > 0, enabled: true },
       hd2: { configured: Number(remote.hd2 || 0) > 0, enabled: true },
       hd3: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
-      hd4: { configured: Number(remote.hd4 || 0) > 0, enabled: true },
-      backup: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
       catalog: { configured: true },
       doodstream: { configured: Number(remote.hd1 || 0) > 0, enabled: true },
       streamtape: { configured: Number(remote.hd2 || 0) > 0, enabled: true },
-      vidmoly: { configured: Number(remote.hd4 || 0) > 0, enabled: true },
-      upvid: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
+      byse: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
       supabase: { configured: true }
     }
   });
@@ -275,10 +275,7 @@ function publicItem(row) {
   const id = Number(row.id);
   const code = row.remote_code || "";
   const tape = row.streamtape_id || "";
-  const vm = row.vidmoly_id || "";
-  const up = row.upvid_id || "";
   const by = row.byse_id || "";
-  const bb = row.byse_backup_id || "";
   const item = {
     id,
     title: row.title || row.filename || "Untitled",
@@ -299,18 +296,18 @@ function publicItem(row) {
     hd2_open: tape ? `/api/public/embed/${id}/2` : "",
     hd2_stream: tape && row.url ? `/api/public/stream/${id}` : "",
     hd2_type: tape && row.url ? streamType(row.url) : "",
-    hd3_embed: up ? `/api/public/embed/${id}/4` : "",
-    hd3_open: up ? `/api/public/embed/${id}/4` : "",
-    hd3_stream: up && row.upvid_url ? `/api/public/upvid/${id}` : "",
-    hd3_type: "video",
-    hd4_embed: by || vm ? `/api/public/embed/${id}/${by ? 6 : 3}` : "",
-    hd4_open: by || vm ? `/api/public/embed/${id}/${by ? 6 : 3}` : "",
-    hd5_embed: bb ? `/api/public/embed/${id}/7` : "",
-    hd5_open: bb ? `/api/public/embed/${id}/7` : "",
-    backup_embed: bb ? `/api/public/embed/${id}/7` : up ? `/api/public/embed/${id}/4` : "",
-    backup_open: bb ? `/api/public/embed/${id}/7` : up ? `/api/public/embed/${id}/4` : "",
-    backup_stream: bb ? "" : up && row.upvid_url ? `/api/public/upvid/${id}` : "",
-    backup_type: bb ? "iframe" : "video"
+    hd3_embed: by ? `/api/public/embed/${id}/3` : "",
+    hd3_open: by ? `/api/public/embed/${id}/3` : "",
+    hd3_stream: "",
+    hd3_type: by ? "iframe" : "",
+    hd4_embed: "",
+    hd4_open: "",
+    hd5_embed: "",
+    hd5_open: "",
+    backup_embed: "",
+    backup_open: "",
+    backup_stream: "",
+    backup_type: ""
   };
   return item;
 }
@@ -627,6 +624,21 @@ var index_default = {
         if (ctx?.waitUntil) ctx.waitUntil(cache.put(key, copy.clone()));
         return copy;
       }
+      if (url.pathname === "/api/public/upload-config") {
+        // A Worker buffers request bodies and caps them well below a video, so
+        // the browser posts the file straight at the control host.
+        const primary = await originBase(env).catch(() => "");
+        const configured = primary && primary !== "https://origin.invalid";
+        return json(
+          {
+            upload_url: configured ? `${primary}/api/public/upload` : "",
+            max_mb: 2048,
+            mirrors: ["streamtape", "doodstream"]
+          },
+          200,
+          { "cache-control": "no-store" }
+        );
+      }
       if (url.pathname === "/api/public/status") {
         try {
           const live = await liveStatus(env);
@@ -653,12 +665,13 @@ var index_default = {
         const row = await rowById(env, embed[1]);
         if (!row) return json({ ok: false, error: "not found" }, 404);
         const source = embed[2];
+        // Slots 1-3 are the mirrors the library links to; 4-7 only keep old links alive.
+        const byseEmbed = row.byse_embed || row.byse_url || "";
         let target = "";
         if (source === "1") target = row.remote_code ? `https://doodstream.com/e/${row.remote_code}` : row.remote_url || "";
         else if (source === "2") target = row.streamtape_id ? `https://streamtape.com/e/${row.streamtape_id}` : row.streamtape_url || "";
-        else if (source === "3") target = row.vidmoly_embed || (row.vidmoly_id ? `https://vidmoly.biz/embed-${row.vidmoly_id}.html` : "");
-        else if (source === "6") target = row.byse_embed || row.byse_url || "";
-        else if (source === "7") target = row.byse_backup_embed || row.byse_backup_url || "";
+        else if (source === "3" || source === "4" || source === "6") target = byseEmbed;
+        else if (source === "7") target = row.byse_backup_embed || row.byse_backup_url || byseEmbed;
         else target = row.upvid_id ? `https://upvid.io/e/${row.upvid_id}` : row.upvid_page || "";
         if (!target) return json({ ok: false, error: "mirror unavailable" }, 404);
         return new Response(null, {
@@ -708,8 +721,8 @@ var index_default = {
           }
         }
         if (!resp) {
-          resp = new Response('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="100%" height="100%" fill="#111"/><text x="50%" y="50%" fill="#666" font-family="sans-serif" font-size="36" text-anchor="middle">ONIONVAULT</text></svg>', {
-            headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=3600" }
+          resp = new Response('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d2740"/><stop offset="1" stop-color="#101728"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/><circle cx="320" cy="180" r="34" fill="none" stroke="#3b4666" stroke-width="4"/><path d="M310 163 L341 180 L310 197 Z" fill="#59648a"/></svg>', {
+            headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=600" }
           });
         } else {
           const out = new Headers(resp.headers);

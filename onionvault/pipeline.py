@@ -180,6 +180,9 @@ class Pipeline:
 
         payload = _payload(job)
         media_id = int(media["id"])
+        # A repair fetches an old row back only to give it another mirror; the
+        # row already plays, so nothing here may retire it.
+        repair = payload.get("reason") == "repair"
         self.db.set_status(media_id, "downloading", "")
         self.db.heartbeat(job_id, job.get("lease_id", ""), "download")
 
@@ -270,19 +273,25 @@ class Pipeline:
                         if duration
                         else f"{human(result.size)} is a preview, not the video"
                     )
-                    self.db.set_status(media_id, "invalid", reason)
                     self.db.job_done(job_id)
                     self.db.event(
                         "download", f"#{media_id} skipped, {reason}", level="warn",
                         meta={"media_id": media_id, "seconds": duration, "bytes": result.size},
                     )
+                    if repair:
+                        self._repair_gave_up(media_id, payload, media, reason)
+                        return "invalid"
+                    self.db.set_status(media_id, "invalid", reason)
                     return "invalid"
                 twin = self.db.find_content_duplicate(media_id, duration, int(result.size))
                 if twin:
                     Path(result.path).unlink(missing_ok=True)
                     reason = f"already stored as #{twin['id']}"
-                    self.db.set_status(media_id, "duplicate", reason)
                     self.db.job_done(job_id)
+                    if repair:
+                        self._repair_gave_up(media_id, payload, media, reason)
+                        return "duplicate"
+                    self.db.set_status(media_id, "duplicate", reason)
                     self.db.event(
                         "download", f"#{media_id} duplicate of #{twin['id']}, not uploaded again",
                         level="info", meta={"media_id": media_id, "duplicate_of": twin["id"]},
@@ -376,6 +385,37 @@ class Pipeline:
         finally:
             self.storage.release(hold)
 
+    def _repair_gave_up(
+        self, media_id: int, payload: dict[str, Any], media: dict[str, Any], reason: str
+    ) -> None:
+        """Restore the playable state a repair download took the row out of."""
+        host = str(payload.get("host") or "")
+        if host:
+            self.db.set_host(media_id, host, status="failed", error=reason[:400])
+        self.db.set_status(media_id, str(media.get("status") or "purged"), "")
+
+    def _rebuild_settled(self, media_id: int, host: str) -> bool:
+        """Has this mirror's re-download already run to its end?
+
+        Old rows often cannot be fetched again: the source page now serves a
+        trailer, or the signed hoster link belongs to another address. One
+        attempt is worth it; repeating it forever just re-downloads previews.
+        """
+        waiting = self.db.one(
+            "SELECT id FROM jobs WHERE kind = 'download' AND media_id = ? "
+            "AND json_extract(payload, '$.host') = ? AND status IN ('queued', 'running')",
+            (media_id, host),
+        )
+        if waiting:
+            return False
+        return bool(
+            self.db.one(
+                "SELECT id FROM jobs WHERE kind = 'download' AND media_id = ? "
+                "AND json_extract(payload, '$.host') = ? AND status IN ('done', 'failed', 'cancelled')",
+                (media_id, host),
+            )
+        )
+
     def run_upload_job(self, job: dict[str, Any]) -> str:
         """Upload one file to one hoster, one at a time per hoster.
 
@@ -415,7 +455,28 @@ class Pipeline:
             # The file was purged once enough mirrors existed, so this hoster
             # never got its turn: fetch the bytes back from a mirror instead of
             # writing the row off.
-            if hosts.mirror_sources(self.db, self.settings, media, self.clients()):
+            sources = hosts.mirror_sources(self.db, self.settings, media, self.clients())
+            pullable = hosts.pull_sources(self.db, self.settings, media, self.clients())
+            if pullable and "remote_source" in inspect.signature(client.upload).parameters:
+                # The hoster can pull the file itself, which costs no disk and
+                # no second download of the whole video.
+                try:
+                    result = client.upload(path, title=_upload_title(media, path), remote_source=pullable)
+                except Exception as exc:
+                    hosts.note_failure(self.settings, host, exc)
+                    self.db.event(
+                        "upload",
+                        f"#{media_id}: {host} could not pull the file ({str(exc)[:120]})",
+                        level="warn",
+                        meta={"media_id": media_id, "host": host},
+                    )
+                else:
+                    hosts.note_success(self.settings, host)
+                    self._record_upload(media_id, host, result)
+                    self.db.job_done(job_id)
+                    self._maybe_purge(media_id)
+                    return "done"
+            if sources and not self._rebuild_settled(media_id, host):
                 self.db.set_host(media_id, host, status="deferred", error="file purged, re-downloading")
                 self.db.job_defer(job_id, "local file purged, repair queued", backoff_seconds=600)
                 self.db.enqueue("download", media_id, {"host": host, "reason": "repair"})

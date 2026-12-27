@@ -346,6 +346,10 @@ def hoster_settings(mock: MockHTTP, prefix: str = "") -> dict[str, Any]:
         "streamtape_key": "st-key",
         "streamtape_api": endpoints["streamtape_api"],
         "streamtape_domain": "https://streamtape.example",
+        "byse_key": "byse-key",
+        "byse_api": endpoints["byse_api"],
+        "byse_domain": "byse.example",
+        # UpVid is retired as a mirror but its client is still exercised.
         "upvid_key": "uv-key",
         "upvid_api": endpoints["upvid_api"],
         "upvid_domain": "https://upvid.example",

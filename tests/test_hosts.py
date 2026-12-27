@@ -96,8 +96,8 @@ def test_a_refused_connection_closes_the_host(configured):
 
 def test_upload_order_prefers_primary(configured):
     assert hosts.upload_order(configured.settings)[0] == "doodstream"
-    targets = hosts.upload_targets(configured.settings, only=["upvid", "doodstream"])
-    assert targets == ["doodstream", "upvid"]
+    targets = hosts.upload_targets(configured.settings, only=["byse", "doodstream"])
+    assert targets == ["doodstream", "byse"]
 
 
 def test_audit_reports_db_and_remote_state(configured, mock):
@@ -109,7 +109,7 @@ def test_audit_reports_db_and_remote_state(configured, mock):
     assert audit["doodstream"]["ok"] is True
     assert audit["doodstream"]["db_rows"] == 1
     assert audit["streamtape"]["missing_rows"] == 1
-    assert audit["upvid"]["configured"] is True
+    assert audit["byse"]["configured"] is True
 
 
 def test_queue_repairs_queues_missing_mirrors(configured, tmp_path):
@@ -118,7 +118,7 @@ def test_queue_repairs_queues_missing_mirrors(configured, tmp_path):
     configured.db.set_status(media_id, "uploaded")
 
     queued = hosts.queue_repairs(configured.db, configured.settings)
-    assert set(queued) == {"doodstream", "streamtape", "upvid"}
+    assert set(queued) == {"doodstream", "streamtape", "byse"}
     # doodstream already mirrors this row, the other hosts need a re-download
     assert queued["doodstream"] == 0
     assert queued["streamtape"] == 1
@@ -142,3 +142,30 @@ def test_paused_host_is_skipped_by_repairs(configured):
     hosts.pause_host(configured.settings, "streamtape", minutes=5)
     queued = hosts.queue_repairs(configured.db, configured.settings)
     assert "streamtape" not in queued
+
+
+def test_a_purged_row_is_still_repairable(configured):
+    media_id = configured.db.add_media("https://site/v/9")
+    configured.db.set_host(media_id, "doodstream", remote_id="d1", url="https://dood.example/e/d1", status="uploaded")
+    configured.db.set_status(media_id, "purged")
+
+    missing = configured.db.missing_host_media("byse", 5)
+    assert [int(row["id"]) for row in missing] == [media_id]
+
+
+def test_address_bound_links_are_not_offered_to_a_puller(configured, monkeypatch):
+    monkeypatch.setattr(hosts, "mirror_sources", lambda *a, **k: [
+        "https://streamtape.com/get_video?id=abc&ip=FHE&token=t",
+        "https://cdn.example/a.mp4",
+    ])
+    assert hosts.pull_sources(configured.db, configured.settings, {"id": 1}) == ["https://cdn.example/a.mp4"]
+
+
+def test_a_failed_mirror_is_not_requeued_by_repairs(configured):
+    media_id = configured.db.add_media("https://site/v/11")
+    configured.db.set_host(media_id, "doodstream", remote_id="d1", url="https://dood.example/e/d1", status="uploaded")
+    configured.db.set_host(media_id, "byse", status="failed", error="no source to rebuild it")
+    configured.db.set_status(media_id, "purged")
+
+    assert configured.db.missing_host_media("byse", 5) == []
+    assert hosts.queue_repairs(configured.db, configured.settings)["byse"] == 0

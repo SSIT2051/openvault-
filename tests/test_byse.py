@@ -194,3 +194,15 @@ def test_plain_hosters_do_not_get_the_remote_source_argument(configured, tmp_pat
     assert rows["doodstream"]["status"] == "uploaded"
     assert rows["streamtape"]["status"] == "uploaded"
     assert rows["byse"]["status"] == "uploaded"
+
+
+def test_a_purged_row_uploads_from_its_mirror_link(configured, mock, tmp_path):
+    """No local file: Byse pulls the copy the other hoster already holds."""
+    mock.route(
+        "POST",
+        "/byse/v1/files/remote",
+        lambda req: (200, {"data": {"code": "remote1", "status": "ready"}}, {}),
+    )
+    client = hosts.clients(configured.settings)["byse"]
+    result = client.upload(tmp_path / "gone.mp4", title="clip", remote_source="https://cdn.example/a.mp4")
+    assert "remote" in result.remote_id

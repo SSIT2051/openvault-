@@ -9,6 +9,7 @@ down so uploads stop hammering it, and any host can be paused by hand.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,15 +35,14 @@ HOST_CLASSES: dict[str, type[HostClient]] = {
     "byse_backup": ByseBackupClient,
 }
 
-# Public labels; hd3 keeps pointing at UpVid so old rows still resolve, hd4 is
-# the replacement host and becomes the third live mirror for new uploads.
+# The site sells three mirrors and only three: HD1 Doodstream, HD2 Streamtape,
+# HD3 Byse. Old rows may still carry other hosts, but nothing new goes there.
 PUBLIC_SLOTS = {
     "hd1": "doodstream",
     "hd2": "streamtape",
-    "hd3": "upvid",
-    "hd4": "byse",
-    "hd5": "byse_backup",
+    "hd3": "byse",
 }
+MIRROR_HOSTS = tuple(PUBLIC_SLOTS.values())
 
 
 @dataclass
@@ -97,12 +97,18 @@ def active_hosts(settings: Settings, host_clients: dict[str, HostClient] | None 
     ]
 
 
+def mirror_hosts(settings: Settings) -> list[str]:
+    """The hosts the three public slots point at, in slot order."""
+    return [PUBLIC_SLOTS[f"hd{index}"] for index in (1, 2, 3) if f"hd{index}" in PUBLIC_SLOTS]
+
+
 def upload_order(settings: Settings, host_clients: dict[str, HostClient] | None = None) -> list[str]:
-    """Usable hosts, primary first."""
+    """The three mirrors, primary first."""
     configured = active_hosts(settings, host_clients)
+    mirrors = [host for host in configured if host in MIRROR_HOSTS]
     primary = settings.str("primary_host")
-    ordered = [h for h in configured if h == primary]
-    ordered.extend(h for h in configured if h != primary)
+    ordered = [h for h in mirrors if h == primary]
+    ordered.extend(h for h in mirrors if h != primary)
     return ordered
 
 
@@ -215,6 +221,25 @@ def mirror_sources(
 
 
 # --------------------------------------------------------------------- pause
+
+
+def pull_sources(
+    db: Db,
+    settings: Settings,
+    media: dict[str, Any],
+    host_clients: dict[str, "HostClient"] | None = None,
+) -> list[str]:
+    """Mirror links a hoster may fetch on its own.
+
+    Streamtape signs its download links to the caller's address, so a hoster
+    pulling from its own servers is refused. Handing those over only wastes a
+    round-trip, and the row is better off re-downloading from the source site.
+    """
+    return [
+        url
+        for url in mirror_sources(db, settings, media, host_clients)
+        if "/get_video" not in url and "ip=" not in url
+    ]
 
 
 def pause_until(settings: Settings, host: str) -> str:
@@ -378,13 +403,20 @@ def queue_repairs(
     host_clients = host_clients or clients(settings)
     limit = limit if limit is not None else settings.int("host_repair_limit")
     queued: dict[str, int] = {}
-    for host in active_hosts(settings, host_clients):
+    for host in upload_order(settings, host_clients):
+        client = host_clients[host]
+        pulls = "remote_source" in inspect.signature(client.upload).parameters
         rows = db.missing_host_media(host, limit)
         count = 0
         for row in rows:
             media_id = int(row["id"])
             local_ready = bool(row.get("local_path")) and Path(str(row["local_path"])).exists()
             if local_ready:
+                if db.enqueue("upload", media_id, {"host": host}):
+                    count += 1
+            elif pulls and pull_sources(db, settings, row, host_clients):
+                # The hoster fetches the file itself, so the row never needs to
+                # come back to local disk just to gain a third mirror.
                 if db.enqueue("upload", media_id, {"host": host}):
                     count += 1
             else:

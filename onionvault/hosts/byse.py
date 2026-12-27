@@ -30,7 +30,7 @@ API = "https://api.byse.sx/v2"
 class ByseClient(HostClient):
     host = "byse"
     label = "Byse"
-    slot = 4
+    slot = 3
     key_setting = "byse_key"
     folder_setting = "byse_folder"
     role_note = "third hoster"
@@ -155,10 +155,13 @@ class ByseClient(HostClient):
             raise HostError(self.host, "no API key")
         path = Path(path)
         problems: list[str] = []
-        existing = self.existing(title=title, size=path.stat().st_size if path.exists() else 0)
+        # A purged row reaches this client with an empty path: only a real file
+        # may be sent by parts, everything else goes through remote_source.
+        local = path.is_file()
+        existing = self.existing(title=title, size=path.stat().st_size if local else 0)
         if existing:
             return existing
-        if path.exists():
+        if local:
             # An upload node resets the connection mid-part now and then, and the
             # next attempt is handed a different node, so a fresh try is the fix.
             tries = max(1, self.settings.int("byse_upload_retries") + 1)

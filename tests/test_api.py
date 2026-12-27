@@ -60,10 +60,10 @@ def _published(state, mock, count=2):
         )
         state.db.set_host(
             media_id,
-            "upvid",
-            remote_id=f"u{index}",
-            url=f"https://upvid.io/e/u{index}",
-            embed=f"https://upvid.io/e/u{index}",
+            "byse",
+            remote_id=f"b{index}",
+            url=f"https://byse.example/e/b{index}",
+            embed=f"https://byse.example/e/b{index}",
         )
         state.db.set_status(media_id, "uploaded")
         ids.append(media_id)
@@ -208,7 +208,8 @@ def test_events_endpoint(admin, state):
 def test_hosts_endpoints(admin, state, mock):
     state.settings.set_many(hoster_settings(mock))
     body = admin.get("/api/hosts").json()
-    assert body["configured"] == ["doodstream", "streamtape", "upvid"]
+    assert body["mirrors"] == ["doodstream", "streamtape", "byse"]
+    assert {"doodstream", "streamtape", "byse"} <= set(body["configured"])
     assert body["hosts"]["doodstream"]["label"]
     assert body["paused"]["doodstream"] in {"", None}
 
@@ -250,9 +251,8 @@ def test_public_catalog_filters_and_item(anon, state, mock):
     item = anon.get(f"/api/public/catalog/{ids[0]}").json()["item"]
     assert item["title"] == "Video 1"
     assert item["hd1_open"] == f"/api/public/embed/{ids[0]}/1"
-    assert item["hd3_stream"] == f"/api/public/upvid/{ids[0]}"
-    assert item["backup_stream"] == item["hd3_stream"]
-    assert item["hd4_embed"] == ""
+    assert item["hd3_stream"] == ""
+    assert item["backup_stream"] == ""
 
     tagged = anon.get("/api/public/catalog", params={"tag": "action"}).json()
     assert tagged["total"] == 2
@@ -281,7 +281,7 @@ def test_public_embed_and_stream(anon, state, mock):
     assert redirect.headers["location"] == "https://streamtape.com/e/s1"
 
     assert anon.get(f"/api/public/embed/{media_id}/3", follow_redirects=False).headers["location"] == (
-        "https://upvid.io/e/u1"
+        "https://byse.example/e/b1"
     )
 
     stream = anon.get(f"/api/public/stream/{media_id}", follow_redirects=False)

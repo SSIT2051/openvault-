@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from onionvault import hosts
@@ -64,11 +66,11 @@ def test_full_pipeline_download_upload_purge(wired, mock):
     for row in wired.db.media_list(limit=10):
         media_id = int(row["id"])
         host_rows = wired.db.hosts_for(media_id)
-        assert set(host_rows) == {"doodstream", "streamtape", "upvid"}
+        assert set(host_rows) == {"doodstream", "streamtape", "byse"}
         assert all(entry["status"] == "uploaded" for entry in host_rows.values())
         assert host_rows["doodstream"]["url"].startswith("https://dood.example/e/")
         assert host_rows["streamtape"]["url"].startswith("https://streamtape.example/v/")
-        assert host_rows["upvid"]["embed"].startswith("https://upvid.example/e/")
+        assert host_rows["byse"]["embed"].startswith("https://byse.example/e/")
         # delete_after_upload purges the local copy once every mirror exists
         assert row["local_path"] == ""
         assert not (wired.home / "media" / row["filename"]).exists() if row["filename"] else True
@@ -103,21 +105,28 @@ def test_paused_host_defers_only_that_mirror(wired, mock):
     download = wired.db.claim_job("download", "sandbox")
     wired.pipeline.run_download_job(download)
 
-    hosts.pause_host(wired.settings, "upvid", minutes=5)
+    hosts.pause_host(wired.settings, "byse", minutes=5)
     drain(wired.pipeline, kinds=("upload",))
 
     media_id = int(download["media_id"])
     rows = wired.db.hosts_for(media_id)
     assert rows["doodstream"]["status"] == "uploaded"
     assert rows["streamtape"]["status"] == "uploaded"
-    assert "upvid" not in rows or rows["upvid"]["status"] != "uploaded"
+    assert "byse" not in rows or rows["byse"]["status"] != "uploaded"
     # A paused host is skipped, so the media counts as fully mirrored on the
     # hosts that are usable; the repair pass adds the paused one later.
     assert wired.db.media(media_id)["status"] == "uploaded"
 
-    hosts.resume_host(wired.settings, "upvid")
+    hosts.resume_host(wired.settings, "byse")
     queued = hosts.queue_repairs(wired.db, wired.settings)
-    assert queued.get("upvid", 0) >= 1
+    waiting = wired.db.query(
+        "SELECT id FROM jobs WHERE kind = 'upload' AND media_id = ? "
+        "AND status IN ('queued', 'running') AND json_extract(payload, '$.host') = 'byse'",
+        (media_id,),
+    )
+    # The paused attempt already left a queued byse job, so the repair pass has
+    # nothing new to add until that one is claimed.
+    assert queued.get("byse", 0) >= 1 or waiting
 
 
 def test_upload_failure_marks_media_downloaded(wired, mock):
@@ -133,7 +142,7 @@ def test_upload_failure_marks_media_downloaded(wired, mock):
     rows = wired.db.hosts_for(media_id)
     assert rows["doodstream"]["status"] == "failed"
     assert rows["doodstream"]["error"]
-    assert rows["upvid"]["status"] == "uploaded"
+    assert rows["byse"]["status"] == "uploaded"
     assert wired.db.media(media_id)["status"] in {"downloaded", "uploading"}
 
 
@@ -158,7 +167,7 @@ def test_remote_worker_claims_and_completes_over_http(wired, mock):
         payload = claimed.json()
         job = payload["job"]
         assert payload["media"]["page_url"].endswith("/site/v/1")
-        assert set(payload["upload"]) == {"doodstream", "streamtape", "upvid"}
+        assert set(payload["upload"]) == {"doodstream", "streamtape", "byse"}
 
         completed = client.post(
             "/api/worker/complete",
@@ -171,7 +180,7 @@ def test_remote_worker_claims_and_completes_over_http(wired, mock):
         assert body["uploads"] == {
             "doodstream": "ok",
             "streamtape": "ok",
-            "upvid": "ok",
+            "byse": "ok",
         }
         media_id = body["media_id"]
         rows = wired.db.hosts_for(media_id)
@@ -203,7 +212,7 @@ def test_remote_complete_records_hosts(wired, mock):
                 "duration": 12,
                 "hosts": {
                     "doodstream": {"remote_id": "d9", "url": "https://dood.example/e/d9"},
-                    "upvid": {"remote_id": "u9", "embed": "https://upvid.example/e/u9", "url": "https://upvid.example/e/u9"},
+                    "byse": {"remote_id": "b9", "embed": "https://byse.example/e/b9", "url": "https://byse.example/e/b9"},
                 },
             },
             headers={"x-worker-token": wired.worker_token},
@@ -212,7 +221,7 @@ def test_remote_complete_records_hosts(wired, mock):
         media_id = response.json()["media_id"]
         rows = wired.db.hosts_for(media_id)
         assert rows["doodstream"]["remote_id"] == "d9"
-        assert rows["upvid"]["embed"] == "https://upvid.example/e/u9"
+        assert rows["byse"]["embed"] == "https://byse.example/e/b9"
         assert wired.db.media(media_id)["size"] == 4096
 
 
@@ -370,3 +379,53 @@ def test_the_same_film_on_a_second_site_is_not_uploaded_twice(wired, mock):
     assert found and int(found["id"]) == int(stored["id"])
     # A different runtime is a different film, however similar the bytes are.
     assert wired.db.find_content_duplicate(int(twin), float(stored["duration"]) + 60, int(stored["size"])) is None
+
+
+def test_a_mirror_rebuild_runs_once_then_gives_up(wired, mock, monkeypatch):
+    """A purged file is fetched back once, not on every repair pass."""
+    monkeypatch.setattr(hosts, "mirror_sources", lambda *a, **k: ["https://cdn.example/a.mp4"])
+    monkeypatch.setattr(hosts, "pull_sources", lambda *a, **k: [])
+
+    media_id = wired.db.add_media(page_url=f"{mock.url}/site/media/9", title="Old clip")
+    wired.db.set_host(media_id, "doodstream", remote_id="d1", url="https://dood.example/e/d1", status="uploaded")
+    wired.db.set_status(media_id, "purged")
+    wired.pipeline.queue_uploads(media_id, only=["byse"])
+
+    upload = wired.db.claim_job("upload", "sandbox")
+    assert wired.pipeline.run_upload_job(upload) == "deferred"
+    rebuilt = wired.db.one(
+        "SELECT id FROM jobs WHERE kind = 'download' AND media_id = ? AND payload LIKE '%repair%' "
+        "AND status IN ('queued', 'running')",
+        (media_id,),
+    )
+    assert rebuilt
+
+    # The rebuild itself fails, so the waiting upload must stop asking for it.
+    wired.db.job_fail(int(rebuilt["id"]), "preview only", retry=False)
+    wired.db.execute("UPDATE jobs SET run_after = '' WHERE kind = 'upload' AND status = 'queued'")
+    retry = wired.db.claim_job("upload", "sandbox")
+    while retry and int(retry["id"]) != int(upload["id"]):
+        retry = wired.db.claim_job("upload", "sandbox")
+    if retry:
+        assert wired.pipeline.run_upload_job(retry) == "failed"
+    assert wired.db.hosts_for(media_id)["byse"]["status"] == "failed"
+
+
+def test_a_repair_download_never_retires_a_live_row(wired, mock):
+    """The row already plays, so a preview found by a repair must not retire it."""
+    wired.settings.set_many({"min_upload_seconds": 120, "min_upload_mb": 0})
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+    job = wired.db.claim_job("download", "sandbox")
+    media_id = int(job["media_id"])
+    wired.db.execute(
+        "UPDATE jobs SET payload = ? WHERE id = ?",
+        (json.dumps({"host": "byse", "reason": "repair"}), job["id"]),
+    )
+    wired.db.set_host(media_id, "doodstream", remote_id="d1", url="https://dood.example/e/d1", status="uploaded")
+    wired.db.set_status(media_id, "purged")
+
+    assert wired.pipeline.run_download_job(wired.db.job(int(job["id"]))) == "invalid"
+
+    assert wired.db.media(media_id)["status"] == "purged"
+    assert wired.db.hosts_for(media_id)["byse"]["status"] == "failed"

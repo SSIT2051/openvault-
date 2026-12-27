@@ -83,18 +83,15 @@ def test_catalogue_advertises_the_third_mirror(state):
     row = {"id": 7, "title": "t", "page_url": "https://x.example/v/1"}
     rows = {
         "doodstream": {"url": "https://dood.example/e/1", "status": "uploaded"},
-        "hoster3": {"url": "https://gofile.io/d/abc", "status": "uploaded"},
+        "byse": {"url": "https://byse.example/f/abc", "embed": "https://byse.example/e/abc"},
     }
-    item = api_mod._public_item(row, rows, live={"doodstream", "hoster3"})
-    assert item["hd1_embed"]
-    assert item["hd4_open"] == "https://gofile.io/d/abc"
-    assert item["hd4_type"] == "page"
-    assert item["hd4_embed"] == ""
-
-    rows["hoster3"] = {"url": "https://vidhide.example/e/1", "embed": "https://vidhide.example/e/1"}
-    item = api_mod._public_item(row, rows, live={"doodstream", "hoster3"})
-    assert item["hd4_embed"] == "/api/public/embed/7/5"
-    assert item["hd4_type"] == "iframe"
+    item = api_mod._public_item(row, rows, live={"doodstream", "byse"})
+    assert item["hd1_embed"] == "/api/public/embed/7/1"
+    assert item["hd3_open"] == "https://byse.example/e/abc"
+    assert item["hd3_embed"] == "/api/public/embed/7/3"
+    assert item["hd3_type"] == "iframe"
+    # A hoster that is not one of the three mirrors is never advertised.
+    assert "hd4_open" not in item
 
 
 def test_rows_imported_without_a_site_get_the_site_that_owns_their_url(state):
