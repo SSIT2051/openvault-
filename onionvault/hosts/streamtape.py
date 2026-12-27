@@ -155,7 +155,14 @@ class StreamtapeClient(HostClient):
         except HostError:
             return None
         payload = link.get("result") or {}
-        return payload.get("url") if isinstance(payload, dict) else None
+        url = payload.get("url") if isinstance(payload, dict) else None
+        # The ticket endpoint also answers with a bare /get_video link, and that
+        # one is refused with a JSON 500: only a token-signed link is playable.
+        if not url:
+            return None
+        if "/get_video" in str(url) and "token=" not in str(url):
+            return None
+        return str(url)
 
     def copy_alive(self, remote_id: str) -> bool | None:
         if not remote_id or not self.configured():

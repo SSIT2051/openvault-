@@ -96,6 +96,7 @@ def test_storage_pressure_evicts_uploaded_files(wired):
 def test_repair_is_throttled(wired):
     media_id = _seed(wired, 1)[0]
     wired.db.set_host(media_id, "doodstream", remote_id="d1", url="https://dood.example/e/d1")
+    wired.db.set_host(media_id, "byse", remote_id="b1", url="https://byse.example/e/b1")
     wired.db.set_status(media_id, "uploaded")
 
     first = wired.maintenance.repair()
@@ -104,6 +105,7 @@ def test_repair_is_throttled(wired):
 
     second = wired.db.add_media("https://site/v/new")
     wired.db.set_host(second, "doodstream", remote_id="d2", url="https://dood.example/e/d2")
+    wired.db.set_host(second, "byse", remote_id="b2", url="https://byse.example/e/b2")
     wired.db.set_status(second, "uploaded")
     assert wired.maintenance.repair(force=True)["streamtape"] == 1
 

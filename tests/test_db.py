@@ -109,7 +109,12 @@ def test_host_rows_and_missing_queries(tmp_path):
 
     assert db.hosts_for(media_one)["doodstream"]["remote_id"] == "abc"
     assert db.uploaded_missing_host_count("streamtape") == 1
-    assert [row["id"] for row in db.missing_host_media("streamtape", 10)] == [media_one]
+    # only Doodstream holds a copy, so the row cannot be fetched again and the
+    # queue leaves it alone; the write-off pass still sees the gap.
+    assert db.missing_host_media("streamtape", 10) == []
+    assert [row["id"] for row in db.missing_host_media("streamtape", 10, fetchable=False)] == [
+        media_one
+    ]
 
     # media_one is still missing its streamtape mirror, so the count stays 1
     db.set_host(media_two, "streamtape", remote_id="st1", url="https://st.example/e/st1", status="uploaded")

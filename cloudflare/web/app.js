@@ -4,8 +4,9 @@
   const API = 'https://onionvault-api.pns2051gaimer.workers.dev';
   const PAGE = 24;
   const JUNK = new Set(['hd', 'hq', 'full', 'free', 'new', 'latest', 'best', 'porn', 'sex', 'video', 'videos', 'watch', 'update', 'uncensored']);
-  const SORTS = { latest: 'Latest videos', best: 'Most popular', old: 'Oldest' };
-  const state = { q: '', tag: '', sort: 'latest', page: 1, pages: 1, items: [], home: true };
+  const SORTS = { top: 'Trending now', latest: 'Latest videos', best: 'Most popular', old: 'Oldest' };
+  const DEFAULT_SORT = 'top';
+  const state = { q: '', tag: '', sort: DEFAULT_SORT, page: 1, pages: 1, items: [], home: true };
 
   const el = (id) => document.getElementById(id);
   const esc = (v) => String(v == null ? '' : v);
@@ -27,6 +28,7 @@
   const miniList = el('mini-list');
   const catList = el('cat-list');
   const toastEl = el('toast');
+  const cleanToggle = el('player-clean');
 
   let seq = 0;
   let toastTimer = 0;
@@ -226,12 +228,15 @@
     }
   }
 
+  // Placeholders have the size of a real card, picture box and two title lines
+  // included, so the page is already as tall as the grid it is waiting for and
+  // filling it moves nothing.
   function skeletons(target, n) {
     target.replaceChildren();
     for (let i = 0; i < n; i += 1) {
       const item = document.createElement('article');
-      item.className = 'card';
-      item.innerHTML = '<div class="thumb"></div><h3 class="card-title"></h3><p class="card-meta"></p>';
+      item.className = 'card card-skeleton';
+      item.innerHTML = '<div class="thumb"></div><div class="bar"></div><div class="bar"></div>';
       target.append(item);
     }
   }
@@ -240,7 +245,7 @@
     if (reset) {
       state.page = 1;
       state.items = [];
-      skeletons(grid, 8);
+      skeletons(grid, PAGE);
     }
     const ticket = ++seq;
     const params = new URLSearchParams({ page: state.page, limit: PAGE, sort: state.sort });
@@ -261,7 +266,7 @@
         : 'Nothing here yet';
       empty.hidden = data.total !== 0;
       loadMore.hidden = data.page >= data.pages || data.total === 0;
-      clearFilters.hidden = !(state.q || state.tag || state.sort !== 'latest');
+      clearFilters.hidden = !(state.q || state.tag || state.sort !== DEFAULT_SORT);
       if (reset) setHash();
     } catch (error) {
       if (ticket !== seq) return;
@@ -273,30 +278,11 @@
     }
   }
 
-  // The thumb proxy answers with an SVG placeholder when a row has no usable
-  // picture, so a hero candidate is only used once its bytes prove to be a
-  // real image.
-  async function heroItems(items) {
-    const candidates = items.filter((item) => item.thumb).slice(0, 10);
-    const checked = await Promise.all(
-      candidates.map(async (item) => {
-        try {
-          const response = await fetch(url(item.thumb), { cache: 'force-cache' });
-          const type = response.headers.get('content-type') || '';
-          return type.startsWith('image/') && !type.includes('svg') ? item : null;
-        } catch {
-          return null;
-        }
-      }),
-    );
-    // With too few real pictures the hero would be a large empty panel, so the
-    // page simply starts at the grid instead.
-    const good = checked.filter(Boolean);
-    return good.length >= 2 ? good.slice(0, 6) : [];
-  }
-
   async function loadSidebar() {
     const widget = miniList.closest('.widget');
+    const categories = catList.closest('.widget');
+    if (widget) widget.classList.add('is-loading');
+    if (categories) categories.classList.add('is-loading');
     try {
       const best = await getJSON('/api/public/catalog?limit=12&sort=best');
       const items = best.items || [];
@@ -310,6 +296,9 @@
       popularSection.hidden = true;
       if (widget) widget.hidden = true;
     }
+    popularSection.classList.remove('is-loading');
+    if (widget) widget.classList.remove('is-loading');
+    if (categories) categories.classList.remove('is-loading');
   }
 
   async function loadHome() {
@@ -318,16 +307,23 @@
       return;
     }
     try {
-      const latest = await getJSON('/api/public/catalog?limit=8&sort=latest');
-      renderSlider(await heroItems(latest.items || []));
+      // The ranked feed, not the eight newest rows: the newest rows are the ones
+      // least likely to have a picture, which left the slider with two slides.
+      // The slides are drawn straight away: a probe of every candidate picture
+      // held the largest image back by a second, and a slide whose picture
+      // fails keeps its own gradient and title.
+      const ranked = await getJSON('/api/public/catalog?limit=24&sort=top');
+      renderSlider((ranked.items || []).filter((item) => item.thumb).slice(0, 6));
     } catch (error) {
       featured.hidden = true;
+      featured.classList.remove('is-loading');
     }
   }
 
   function renderSlider(items) {
     if (!items.length) {
       featured.hidden = true;
+      featured.classList.remove('is-loading');
       return;
     }
     slider.replaceChildren();
@@ -372,6 +368,7 @@
       slider.append(slide);
     });
     featured.hidden = false;
+    featured.classList.remove('is-loading');
     clearInterval(slideTimer);
     slideTimer = setInterval(() => {
       if (document.hidden) return;
@@ -438,14 +435,14 @@
     tagList.querySelectorAll('.tag').forEach((chip) => {
       chip.classList.toggle('is-active', chip.dataset.tag === state.tag);
     });
-    title.textContent = state.q ? `Search: ${state.q}` : state.tag ? `Category: ${state.tag}` : (SORTS[state.sort] || 'Latest videos');
+    title.textContent = state.q ? `Search: ${state.q}` : state.tag ? `Category: ${state.tag}` : (SORTS[state.sort] || SORTS[DEFAULT_SORT]);
   }
 
   function setHash() {
     const params = new URLSearchParams();
     if (state.q) params.set('q', state.q);
     if (state.tag) params.set('tag', state.tag);
-    if (state.sort && state.sort !== 'latest') params.set('sort', state.sort);
+    if (state.sort && state.sort !== DEFAULT_SORT) params.set('sort', state.sort);
     const query = params.toString();
     if (location.hash.startsWith('#v=')) return;
     history.replaceState(null, '', location.pathname + (query ? '?' + query : ''));
@@ -455,7 +452,7 @@
     const params = new URLSearchParams(location.search);
     state.q = params.get('q') || '';
     state.tag = params.get('tag') || '';
-    state.sort = SORTS[params.get('sort')] ? params.get('sort') : (params.get('sort') === 'random' ? 'random' : 'latest');
+    state.sort = SORTS[params.get('sort')] ? params.get('sort') : (params.get('sort') === 'random' ? 'random' : DEFAULT_SORT);
     state.home = !state.q && !state.tag;
     searchInput.value = state.q;
     syncChips();
@@ -500,9 +497,11 @@
     el('player-sources').querySelectorAll('.source-btn').forEach((button) => {
       button.classList.toggle('is-active', button.dataset.key === source.key);
     });
-    // A proxied copy plays in a plain video element: the hoster's page, and the
-    // pop-ups and redirects that come with it, never loads.
-    if (source.play) {
+    // Direct streaming plays in a plain video element: no hoster page, so no
+    // pop-ups and no ad overlays either. It is opt-in, because keeping the file
+    // off the hosters' own player is what made them treat us as an ad blocker;
+    // the sandboxed frame below already drops their pop-ups and redirects.
+    if (source.play && cleanToggle && cleanToggle.checked) {
       const video = el('player-video');
       if (videoErrorHandler) video.removeEventListener('error', videoErrorHandler);
       videoErrorHandler = () => {
@@ -578,6 +577,14 @@
     play(list.find((source) => source.key === saved) || list.find((source) => source.key === 'hd2') || list[0]);
   }
 
+  if (cleanToggle) {
+    cleanToggle.checked = localStorage.getItem('ov_clean') === '1';
+    cleanToggle.addEventListener('change', () => {
+      localStorage.setItem('ov_clean', cleanToggle.checked ? '1' : '0');
+      if (activeSource) play(activeSource);
+    });
+  }
+
   function closePlayer() {
     el('player').hidden = true;
     document.body.style.overflow = '';
@@ -600,7 +607,7 @@
   function resetFilters() {
     state.q = '';
     state.tag = '';
-    state.sort = 'latest';
+    state.sort = DEFAULT_SORT;
     searchInput.value = '';
     syncChips();
     load(true);
@@ -700,7 +707,7 @@
     ageGate();
     readQuery();
     loadMeta();
-    load(false);
+    load(true);
     loadSidebar();
     if (state.home) loadHome();
     const fromHash = location.hash.startsWith('#v=') ? location.hash.slice(3) : '';

@@ -114,16 +114,19 @@ def test_audit_reports_db_and_remote_state(configured, mock):
 
 def test_queue_repairs_queues_missing_mirrors(configured, tmp_path):
     media_id = configured.db.add_media("https://site/v/1")
-    configured.db.set_host(media_id, "doodstream", remote_id="dood1", url="https://dood.example/e/dood1")
+    configured.db.set_host(media_id, "streamtape", remote_id="st1", url="https://streamtape.example/e/st1")
     configured.db.set_status(media_id, "uploaded")
 
     queued = hosts.queue_repairs(configured.db, configured.settings)
     assert set(queued) == {"doodstream", "streamtape", "byse"}
-    # doodstream already mirrors this row, the other hosts need a re-download
-    assert queued["doodstream"] == 0
-    assert queued["streamtape"] == 1
+    # streamtape already mirrors this row, the other hosts need a re-download
+    assert queued["streamtape"] == 0
+    assert queued["doodstream"] == 1
     kinds = configured.db.job_counts()
-    assert kinds["download"]["queued"] == 2
+    # Doodstream has to be fetched again; Byse can pull the link Streamtape
+    # handed out, so it never needs the bytes on this disk.
+    assert kinds["download"]["queued"] == 1
+    assert kinds["upload"]["queued"] == 1
 
     # a local file turns repairs into upload jobs
     path = tmp_path / "clip.mp4"
@@ -131,8 +134,37 @@ def test_queue_repairs_queues_missing_mirrors(configured, tmp_path):
     configured.db.update_media(media_id, local_path=str(path))
     configured.db.execute("DELETE FROM jobs")
     queued = hosts.queue_repairs(configured.db, configured.settings)
-    assert queued["streamtape"] == 1
+    assert queued["doodstream"] == 1
     assert configured.db.job_counts()["upload"]["queued"] == 2
+
+
+def test_a_dood_only_row_is_not_queued_for_a_repair(configured):
+    """Doodstream's download page is a captcha wall, so that job cannot succeed."""
+    media_id = configured.db.add_media("https://site/v/2")
+    configured.db.set_host(media_id, "doodstream", remote_id="d1", url="https://dood.example/e/d1")
+    configured.db.set_status(media_id, "uploaded")
+
+    queued = hosts.queue_repairs(configured.db, configured.settings)
+    assert queued["streamtape"] == 0 and queued["byse"] == 0
+    assert configured.db.job_counts()["download"]["queued"] == 0
+
+    assert hosts.note_unfetchable(configured.db, configured.settings) == 2
+    row = configured.db.hosts_for(media_id)["byse"]
+    assert row["status"] == "skipped"
+    assert "Doodstream" in row["error"]
+    # written off once, never offered again
+    assert hosts.note_unfetchable(configured.db, configured.settings) == 0
+
+
+def test_the_backup_mirror_queue_stays_short(configured, tmp_path):
+    """Byse runs behind the live queue: thousands of rows are missing it."""
+    configured.settings.set_many({"mirror_backfill_limit": 1})
+    for index in range(3):
+        media_id = configured.db.add_media(f"https://site/v/{index}")
+        configured.db.set_host(media_id, "streamtape", remote_id=f"st{index}", url=f"https://s.example/{index}")
+        configured.db.set_status(media_id, "uploaded")
+    queued = hosts.queue_repairs(configured.db, configured.settings)
+    assert queued["byse"] == 1
 
 
 def test_paused_host_is_skipped_by_repairs(configured):
@@ -146,11 +178,18 @@ def test_paused_host_is_skipped_by_repairs(configured):
 
 def test_a_purged_row_is_still_repairable(configured):
     media_id = configured.db.add_media("https://site/v/9")
-    configured.db.set_host(media_id, "doodstream", remote_id="d1", url="https://dood.example/e/d1", status="uploaded")
+    configured.db.set_host(media_id, "streamtape", remote_id="s1", url="https://s.example/e/s1", status="uploaded")
     configured.db.set_status(media_id, "purged")
 
     missing = configured.db.missing_host_media("byse", 5)
     assert [int(row["id"]) for row in missing] == [media_id]
+
+    # without a readable source it is offered only to a caller that asks for
+    # every gap, which is how the write-off pass finds it
+    configured.db.set_status(media_id, "purged")
+    configured.db.set_host(media_id, "streamtape", status="failed", remote_id="")
+    assert configured.db.missing_host_media("byse", 5) == []
+    assert [int(row["id"]) for row in configured.db.missing_host_media("byse", 5, fetchable=False)] == [media_id]
 
 
 def test_address_bound_links_are_not_offered_to_a_puller(configured, monkeypatch):

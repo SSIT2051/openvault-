@@ -193,6 +193,8 @@ def test_the_repair_pass_brings_the_missing_mirror_back(state):
     media_id = state.db.add_media(page_url="https://site.example/v/4", title="clip")
     state.db.update_media(media_id, status="uploaded", local_path="")
     state.db.set_host(media_id, "doodstream", status="uploaded", url="https://d1/e/1")
+    # a copy on another hoster is what makes the row fetchable again
+    state.db.set_host(media_id, "byse", status="uploaded", remote_id="b1", url="https://b1/e/1")
 
     queued = hosts.queue_repairs(state.db, state.settings)
     assert queued.get("streamtape", 0) >= 1

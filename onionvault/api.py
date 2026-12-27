@@ -25,7 +25,20 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, auth as auth_mod, backup, botauth, console, download, hosts, links, sites, tools, vps
+from . import (
+    __version__,
+    auth as auth_mod,
+    backup,
+    botauth,
+    console,
+    download,
+    hosts,
+    links,
+    sites,
+    thumbs,
+    tools,
+    vps,
+)
 from .cloud import CloudSync
 from .config import (
     SECRET_KEYS,
@@ -307,12 +320,28 @@ def create_app(state: AppState | None = None) -> FastAPI:
             "tools": _tools(),
         }
 
+    def _poster_ids() -> set[int]:
+        """Ids that have a picture taken from the video itself.
+
+        A row whose source published a black image still deserves a card, and the
+        poster route serves the generated frame first.
+        """
+        found: set[int] = set()
+        for path in thumbs.directory(state.home).glob("gen-*.jpg"):
+            digits = path.stem[4:]
+            if digits.isdigit():
+                found.add(int(digits))
+        return found
+
     @app.get("/api/public/catalog")
     def public_catalog(page: int = 1, limit: int = 24, sort: str = "latest", q: str = "", tag: str = ""):
         rows, total = state.db.public_media(page=page, limit=limit, q=q or None, sort=sort, tag=tag or None)
         host_map = _hosts_map(state.db, [int(row["id"]) for row in rows])
         live = set(hosts.live_hosts(state.settings))
-        items = [_public_item(row, host_map.get(int(row["id"]), {}), live) for row in rows]
+        posters = _poster_ids()
+        items = [
+            _public_item(row, host_map.get(int(row["id"]), {}), live, posters) for row in rows
+        ]
         pages = max(1, (total + limit - 1) // limit)
         return {"items": items, "page": page, "limit": limit, "total": total, "pages": pages, "sort": sort}
 
@@ -326,7 +355,9 @@ def create_app(state: AppState | None = None) -> FastAPI:
         row = state.db.public_item(media_id)
         if not row:
             raise HTTPException(status_code=404, detail="not found")
-        item = _public_item(row, state.db.hosts_for(media_id), set(hosts.live_hosts(state.settings)))
+        item = _public_item(
+            row, state.db.hosts_for(media_id), set(hosts.live_hosts(state.settings)), _poster_ids()
+        )
         return {"item": item}
 
     @app.get("/api/public/status")
@@ -406,7 +437,12 @@ def create_app(state: AppState | None = None) -> FastAPI:
             staged.unlink(missing_ok=True)
             row = state.db.public_item(int(twin))
             if row:
-                item = _public_item(row, state.db.hosts_for(int(twin)), set(hosts.live_hosts(state.settings)))
+                item = _public_item(
+                    row,
+                    state.db.hosts_for(int(twin)),
+                    set(hosts.live_hosts(state.settings)),
+                    _poster_ids(),
+                )
                 return JSONResponse({"ok": True, "duplicate": True, "item": item}, headers=CORS_HEADERS)
 
         clean_title = (title or "").strip()[:180] or Path(file.filename or "Upload").stem[:180]
@@ -448,33 +484,39 @@ def create_app(state: AppState | None = None) -> FastAPI:
             raise HTTPException(status_code=502, detail="the mirror hosts refused the upload, try again")
 
         row = state.db.public_item(media_id)
-        item = _public_item(row, state.db.hosts_for(media_id), set(hosts.live_hosts(state.settings))) if row else {}
+        item = (
+            _public_item(
+                row,
+                state.db.hosts_for(media_id),
+                set(hosts.live_hosts(state.settings)),
+                _poster_ids(),
+            )
+            if row
+            else {}
+        )
         return JSONResponse({"ok": True, "item": item, "uploads": results}, headers=CORS_HEADERS)
 
-    @app.get("/api/public/thumb/{media_id}")
+    @app.api_route("/api/public/thumb/{media_id}", methods=["GET", "HEAD"])
     def public_thumb(media_id: int):
         # Only a published row: a visitor walking the ids must not see what is
         # still downloading, and each miss costs a request to the source site.
         row = state.db.public_item(media_id)
-        if not row or not row.get("thumb_url"):
+        if not row:
+            raise HTTPException(status_code=404, detail="no thumb")
+        headers = {"Cache-Control": "public, max-age=604800, immutable"}
+        poster = thumbs.poster_path(state.home, media_id)
+        if poster.exists():
+            return FileResponse(poster, media_type="image/jpeg", headers=headers)
+        if not row.get("thumb_url"):
             raise HTTPException(status_code=404, detail="no thumb")
         url = str(row["thumb_url"])
         cache = Path(state.home) / "thumbs" / f"{media_id}{Path(urlparse(url).path).suffix or '.jpg'}"
-        headers = {"Cache-Control": "public, max-age=604800, immutable"}
         if cache.exists():
             return FileResponse(cache, headers=headers)
-        try:
-            resp = requests.get(url, timeout=20, stream=True)
-            if resp.status_code >= 400:
-                raise HTTPException(status_code=404, detail="thumb unavailable")
-            cache.parent.mkdir(parents=True, exist_ok=True)
-            with open(cache, "wb") as handle:
-                shutil.copyfileobj(resp.raw, handle)
-            return FileResponse(
-                cache, media_type=resp.headers.get("content-type", "image/jpeg"), headers=headers
-            )
-        except requests.RequestException:
+        media_type = thumbs.store(url, cache)
+        if not media_type:
             raise HTTPException(status_code=502, detail="thumb fetch failed")
+        return FileResponse(cache, media_type=media_type, headers=headers)
 
     @app.api_route("/api/public/pull/{media_id}", methods=["GET", "HEAD"])
     def public_pull(media_id: int, e: int = 0, s: str = ""):
@@ -1196,6 +1238,7 @@ def _public_item(
     media: dict[str, Any],
     host_rows: dict[str, dict[str, Any]],
     live: set[str] | None = None,
+    posters: set[int] | None = None,
 ) -> dict[str, Any]:
     """Catalogue item for the website.
 
@@ -1220,7 +1263,11 @@ def _public_item(
         "duration": int(float(media.get("duration") or 0)),
         "views": int(media.get("views") or 0),
         "created_at": media.get("created_at") or "",
-        "thumb": f"/api/public/thumb/{media_id}" if media.get("thumb_url") else "",
+        "thumb": (
+            f"/api/public/thumb/{media_id}"
+            if media.get("thumb_url") or (posters and media_id in posters)
+            else ""
+        ),
         "thumb_splash": bool(media.get("thumb_splash")),
         "hd1_embed": "",
         "hd1_open": "",

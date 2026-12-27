@@ -9,12 +9,11 @@ import signal
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any
-
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import backup, hosts, sites
+from . import backup, hosts, sites, thumbs
 from . import page as html_page
 from .config import Settings
 from .db import Db, utcnow
@@ -91,6 +90,7 @@ class Maintenance:
         self.db = db
         self.settings = settings
         self.storage = storage
+        self.home = Path(storage.media_dir).parent
         self.pipeline = pipeline
         self.cloud = cloud
         self.stop_event = threading.Event()
@@ -100,6 +100,7 @@ class Maintenance:
         self._last_backup = 0.0
         self._last_dedupe = 0.0
         self._last_job_prune = 0.0
+        self._last_writeoff = 0.0
         self.last_run: dict[str, Any] = {}
 
     # ------------------------------------------------------------- lifecycle
@@ -147,6 +148,7 @@ class Maintenance:
         out["deduped"] = self.dedupe()
         out["folded"] = self.dedupe_library()
         out["mirrors_checked"] = self.audit_mirrors()
+        out["posters"] = self.poster_backfill()
         out["storage"] = self.storage_pressure()
         out["repair"] = self.repair(force=force)
         out["backup"] = self.backup()
@@ -154,6 +156,50 @@ class Maintenance:
         out["pruned_jobs"] = self.prune_jobs()
         self.db.prune_events(5000)
         return out
+
+    def poster_backfill(self) -> int:
+        """Give a few published rows a real picture, from their own stream.
+
+        The source sites publish black og:images often enough that the grid
+        looks empty, and the file is already gone by the time anyone notices.
+        A hoster's stream is readable with ffmpeg, so a few rows a pass get a
+        poster; a cursor walks the library and wraps when it reaches the end.
+        """
+        limit = self.settings.int("poster_backfill_per_pass")
+        if limit <= 0:
+            return 0
+        cursor = self.settings.int("poster_cursor") or 10**9
+        made = 0
+        for _ in range(2):
+            rows = self.db.query(
+                "SELECT m.* FROM media m WHERE m.id < ? AND m.status IN ('uploaded','purged') "
+                "AND EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = m.id "
+                "   AND h.status = 'uploaded' AND h.remote_id != '') "
+                "ORDER BY m.id DESC LIMIT ?",
+                (cursor, limit * 3),
+            )
+            if not rows:
+                cursor = 10**9
+                continue
+            clients = hosts.clients(self.settings)
+            for row in rows:
+                media_id = int(row["id"])
+                cursor = media_id
+                if made >= limit:
+                    break
+                if thumbs.poster_path(self.home, media_id).exists():
+                    continue
+                for url in hosts.mirror_sources(self.db, self.settings, row, clients):
+                    if thumbs.generate(
+                        self.home, media_id, url, duration=float(row.get("duration") or 0)
+                    ):
+                        made += 1
+                        break
+            break
+        self.settings.set_many({"poster_cursor": cursor})
+        if made:
+            self.db.event("thumb", f"Grabbed {made} poster(s) from the mirrors", meta={"made": made})
+        return made
 
     def prune_jobs(self) -> int:
         """Drop old finished jobs so failures cannot pile up in the queue view."""
@@ -728,6 +774,14 @@ class Maintenance:
         queued = hosts.queue_repairs(self.db, self.settings)
         if any(queued.values()):
             self.db.event("host", f"Repair queued: {queued}", meta=queued)
+        if time.time() - self._last_writeoff > 3600:
+            self._last_writeoff = time.time()
+            skipped = hosts.note_unfetchable(self.db, self.settings)
+            if skipped:
+                self.db.event(
+                    "host", f"Wrote off {skipped} mirror(s) with no fetchable source",
+                    level="info", meta={"skipped": skipped},
+                )
         return queued
 
     # ------------------------------------------------------------------ sync

@@ -110,6 +110,18 @@ async function tursoQuery(env, sql, args = []) {
 __name(tursoQuery, "tursoQuery");
 var TURSO_FIELDS = "id,title,tags,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at";
 var TURSO_MEDIA_FILTER = "(remote_code IS NOT NULL AND remote_code != '' OR streamtape_id IS NOT NULL AND streamtape_id != '' OR upvid_id IS NOT NULL AND upvid_id != '' OR vidmoly_id IS NOT NULL AND vidmoly_id != '' OR byse_id IS NOT NULL AND byse_id != '' OR byse_backup_id IS NOT NULL AND byse_backup_id != '')";
+// A ranked feed instead of "newest first": the home page drew its hero from
+// the eight latest rows, and most of those carry no picture yet, so the slider
+// showed two slides. Thumbs, mirrors, views and freshness are scored, and a
+// daily seed keeps the order from freezing on the same rows for weeks.
+var TURSO_RANK = [
+  "((thumb_url IS NOT NULL AND thumb_url != '') * 0.30)",
+  "((byse_id IS NOT NULL AND byse_id != '') * 0.10)",
+  "((streamtape_id IS NOT NULL AND streamtape_id != '') * 0.10)",
+  "(MIN(1.0, COALESCE(remote_views, 0) / 5000.0) * 0.15)",
+  "(MAX(0.0, 1.0 - (julianday('now') - julianday(created_at)) / 45.0) * 0.25)",
+  "((((id * 2654435761) + (CAST(strftime('%j', 'now') AS INTEGER) * 7919)) % 1000) / 1000.0 * 0.10)"
+].join(" + ");
 function likeTerm(value) {
   return `%${String(value || "").replace(/[%_]/g, " ").trim()}%`;
 }
@@ -142,7 +154,11 @@ async function tursoCatalog(env, url) {
     args.push(likeTerm(tag));
   }
   const clause = where.join(" AND ");
-  const order = sort === "old" ? "id ASC" : sort === "best" ? "remote_views DESC, id DESC" : "id DESC";
+  const order =
+    sort === "old" ? "id ASC"
+    : sort === "best" ? "remote_views DESC, id DESC"
+    : sort === "top" ? `${TURSO_RANK} DESC, id DESC`
+    : "id DESC";
   const offset = (page - 1) * limit;
   const rows = await tursoQuery(
     env,
@@ -287,7 +303,9 @@ function publicItem(row) {
     duration: row.duration == null ? null : Number(row.duration),
     views: Number(row.remote_views || 0),
     created_at: row.created_at,
-    thumb: row.thumb_url || row.upvid_thumb ? `/api/public/thumb/${id}` : "",
+    // The route falls back to a placeholder of its own, and a 404 costs one
+    // cached request, so every catalogue row may point at it.
+    thumb: `/api/public/thumb/${id}`,
     thumb_splash: Boolean(row.thumb_splash) || String(row.thumb_url || "").includes("/splash/"),
     hd1_embed: code ? `/api/public/embed/${id}/1` : "",
     hd1_open: code ? `/api/public/embed/${id}/1` : "",
@@ -347,7 +365,9 @@ async function catalog(env, url) {
     params.delete("or");
     params.set("and", `(${parts.join(",")})`);
   }
-  if (sort === "best") params.set("order", "remote_views.desc.nullslast,id.desc");
+  // Supabase cannot weight a score cheaply, so the queue's ranking falls back
+  // to the popularity order; the Turso read is the one the site normally gets.
+  if (sort === "best" || sort === "top") params.set("order", "remote_views.desc.nullslast,id.desc");
   else if (sort === "old") params.set("order", "id.asc");
   else if (sort === "shuffle") params.set("order", "id.desc");
   else params.set("order", "id.desc");
@@ -734,7 +754,23 @@ var index_default = {
         if (hit) return hit;
         const row = await rowById(env, thumb[1]);
         let resp = null;
-        const thumbUrl = row?.thumb_url || row?.upvid_thumb || "";
+        // The origin knows about posters cut from the video itself, and those are
+        // card-sized; the source image is often black, or the full-size capture.
+        // Ask it first and keep the source URL as the fallback for the times the
+        // sandbox is asleep.
+        const origin = String((await originBase(env)) || "").replace(/\/$/, "");
+        if (origin && origin !== "https://origin.invalid") {
+          try {
+            const candidate = await fetch(`${origin}/api/public/thumb/${thumb[1]}`, {
+              headers: { accept: "image/*" },
+              signal: AbortSignal.timeout(2500)
+            });
+            const type = candidate.headers.get("content-type") || "";
+            if (candidate.ok && type.startsWith("image/") && !type.includes("svg")) resp = candidate;
+          } catch {
+          }
+        }
+        const thumbUrl = resp ? "" : row?.thumb_url || row?.upvid_thumb || "";
         if (thumbUrl) {
           for (const referer of [row.page_url, "https://doodstream.com/", ""]) {
             try {
@@ -751,7 +787,7 @@ var index_default = {
         }
         if (!resp) {
           resp = new Response('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1d2740"/><stop offset="1" stop-color="#101728"/></linearGradient></defs><rect width="100%" height="100%" fill="url(#g)"/><circle cx="320" cy="180" r="34" fill="none" stroke="#3b4666" stroke-width="4"/><path d="M310 163 L341 180 L310 197 Z" fill="#59648a"/></svg>', {
-            headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=600" }
+            headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=60" }
           });
         } else {
           const out = new Headers(resp.headers);

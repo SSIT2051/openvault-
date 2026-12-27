@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import hosts, links
+from . import hosts, links, thumbs
 from . import page as html_page
 from .config import Settings
 from .crawler import Crawler, CrawlResult
@@ -43,6 +43,7 @@ class Pipeline:
         self.settings = settings
         self.storage = storage
         self.media_dir = Path(media_dir)
+        self.home = self.media_dir.parent
         self.stop_event = stop_event or threading.Event()
         self.downloader = Downloader(db, settings, self.media_dir)
         self.crawler = Crawler(db, settings, stop_event=self.stop_event)
@@ -378,6 +379,15 @@ class Pipeline:
                 f"#{media_id} downloaded {human(result.size)} via {result.method}",
                 meta={"media_id": media_id, "size": result.size, "method": result.method},
             )
+            # The source's own og:image is black often enough that the face of
+            # the catalogue has to come from the file itself.
+            if not thumbs.poster_path(self.home, media_id).exists():
+                try:
+                    thumbs.generate(
+                        self.home, media_id, result.path, duration=float(result.duration or 0)
+                    )
+                except Exception as exc:  # a poster is never worth failing a download
+                    self.db.event("thumb", f"#{media_id} poster failed: {exc}", level="debug")
             self.queue_uploads(media_id, only=[payload["host"]] if payload.get("host") else None)
             self.db.job_done(job_id)
             self._maybe_purge(media_id)

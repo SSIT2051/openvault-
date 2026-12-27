@@ -140,6 +140,17 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# A ranked feed for the home page: the newest eight rows carry no picture often
+# enough that the hero drew two slides. Every row here already has a mirror, so
+# the score is picture, views, freshness, plus a daily seed for variety.
+_RANK_EXPR = (
+    "((CASE WHEN m.thumb_url IS NOT NULL AND m.thumb_url != '' THEN 1 ELSE 0 END) * 0.35)"
+    " + (MIN(1.0, COALESCE(m.views, 0) * 1.0 / 5000.0) * 0.20)"
+    " + (MAX(0.0, 1.0 - (julianday('now') - julianday(m.created_at)) / 45.0) * 0.30)"
+    " + ((((m.id * 2654435761) + (CAST(strftime('%j', 'now') AS INTEGER) * 7919)) % 1000) / 1000.0 * 0.15)"
+)
+
+
 class Db:
     """Thread-local SQLite access. One connection per thread, WAL enabled."""
 
@@ -600,19 +611,48 @@ class Db:
             (host, int(limit), int(offset)),
         )
 
-    def missing_host_media(self, host: str, limit: int) -> list[dict[str, Any]]:
+    def missing_host_media(
+        self, host: str, limit: int, *, fetchable: bool = True
+    ) -> list[dict[str, Any]]:
         """Live media that has no working mirror row for ``host``.
 
         ``purged`` counts: the local file is gone, but the row still plays and a
         hoster that pulls from a URL can be given a copy without any disk.
+
+        ``fetchable`` keeps out the rows that can only be fetched from
+        Doodstream: its download page is a captcha wall, so queuing those as
+        repair downloads only fills the queue with jobs that cannot succeed.
         """
+        if fetchable:
+            return self.query(
+                "SELECT m.* FROM media m "
+                "WHERE m.status IN ('uploaded', 'downloaded', 'purged') "
+                "AND NOT EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = m.id "
+                "   AND h.host = ? AND h.status IN ('uploaded', 'failed', 'skipped')) "
+                "AND (m.local_path != '' OR EXISTS ("
+                "  SELECT 1 FROM media_hosts s WHERE s.media_id = m.id "
+                "  AND s.host != 'doodstream' AND s.status = 'uploaded' AND s.remote_id != '')) "
+                "ORDER BY m.size ASC LIMIT ?",
+                (host, int(limit)),
+            )
         return self.query(
             "SELECT m.* FROM media m "
             "WHERE m.status IN ('uploaded', 'downloaded', 'purged') "
             "AND NOT EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = m.id "
-            "   AND h.host = ? AND h.status IN ('uploaded', 'failed')) "
+            "   AND h.host = ? AND h.status IN ('uploaded', 'failed', 'skipped')) "
             "ORDER BY m.size ASC LIMIT ?",
             (host, int(limit)),
+        )
+
+    def has_fetchable_source(self, media_id: int) -> bool:
+        """Is there a mirror link that can be read without Doodstream's captcha?"""
+        return bool(
+            self.scalar(
+                "SELECT COUNT(*) FROM media_hosts WHERE media_id = ? AND host != 'doodstream' "
+                "AND status = 'uploaded' AND remote_id != ''",
+                (int(media_id),),
+                default=0,
+            )
         )
 
     def uploaded_missing_host_count(self, host: str) -> int:
@@ -1097,6 +1137,7 @@ class Db:
             "latest": "m.created_at DESC, m.id DESC",
             "old": "m.created_at ASC, m.id ASC",
             "best": "m.views DESC, m.remote_views DESC, m.id DESC",
+            "top": f"{_RANK_EXPR} DESC, m.id DESC",
         }.get(sort, "m.created_at DESC, m.id DESC")
         total = int(self.scalar(f"SELECT COUNT(*) FROM media m WHERE {clause}", args, default=0))
         limit = max(1, min(100, int(limit)))

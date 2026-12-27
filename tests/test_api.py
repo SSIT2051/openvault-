@@ -233,6 +233,23 @@ def test_pipeline_actions(admin, state):
         assert response.status_code in {200, 409}
 
 
+def test_the_ranked_feed_puts_pictures_first(anon, state, mock):
+    """The home page draws its hero from this feed, so a row without a picture
+    must not outrank one with a picture and a mirror on two hosters."""
+    plain = state.db.add_media("https://site/v/plain")
+    state.db.set_host(plain, "doodstream", remote_id="d1", url="https://dood.example/e/d1")
+    state.db.set_status(plain, "uploaded")
+    pictured = state.db.add_media("https://site/v/pictured")
+    state.db.set_host(pictured, "streamtape", remote_id="s1", url="https://s.example/e/s1")
+    state.db.set_host(pictured, "byse", remote_id="b1", url="https://b.example/e/b1")
+    state.db.update_media(pictured, thumb_url="https://img.example/1.jpg")
+    state.db.set_status(pictured, "uploaded")
+
+    body = anon.get("/api/public/catalog", params={"sort": "top", "limit": 2}).json()
+    assert body["sort"] == "top"
+    assert [item["id"] for item in body["items"]][0] == pictured
+
+
 def test_cloud_endpoints_require_config(admin, state):
     assert admin.get("/api/cloud/status").json()["turso"]["ok"] is False
     assert admin.post("/api/cloud/sync").status_code == 400

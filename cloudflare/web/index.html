@@ -23,7 +23,7 @@
   {"@context":"https://schema.org","@type":"WebSite","name":"OnionVault","url":"https://onionvault-web.pages.dev/","potentialAction":{"@type":"SearchAction","target":"https://onionvault-web.pages.dev/?q={search_term_string}","query-input":"required name=search_term_string"}}
   </script>
   <link rel="preconnect" href="https://onionvault-api.pns2051gaimer.workers.dev" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=8">
+  <link rel="stylesheet" href="/style.css?v=10">
 </head>
 <body>
   <div class="top-bar">
@@ -73,7 +73,7 @@
     </nav>
   </header>
 
-  <section class="featured" id="featured" aria-label="Featured videos" hidden>
+  <section class="featured is-loading" id="featured" aria-label="Featured videos">
     <div class="row featured-inner">
       <div class="slider" id="slider"></div>
       <div class="slider-nav">
@@ -93,7 +93,32 @@
           <button class="btn" type="button" id="clear-filters" hidden>Clear filters</button>
         </div>
         <p class="section-sub" id="result-label">Loading videos…</p>
-        <div class="grid" id="grid" aria-live="polite"></div>
+        <div class="grid" id="grid" aria-live="polite">
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        <article class="card card-skeleton"><div class="thumb"></div><div class="bar"></div><div class="bar"></div></article>
+        </div>
         <div class="empty" id="empty" hidden>
           <h2>No videos found</h2>
           <p>Try a different word or clear the filters.</p>
@@ -104,7 +129,7 @@
         </div>
       </section>
 
-      <section class="section" id="popular-section" hidden>
+      <section class="section is-loading" id="popular-section">
         <div class="section-head">
           <h2>Most popular</h2>
           <button class="btn" type="button" data-more="best">More videos</button>
@@ -114,13 +139,13 @@
     </main>
 
     <aside class="widget-area">
-      <section class="widget">
+      <section class="widget is-loading">
         <div class="widget-head">Most viewed</div>
         <div class="widget-body">
           <ul class="mini-list" id="mini-list"></ul>
         </div>
       </section>
-      <section class="widget">
+      <section class="widget is-loading">
         <div class="widget-head">Categories</div>
         <div class="widget-body">
           <ul class="cat-list" id="cat-list"></ul>
@@ -146,6 +171,7 @@
       </div>
       <div>
         <h3>Browse</h3>
+        <a href="/?sort=top">Trending now</a>
         <a href="/?sort=latest">Latest videos</a>
         <a href="/?sort=best">Most popular</a>
         <a href="/?sort=old">Oldest</a>
@@ -197,6 +223,10 @@
       <div class="player-meta">
         <div class="player-sources" id="player-sources" role="group" aria-label="Video mirror"></div>
         <div class="player-actions">
+          <label class="player-clean" title="Streams the file directly from this site instead of the hoster's player">
+            <input type="checkbox" id="player-clean" />
+            <span>No ads</span>
+          </label>
           <a class="btn ghost" id="player-open" target="_blank" rel="noopener noreferrer">Open mirror</a>
           <button class="btn ghost" type="button" id="player-copy">Copy link</button>
         </div>
@@ -206,7 +236,7 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=10" defer></script>
+  <script src="/app.js?v=17" defer></script>
   <script src="/analytics.js" defer></script>
 </body>
 </html>

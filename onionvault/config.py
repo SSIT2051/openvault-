@@ -129,6 +129,8 @@ DEFAULTS: dict[str, Any] = {
     "host_down_minutes": 60,
     "host_backfill_limit": 20,
     "host_repair_limit": 50,
+    "poster_backfill_per_pass": 2,
+    "mirror_backfill_limit": 4,
     "host_rate_limit_pause_minutes": 30,
     "auto_repair_minutes": 10,
     # housekeeping: fold rows that describe one file, retire copies the hoster lost
