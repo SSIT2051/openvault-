@@ -429,9 +429,20 @@ class HtmlListAdapter(Adapter):
                     if len(text) > len(titles[href]):
                         titles[href] = text
                 if not new_items and number > 1:
-                    # Past the end of the index: next crawl starts over at the top.
-                    next_cursor = start
+                    # An empty page is either the end of the index or a site that
+                    # answered with a challenge. One challenge must not rewind the
+                    # cursor, so it takes three empty pages in a row to wrap.
+                    empty_key = f"list_empty_{int(ctx.site.get('id') or 0)}"
+                    streak = int(ctx.settings.str(empty_key) or 0) + 1
+                    ctx.settings.set(empty_key, str(streak))
+                    if streak >= 3:
+                        next_cursor = start
+                        ctx.settings.set(empty_key, "0")
+                    else:
+                        next_cursor = number + 1 if number + 1 <= max_page else start
                     break
+                if new_items:
+                    ctx.settings.set(f"list_empty_{int(ctx.site.get('id') or 0)}", "0")
                 next_cursor = number + 1 if number + 1 <= max_page else start
                 if "{page}" not in listing:
                     break

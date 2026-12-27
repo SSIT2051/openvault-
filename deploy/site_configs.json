@@ -61,7 +61,8 @@
         "https://jav.guru/page/{page}/"
       ],
       "start_page": 2,
-      "browser": true
+      "browser": true,
+      "delay_seconds": 6
     },
     "depth": 1,
     "enabled": true,

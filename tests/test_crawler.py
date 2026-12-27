@@ -286,3 +286,33 @@ def test_html_list_walks_a_new_slice_of_the_index_each_time(state, mock):
     assert second.new_media == 4
     assert cursor == "3"
     assert state.db.media_by_page(f"{mock.url}/site/v/301") is not None
+
+
+def test_one_empty_page_does_not_rewind_the_index_cursor(state, mock):
+    """A challenged page must not send the crawler back to page one."""
+
+    def listing(request):
+        page = int(request["query"].get("page", "1"))
+        if page == 3:
+            return 200, "<html><body>Just a moment...</body></html>", {"Content-Type": "text/html"}
+        links = "".join(f'<a href="{mock.url}/site/v/{page}0{i}">Video {page}{i}</a>' for i in (1, 2))
+        return 200, f"<html><body>{links}</body></html>", {"Content-Type": "text/html"}
+
+    state.settings.set("crawl_delay_seconds", 0)
+    mock.route("GET", "/list", listing)
+    site = state.db.site(
+        state.db.add_site(
+            f"{mock.url}/site/",
+            adapter="html-list",
+            config={"list_url": f"{mock.url}/list?page={{page}}", "item_re": "/site/v/\\d+$", "pages": 1},
+            depth=0,
+        )
+    )
+    crawler = Crawler(state.db, state.settings)
+    crawler.crawl_site(site, max_pages=1)
+    assert state.settings.str(f"list_cursor_{site['id']}") == "2"
+    crawler.crawl_site(site, max_pages=1)
+    crawler.crawl_site(site, max_pages=1)
+    # Page 3 answered with a challenge, so that run found nothing but still moved
+    # forward instead of reading page one again.
+    assert state.settings.str(f"list_cursor_{site['id']}") == "4"

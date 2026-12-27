@@ -47,7 +47,9 @@ class Crawler:
         http = session(self.settings)
         result = CrawlResult(site_id=int(site["id"]))
         ctx = sites.SiteContext(settings=self.settings, http=http, site=site)
-        delay = self.settings.float("crawl_delay_seconds")
+        # A site that answers with a challenge the moment it is hurried needs a
+        # slower pace than the rest, so the delay can be set per site.
+        delay = float(_cfg(ctx, "delay_seconds") or self.settings.float("crawl_delay_seconds"))
 
         limit_pages = max_pages if max_pages is not None else int(site.get("max_pages") or 0)
         limit_depth = depth if depth is not None else int(site.get("depth") if site.get("depth") is not None else -1)

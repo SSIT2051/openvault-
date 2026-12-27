@@ -38,6 +38,23 @@ def profile_dir() -> str:
     return os.path.abspath(os.path.join(home, "browser-profile"))
 
 
+CHALLENGE_MARKERS = (
+    "just a moment",
+    "challenges.cloudflare.com",
+    "checking your browser",
+    "attention required",
+    "cf-browser-verification",
+)
+
+
+def _challenged(dom: str) -> bool:
+    """Whether the page is an anti-bot interstitial rather than the site."""
+    if len(dom) < 3000:
+        return True
+    lowered = dom[:4000].lower()
+    return any(marker in lowered for marker in CHALLENGE_MARKERS)
+
+
 def render_dom(url: str, *, wait_ms: int = 12000, timeout: int = 90) -> str:
     """Render a page in a real Chromium that keeps its cookies between runs.
 
@@ -48,11 +65,11 @@ def render_dom(url: str, *, wait_ms: int = 12000, timeout: int = 90) -> str:
     """
     exe = binary()
     if not exe:
-        return ""
+        return None
     try:
         from playwright.sync_api import sync_playwright
     except Exception:
-        return ""
+        return None
     try:
         directory = profile_dir()
         os.makedirs(directory, exist_ok=True)
@@ -66,19 +83,28 @@ def render_dom(url: str, *, wait_ms: int = 12000, timeout: int = 90) -> str:
             )
             try:
                 page = context.pages[0] if context.pages else context.new_page()
-                page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
-                page.wait_for_timeout(min(wait_ms, 20000))
-                return page.content()
+                for attempt in range(3):
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
+                    page.wait_for_timeout(min(wait_ms, 20000))
+                    body = page.content()
+                    if not _challenged(body):
+                        return body
+                    # A managed check clears itself once the browser has run for
+                    # a few seconds; a reload too early is challenged again.
+                    page.wait_for_timeout(6000 * (attempt + 1))
+                return ""
             finally:
                 context.close()
     except Exception:
-        return ""
+        return None
 
 
 def dump_dom(url: str, *, wait_ms: int = 12000, timeout: int = 60) -> str:
     """Render a page and return the settled DOM (empty string when unavailable)."""
     rendered = render_dom(url, wait_ms=wait_ms, timeout=max(60, timeout))
-    if rendered:
+    if rendered is not None:
+        # A challenge that survived the retries is the answer: the subprocess
+        # fallback would only fetch the same interstitial without cookies.
         return rendered
     exe = binary()
     if not exe:
