@@ -17,3 +17,9 @@ TURSO_URL = "https://onionvault-ssit.aws-us-east-1.turso.io"
 [[kv_namespaces]]
 binding = "ONIONVAULT_ORIGIN"
 id = "d3efa51833c24924be65dea1a84e4dbb"
+
+# The keepalive: one probe a minute to the origin's /api/health with
+# x-onionvault-live, which is what keeps the box counted as active and lets the
+# dashboard prove the edge can still reach it.
+[triggers]
+crons = ["* * * * *"]

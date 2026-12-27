@@ -40,6 +40,10 @@ server_pid() {
 
 start() {
   mkdir -p "$OV_HOME"
+  if ! running && port_open; then
+    echo "port $OV_PORT is held by another process; stop it first" >&2
+    return 1
+  fi
   if running; then
     echo "already running (pid $(server_pid))"
     server_pid >"$PIDFILE"
@@ -85,7 +89,36 @@ start_watchdog() {
   watchdog_running && echo "watchdog up (pid $(cat "$WATCHDOG_PID"))"
 }
 
+stop_watchdog() {
+  # The loop starts whatever is down, so a deliberate stop has to go first or
+  # the next check brings the control plane straight back up.
+  local pid
+  pid="$(_pid_of_file "$WATCHDOG_PID")"
+  if [[ -n "$pid" ]]; then
+    kill "$pid" 2>/dev/null
+    for _ in $(seq 1 10); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.3
+    done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    echo "watchdog stopped (pid $pid)"
+  fi
+  rm -f "$WATCHDOG_PID"
+}
+
+_pid_of_file() {
+  local file="$1" pid
+  [[ -f "$file" ]] || return 0
+  pid="$(cat "$file" 2>/dev/null || true)"
+  [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && printf '%s' "$pid"
+}
+
+port_open() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$OV_PORT") 2>/dev/null
+}
+
 stop() {
+  stop_watchdog
   if ! running; then
     echo "not running"
     rm -f "$PIDFILE"
@@ -94,12 +127,23 @@ stop() {
   local pid
   pid="$(server_pid)"
   [[ -n "$pid" ]] || pid="$(cat "$PIDFILE" 2>/dev/null || echo "")"
-  kill "$pid" 2>/dev/null
+  # setsid made the server a process-group leader, so the group kill also takes
+  # the ffmpeg and yt-dlp children a hard stop would otherwise leave behind.
+  kill -TERM -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null
   for _ in $(seq 1 40); do
     kill -0 "$pid" 2>/dev/null || break
     sleep 0.5
   done
-  kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL -"$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null
+    sleep 1
+  fi
+  # A restart that starts before the old socket is closed fails with
+  # "address already in use" and looks like a code bug.
+  for _ in $(seq 1 20); do
+    port_open || break
+    sleep 0.5
+  done
   rm -f "$PIDFILE"
   echo "stopped pid $pid"
 }

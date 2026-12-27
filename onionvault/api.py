@@ -868,6 +868,23 @@ def create_app(state: AppState | None = None) -> FastAPI:
         state.db.event("nodes", f"forgot node {name}", meta={"name": name})
         return {"ok": True, "removed": name}
 
+    @app.get("/api/doctor")
+    def doctor_report():
+        """The last box check, so the dashboard can show it without running one."""
+        path = Path(state.home) / "doctor.json"
+        try:
+            report = json.loads(path.read_text())
+        except (OSError, ValueError):
+            raise HTTPException(status_code=404, detail="no health check recorded yet")
+        try:
+            report["log"] = [
+                line
+                for line in (Path(state.home) / "doctor.log").read_text().splitlines()[-5:]
+            ]
+        except OSError:
+            report["log"] = []
+        return report
+
     @app.get("/api/vps/status")
     def vps_status():
         """Probe the VPS console and the worker nodes instead of trusting a link."""

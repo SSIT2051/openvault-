@@ -63,6 +63,11 @@ if ! vnc_open; then
   "$HERE/console.sh" start >>"$LOG" 2>&1
 fi
 
+# Deeper than "is it up": the database file, the disk, the queue and the nodes.
+# It repairs only what is safe to repeat, and writes its own timeline.
+"$ROOT/.venv/bin/python" -m onionvault.doctor --quiet >>"$LOG" 2>&1 || \
+  say "doctor reported a fault (see $OV_HOME/doctor.log)"
+
 # The log is only interesting when something happened; keep it small.
 if [[ -f "$LOG" ]] && [[ $(wc -l <"$LOG") -gt 2000 ]]; then
   tail -500 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"

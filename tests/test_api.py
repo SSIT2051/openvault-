@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -549,3 +552,26 @@ def test_a_thumb_is_only_served_for_a_published_row(state, anon):
 
     assert answer.status_code == 200
     assert "immutable" in answer.headers["cache-control"]
+
+
+def test_the_doctor_report_is_private_and_reads_the_last_check(admin, state):
+    assert admin.get("/api/doctor").status_code == 404  # nothing recorded yet
+
+    Path(state.home, "doctor.json").write_text(
+        json.dumps({
+            "at": "2026-12-27T12:00:00Z",
+            "level": "warn",
+            "findings": [{"level": "warn", "code": "disk", "message": "2 GB free"}],
+            "actions": ["trimmed server.log"],
+        })
+    )
+    Path(state.home, "doctor.log").write_text("2026-12-27T12:00:00Z WARN 2 GB free\n")
+
+    report = admin.get("/api/doctor")
+    assert report.status_code == 200
+    assert report.json()["level"] == "warn"
+    assert report.json()["log"] == ["2026-12-27T12:00:00Z WARN 2 GB free"]
+
+
+def test_the_doctor_report_is_not_public(anon):
+    assert anon.get("/api/doctor").status_code == 401
