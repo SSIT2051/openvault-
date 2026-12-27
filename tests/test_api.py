@@ -436,3 +436,48 @@ def test_node_connection_reset_does_not_spend_an_attempt(anon, state):
     row = state.db.job(int(job["id"]))
     assert row["status"] == "queued"
     assert row["attempts"] == 0
+
+
+def test_the_player_streams_the_file_without_loading_the_hoster_page(state, anon, mock):
+    state.settings.set_many(hoster_settings(mock))
+    media_id = state.db.add_media(f"{mock.url}/site/v/7", title="Proxied Clip")
+    state.db.update_media(media_id, size=len(MP4_BYTES), duration=42)
+    state.db.set_host(
+        media_id,
+        "streamtape",
+        remote_id="stproxied",
+        url=f"{mock.url}/streamtape/e/stproxied",
+        embed=f"{mock.url}/streamtape/e/stproxied",
+    )
+    state.db.set_status(media_id, "uploaded")
+
+    answer = anon.get(f"/api/public/play/{media_id}/2")
+
+    assert answer.status_code == 200
+    assert answer.headers["content-type"].startswith("video/mp4")
+    assert answer.content[:8] == MP4_BYTES[:8]
+    # the bytes came straight from the file, never from a player page
+    assert not [entry for entry in mock.log if "/e/stproxied" in entry["path"]]
+
+
+def test_a_copy_without_a_direct_link_answers_409(state, anon):
+    media_id = state.db.add_media("https://site/v/8", title="Embed Only")
+    state.db.set_host(
+        media_id, "byse", remote_id="byseembed", url="https://byse.example/d/x", embed="https://byse.example/e/x"
+    )
+    state.db.set_status(media_id, "uploaded")
+    assert anon.get(f"/api/public/play/{media_id}/3").status_code == 409
+
+
+def test_the_public_status_hides_queue_failures(state, anon):
+    media_id = state.db.add_media("https://site/v/9", title="Broken Clip")
+    job_id = state.db.enqueue("upload", media_id, {})
+    state.db.job_fail(job_id, "hoster said no", retry=False)
+
+    body = anon.get("/api/public/status").json()
+
+    assert "failed" not in str(body)
+    assert "storage" not in body["pipeline"]
+    assert "used_bytes" not in str(body)
+    assert "total" in body["media"]
+    assert set(body["queues"]) == {"download", "upload", "crawl"}

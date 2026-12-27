@@ -229,3 +229,59 @@ def test_a_deferred_download_does_not_hold_the_whole_queue(wired):
     defer_everything()
     assert wired.maintenance.refill_downloads() == 0
     assert wired.db.job_counts()["download"]["queued"] == 8
+
+
+def test_same_file_under_two_rows_folds_and_deletes_the_extra_copies(wired, mock):
+    keep = wired.db.add_media("https://site/v/10", title="Same Clip")
+    drop = wired.db.add_media("https://mirror/v/99", title="Same Clip")
+    wired.db.execute("UPDATE media SET size = 4096, status = 'purged' WHERE id IN (?, ?)", (keep, drop))
+    for media_id in (keep, drop):
+        wired.db.execute(
+            "INSERT INTO media_hosts (media_id, host, remote_id, url, status, updated_at) "
+            "VALUES (?, 'streamtape', ?, ?, 'uploaded', '2026-01-01T00:00:00+00:00')",
+            (media_id, f"st{media_id}", "https://streamtape.example/e/x"),
+        )
+
+    folded = wired.maintenance.dedupe_library()
+
+    assert folded == 1
+    assert wired.db.media(drop)["status"] == "duplicate"
+    assert wired.db.hosts_for(drop) == {}
+    assert "st" in (wired.db.hosts_for(keep)["streamtape"]["remote_id"])
+    # the hoster was asked to remove the copy that belonged only to the folded row
+    deletes = [entry for entry in mock.log if entry["path"].endswith("/st/file/delete")]
+    assert deletes
+
+
+def test_a_copy_the_hoster_lost_is_dropped_and_rebuilt(wired):
+    media_id = wired.db.add_media("https://site/v/11", title="Gone Clip")
+    wired.db.execute("UPDATE media SET size = 4096 WHERE id = ?", (media_id,))
+    wired.db.execute(
+        "INSERT INTO media_hosts (media_id, host, remote_id, url, status, updated_at) "
+        "VALUES (?, 'byse', 'bysegone', 'https://byse.example/d/bysegone', 'uploaded', '2026-01-01T00:00:00+00:00')",
+        (media_id,),
+    )
+    wired.settings.set("mirror_audit_per_pass", 4)
+    dead = wired.settings.str("byse_api")
+    original = dead
+
+    import onionvault.hosts as hosts_mod
+
+    real_clients = hosts_mod.clients
+
+    def stub_clients(settings):
+        clients = real_clients(settings)
+        clients["byse"].copy_alive = lambda remote_id: False  # type: ignore[assignment]
+        return clients
+
+    hosts_mod.clients = stub_clients
+    try:
+        broken = wired.maintenance.audit_mirrors()
+    finally:
+        hosts_mod.clients = real_clients
+
+    assert broken == 1
+    assert "byse" not in wired.db.hosts_for(media_id)
+    queued = wired.db.query("SELECT * FROM jobs WHERE kind = 'upload' AND media_id = ?", (media_id,))
+    assert queued, "the lost mirror is queued for a rebuild"
+    assert original == wired.settings.str("byse_api")

@@ -81,8 +81,8 @@
   function mirrors(item) {
     const out = [];
     if (item.hd1_embed) out.push({ key: 'hd1', label: 'HD 1', host: 'Doodstream', kind: 'embed', embed: url(item.hd1_embed), open: url(item.hd1_open) });
-    if (item.hd2_embed) out.push({ key: 'hd2', label: 'HD 2', host: 'Streamtape', kind: 'embed', embed: url(item.hd2_embed), open: url(item.hd2_open), stream: url(item.hd2_stream), type: item.hd2_type });
-    if (item.hd3_embed) out.push({ key: 'hd3', label: 'HD 3', host: 'Byse', kind: 'embed', embed: url(item.hd3_embed), open: url(item.hd3_open) });
+    if (item.hd2_embed) out.push({ key: 'hd2', label: 'HD 2', host: 'Streamtape', kind: 'embed', embed: url(item.hd2_embed), open: url(item.hd2_open), stream: url(item.hd2_stream), play: url(item.hd2_play), type: item.hd2_type });
+    if (item.hd3_embed) out.push({ key: 'hd3', label: 'HD 3', host: 'Byse', kind: 'embed', embed: url(item.hd3_embed), open: url(item.hd3_open), play: url(item.hd3_play) });
     return out;
   }
 
@@ -499,6 +499,25 @@
     el('player-sources').querySelectorAll('.source-btn').forEach((button) => {
       button.classList.toggle('is-active', button.dataset.key === source.key);
     });
+    // A proxied copy plays in a plain video element: the hoster's page, and the
+    // pop-ups and redirects that come with it, never loads.
+    if (source.play) {
+      const video = el('player-video');
+      video.src = source.play;
+      video.play().catch(() => {});
+      video.addEventListener(
+        'error',
+        () => {
+          if (activeSource !== source || !source.embed) return;
+          const frame = el('player-frame');
+          frame.src = source.embed;
+          frame.hidden = false;
+          video.hidden = true;
+        },
+        { once: true }
+      );
+      return;
+    }
     if (source.stream && source.type === 'hls') {
       try {
         const Hls = await loadHls();

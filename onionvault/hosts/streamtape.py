@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 import time
+
+import requests
 from pathlib import Path
 from typing import Any, Callable
 
@@ -154,6 +156,20 @@ class StreamtapeClient(HostClient):
             return None
         payload = link.get("result") or {}
         return payload.get("url") if isinstance(payload, dict) else None
+
+    def copy_alive(self, remote_id: str) -> bool | None:
+        if not remote_id or not self.configured():
+            return None
+        try:
+            page = self.http.get(f"{self.domain()}/v/{remote_id}", timeout=self.timeout)
+        except requests.RequestException:
+            return None
+        if page.status_code in (404, 410):
+            return False
+        if page.status_code >= 400:
+            return None
+        link = self.download_url(remote_id)
+        return self._link_alive(link) if link else None
 
     def probe(self) -> dict[str, Any]:
         if not self.configured():

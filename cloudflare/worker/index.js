@@ -202,10 +202,8 @@ async function tursoPublicStatus(env) {
     tursoQuery(env, `SELECT COUNT(*) AS n FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER}`)
   ]);
   const media = Object.fromEntries(statusRows.map((r) => [r.status, Number(r.n || 0)]));
-  for (const key of ["uploaded", "downloaded", "purged", "failed", "pending"]) media[key] ??= 0;
   const remote = remoteRows[0] || {};
   const total = Number(totalRows[0]?.n || 0);
-  const done = (media.downloaded || 0) + (media.uploaded || 0) + (media.purged || 0);
   return json({
     source: "turso",
     updated_at: (/* @__PURE__ */ new Date()).toISOString(),
@@ -220,7 +218,7 @@ async function tursoPublicStatus(env) {
       workers: {},
       mode: "catalogue"
     },
-    media: { ...media, total },
+    media: { total },
     remote: {
       total,
       hd1: Number(remote.hd1 || 0),
@@ -232,10 +230,9 @@ async function tursoPublicStatus(env) {
     },
     views: { zero: 0, views: 0 },
     queues: {
-      download: { queued: 0, pending: media.pending, running: media.downloading || 0, done, failed: media.failed },
-      upload: { queued: 0, running: media.uploading || 0, done: media.uploaded, failed: 0 },
-      crawl: { queued: 0, running: 0, done: 0, failed: 0 },
-      monitor: { queued: 0, running: 0, done: 0, failed: 0 }
+      download: { queued: 0 },
+      upload: { queued: 0 },
+      crawl: { queued: 0 }
     },
     nodes: [],
     sites: { total: 0, running: 0, paused: 0 },
@@ -296,10 +293,12 @@ function publicItem(row) {
     hd2_open: tape ? `/api/public/embed/${id}/2` : "",
     hd2_stream: tape && row.url ? `/api/public/stream/${id}` : "",
     hd2_type: tape && row.url ? streamType(row.url) : "",
+    hd2_play: tape ? `/api/public/play/${id}/2` : "",
     hd3_embed: by ? `/api/public/embed/${id}/3` : "",
     hd3_open: by ? `/api/public/embed/${id}/3` : "",
     hd3_stream: "",
     hd3_type: by ? "iframe" : "",
+    hd3_play: by ? `/api/public/play/${id}/3` : "",
     hd4_embed: "",
     hd4_open: "",
     hd5_embed: "",
@@ -309,6 +308,9 @@ function publicItem(row) {
     backup_stream: "",
     backup_type: ""
   };
+  // One link the player can hand to a plain video element: no hoster page, so
+  // no pop-ups, redirects or ad overlays.
+  item.play = item.hd2_play || item.hd3_play;
   return item;
 }
 __name(publicItem, "publicItem");
@@ -403,31 +405,24 @@ async function catalogMeta(env) {
 __name(catalogMeta, "catalogMeta");
 async function publicStatus(env) {
   if (tursoReady(env)) return tursoPublicStatus(env);
-  const statuses = ["uploaded", "downloaded", "purged", "failed", "pending"];
+  const statuses = ["uploaded", "downloaded", "purged"];
   const counts = await Promise.all(statuses.map(async (status) => {
     const p = new URLSearchParams({ select: "id", status: `eq.${status}`, limit: "1" });
     const { total: total2 } = await sbRows(env, p, { prefer: "count=exact" });
     return [status, total2 ?? 0];
   }));
   const media = Object.fromEntries(counts);
+  const played = Object.values(media).reduce((a, b) => a + b, 0);
   const remote = await Promise.all(["remote_code", "streamtape_id", "vidmoly_id", "upvid_id"].map(async (col) => {
     const p = new URLSearchParams({ select: "id", [col]: "not.is.null", limit: "1" });
     const { total: total2 } = await sbRows(env, p, { prefer: "count=exact" });
     return total2 ?? 0;
   }));
-  const total = Object.values(media).reduce((a, b) => a + b, 0);
-  const done = media.downloaded + media.uploaded + media.purged;
+  const total = played;
   const queues = {
-    download: {
-      queued: 0,
-      pending: media.pending,
-      running: media.downloading || 0,
-      done,
-      failed: media.failed
-    },
-    upload: { queued: 0, running: media.uploading || 0, done: media.uploaded, failed: 0 },
-    crawl: { queued: 0, running: 0, done: 0, failed: 0 },
-    monitor: { queued: 0, running: 0, done: 0, failed: 0 }
+    download: { queued: 0 },
+    upload: { queued: 0 },
+    crawl: { queued: 0 }
   };
   return json({
     source: "supabase",
@@ -443,9 +438,10 @@ async function publicStatus(env) {
       workers: {},
       mode: "catalogue"
     },
-    media: { ...media, total },
+    media: { total },
     remote: {
-      total: remote[0] + remote[1] + remote[2] + remote[3],
+      total,
+      versions: remote[0] + remote[1] + remote[2] + remote[3],
       hd1: remote[0],
       hd2: remote[1],
       hd3: remote[3],
@@ -498,6 +494,30 @@ async function liveStatus(env) {
   }
 }
 __name(liveStatus, "liveStatus");
+async function proxyStream(request, env, url) {
+  // Video is long-lived and range-addressed, so the origin call carries no
+  // overall deadline; the bytes are passed straight through to the viewer.
+  const primary = await originBase(env);
+  if (!primary || primary === "https://origin.invalid") {
+    return json({ ok: false, error: "control VPS origin is not configured" }, 503);
+  }
+  const headers = new Headers();
+  for (const name of ["range", "if-range", "accept"]) {
+    const value = request.headers.get(name);
+    if (value) headers.set(name, value);
+  }
+  headers.set("Host", new URL(primary).host);
+  const resp = await fetch(primary + url.pathname + url.search, {
+    method: request.method,
+    headers,
+    redirect: "manual"
+  });
+  const out = new Headers(resp.headers);
+  out.set("access-control-allow-origin", "*");
+  out.set("cross-origin-resource-policy", "cross-origin");
+  return new Response(resp.body, { status: resp.status, statusText: resp.statusText, headers: out });
+}
+__name(proxyStream, "proxyStream");
 async function proxyToOrigin(request, env, url) {
   const primary = await originBase(env);
   if (!primary || primary === "https://origin.invalid") {
@@ -733,6 +753,8 @@ var index_default = {
         if (ctx?.waitUntil) ctx.waitUntil(cache.put(key, resp.clone()));
         return resp;
       }
+      const play = url.pathname.match(/^\/api\/public\/play\/(\d+)(?:\/(\d+))?$/);
+      if (play) return proxyStream(request, env, url);
       if (url.pathname.startsWith("/api/public/")) return json({ ok: false, error: "not found" }, 404);
     } catch (error) {
     }

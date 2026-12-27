@@ -131,6 +131,11 @@ DEFAULTS: dict[str, Any] = {
     "host_repair_limit": 50,
     "host_rate_limit_pause_minutes": 30,
     "auto_repair_minutes": 10,
+    # housekeeping: fold rows that describe one file, retire copies the hoster lost
+    "duplicate_cleanup": True,
+    "duplicate_fold_limit": 10,
+    "mirror_audit_per_pass": 4,
+    "mirror_audit_cursor": 0,
     # cloud mirrors
     "supabase_url": "",
     "supabase_key": "",

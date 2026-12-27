@@ -90,14 +90,18 @@ class HostClient:
         target = result.url or result.page or result.embed
         if not target:
             return False
+        return self._link_alive(target, timeout=timeout)
+
+    def _link_alive(self, url: str, *, timeout: int = 30) -> bool | None:
+        """True when the file answers, False when the hoster says it is gone."""
         try:
-            probe = self.http.head(target, timeout=timeout, allow_redirects=True)
+            probe = self.http.head(url, timeout=timeout, allow_redirects=True)
             if probe.status_code in (200, 206):
                 return True
             if probe.status_code in (404, 410):
                 return False
             probe = self.http.get(
-                target, timeout=timeout, allow_redirects=True, stream=True,
+                url, timeout=timeout, allow_redirects=True, stream=True,
                 headers={"Range": "bytes=0-1023"},
             )
             try:
@@ -110,6 +114,10 @@ class HostClient:
                 probe.close()
         except requests.RequestException:
             return None
+
+    def copy_alive(self, remote_id: str) -> bool | None:
+        """Is a published copy still there? None when the check cannot tell."""
+        return None
 
     def upload(
         self,

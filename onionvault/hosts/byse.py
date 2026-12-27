@@ -366,6 +366,17 @@ class ByseClient(HostClient):
             return False
         return None
 
+    def copy_alive(self, remote_id: str) -> bool | None:
+        if not remote_id or not self.configured():
+            return None
+        try:
+            data = self._file(remote_id)
+        except HostError as exc:
+            return False if "not_found" in str(exc) or "404" in str(exc) else None
+        if not data:
+            return False
+        return str(data.get("status") or "") not in ("deleted", "failed", "removed")
+
     def stream_url(self, remote_id: str, *, viewer_ip: str = "127.0.0.1") -> str:
         """A signed playback link. Short-lived, so it never enters the catalogue."""
         if not remote_id:

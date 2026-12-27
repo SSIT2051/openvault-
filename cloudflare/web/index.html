@@ -189,7 +189,7 @@
       </div>
       <div class="player-stage" id="player-stage">
         <video id="player-video" class="player-video" playsinline preload="metadata" controls controlslist="nodownload" disablepictureinpicture></video>
-        <iframe id="player-frame" class="player-frame" title="Video player" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin" hidden></iframe>
+        <iframe id="player-frame" class="player-frame" title="Video player" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin allow-presentation" hidden></iframe>
         <div class="player-loading" id="player-loading" hidden><span></span></div>
         <div class="player-mode" id="player-mode">HD 1</div>
         <div class="player-error" id="player-error" hidden></div>
@@ -206,7 +206,7 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=8" defer></script>
+  <script src="/app.js?v=9" defer></script>
   <script src="/analytics.js" defer></script>
 </body>
 </html>

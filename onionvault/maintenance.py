@@ -144,6 +144,8 @@ class Maintenance:
         out["ghosts"] = self.reap_ghosts()
         out["invalid"] = self.drop_invalid_rows()
         out["deduped"] = self.dedupe()
+        out["folded"] = self.dedupe_library()
+        out["mirrors_checked"] = self.audit_mirrors()
         out["storage"] = self.storage_pressure()
         out["repair"] = self.repair(force=force)
         out["backup"] = self.backup()
@@ -488,6 +490,114 @@ class Maintenance:
         if folded:
             self.db.event("maintenance", f"Folded {folded} duplicate rows", meta={"folded": folded})
         return folded
+
+    def dedupe_library(self, limit: int = 0) -> int:
+        """Fold rows that are the same file under two ids, hoster copies included.
+
+        A re-crawl with a different page URL slips past the download-time twin
+        check, and then both rows get their own three copies on the hosters.
+        """
+        if not self.settings.bool("duplicate_cleanup"):
+            return 0
+        pairs = self.db.query(
+            "SELECT a.id AS keep_id, b.id AS drop_id "
+            "FROM media a JOIN media b ON b.title = a.title AND b.size = a.size "
+            "WHERE a.id < b.id AND a.size > 0 AND a.title != '' "
+            "AND a.status IN ('uploaded', 'purged') AND b.status IN ('uploaded', 'purged') "
+            "ORDER BY a.id LIMIT ?",
+            (int(limit or self.settings.int("duplicate_fold_limit")),),
+        )
+        folded = 0
+        for pair in pairs:
+            drop_id = int(pair["drop_id"])
+            self._drop_remote_copies(drop_id)
+            self.db.execute("DELETE FROM media_hosts WHERE media_id = ?", (drop_id,))
+            self.db.set_status(drop_id, "duplicate", f"same file as #{int(pair['keep_id'])}")
+            self.db.event(
+                "maintenance",
+                f"Folded #{drop_id} into #{int(pair['keep_id'])}: same file",
+                meta={"drop": drop_id, "keep": int(pair["keep_id"])},
+            )
+            folded += 1
+        return folded
+
+    def _drop_remote_copies(self, media_id: int) -> int:
+        """Delete a row's hoster copies, unless another row shares the file."""
+        removed = 0
+        clients = hosts.clients(self.settings)
+        for row in self.db.query(
+            "SELECT host, remote_id FROM media_hosts WHERE media_id = ? AND remote_id != ''",
+            (media_id,),
+        ):
+            host = str(row["host"])
+            remote_id = str(row["remote_id"])
+            shared = self.db.one(
+                "SELECT 1 AS hit FROM media_hosts WHERE host = ? AND remote_id = ? AND media_id != ?",
+                (host, remote_id, media_id),
+            )
+            client = clients.get(host)
+            if shared or client is None:
+                continue
+            try:
+                if client.delete(remote_id):
+                    removed += 1
+            except Exception as exc:
+                self.db.event("purge", f"{host}: delete {remote_id} failed ({str(exc)[:90]})", level="warn")
+        return removed
+
+    def audit_mirrors(self) -> int:
+        """Check a few published copies and retire the ones the hoster lost.
+
+        Only a handful per pass: every probe costs a request against a hoster
+        that rate-limits, and a copy that died stays dead until it is noticed.
+        """
+        budget = max(0, self.settings.int("mirror_audit_per_pass"))
+        if not budget:
+            return 0
+        cursor = self.settings.int("mirror_audit_cursor")
+        rows = self.db.query(
+            "SELECT media_id, host, remote_id FROM media_hosts "
+            "WHERE status = 'uploaded' AND remote_id != '' AND host IN ('streamtape', 'byse') "
+            "AND media_id > ? ORDER BY media_id LIMIT ?",
+            (cursor, budget),
+        )
+        if not rows:
+            rows = self.db.query(
+                "SELECT media_id, host, remote_id FROM media_hosts "
+                "WHERE status = 'uploaded' AND remote_id != '' AND host IN ('streamtape', 'byse') "
+                "ORDER BY media_id LIMIT ?",
+                (budget,),
+            )
+        if not rows:
+            return 0
+        self.settings.set("mirror_audit_cursor", str(int(rows[-1]["media_id"])))
+        clients = hosts.clients(self.settings)
+        broken = 0
+        for row in rows:
+            client = clients.get(str(row["host"]))
+            if client is None:
+                continue
+            try:
+                alive = client.copy_alive(str(row["remote_id"]))
+            except Exception:
+                alive = None
+            if alive is False:
+                broken += 1
+                self.db.execute(
+                    "DELETE FROM media_hosts WHERE media_id = ? AND host = ?",
+                    (int(row["media_id"]), str(row["host"])),
+                )
+                self.db.event(
+                    "host",
+                    f"#{int(row['media_id'])}: {row['host']} copy is gone, mirror dropped",
+                    level="warn",
+                    meta={"media_id": int(row["media_id"]), "host": str(row["host"])},
+                )
+                if self.pipeline is not None:
+                    self.db.enqueue(
+                        "upload", int(row["media_id"]), {"host": str(row["host"]), "reason": "repair"}
+                    )
+        return broken
 
     # --------------------------------------------------------------- storage
 
