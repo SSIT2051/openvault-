@@ -530,3 +530,22 @@ def test_the_number_of_proxied_streams_is_capped(state, anon, mock):
         for _ in held:
             api_mod._play_slots.release()
     assert anon.get(f"/api/public/play/{media_id}/2").status_code == 200
+
+
+def test_a_thumb_is_only_served_for_a_published_row(state, anon):
+    from pathlib import Path
+    pending = state.db.add_media("https://site/v/thumb-pending", title="Not Yet")
+    state.db.update_media(pending, thumb_url="https://cdn.example/t.jpg")
+
+    assert anon.get(f"/api/public/thumb/{pending}").status_code == 404
+
+    state.db.set_host(pending, "streamtape", remote_id="st-thumb")
+    state.db.set_status(pending, "uploaded")
+    cache = Path(state.home) / "thumbs" / f"{pending}.jpg"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_bytes(b"\xff\xd8\xff\xd9")
+
+    answer = anon.get(f"/api/public/thumb/{pending}")
+
+    assert answer.status_code == 200
+    assert "immutable" in answer.headers["cache-control"]

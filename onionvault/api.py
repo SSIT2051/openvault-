@@ -453,13 +453,16 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/public/thumb/{media_id}")
     def public_thumb(media_id: int):
-        row = state.db.media(media_id)
+        # Only a published row: a visitor walking the ids must not see what is
+        # still downloading, and each miss costs a request to the source site.
+        row = state.db.public_item(media_id)
         if not row or not row.get("thumb_url"):
             raise HTTPException(status_code=404, detail="no thumb")
         url = str(row["thumb_url"])
         cache = Path(state.home) / "thumbs" / f"{media_id}{Path(urlparse(url).path).suffix or '.jpg'}"
+        headers = {"Cache-Control": "public, max-age=604800, immutable"}
         if cache.exists():
-            return FileResponse(cache)
+            return FileResponse(cache, headers=headers)
         try:
             resp = requests.get(url, timeout=20, stream=True)
             if resp.status_code >= 400:
@@ -467,7 +470,9 @@ def create_app(state: AppState | None = None) -> FastAPI:
             cache.parent.mkdir(parents=True, exist_ok=True)
             with open(cache, "wb") as handle:
                 shutil.copyfileobj(resp.raw, handle)
-            return FileResponse(cache, media_type=resp.headers.get("content-type", "image/jpeg"))
+            return FileResponse(
+                cache, media_type=resp.headers.get("content-type", "image/jpeg"), headers=headers
+            )
         except requests.RequestException:
             raise HTTPException(status_code=502, detail="thumb fetch failed")
 
