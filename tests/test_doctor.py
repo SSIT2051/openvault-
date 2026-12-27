@@ -124,3 +124,39 @@ def test_minutes_since_reads_the_stamps_the_database_writes():
     assert doctor_mod._minutes_since("") is None
     assert doctor_mod._minutes_since("not a date") is None
     assert doctor_mod._minutes_since("2026-12-27T11:00:00+00:00") > 1
+
+
+def test_a_dead_watchdog_is_started_again(box, monkeypatch):
+    home, _db = box
+    monkeypatch.setattr(doctor_mod, "_probe", lambda port, timeout=6.0: (200, '{"ok":true}'))
+    (home / "server.pid").write_text(str(__import__("os").getpid()))
+    calls = []
+
+    class Done:
+        returncode = 0
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        (home / "watchdog.pid").write_text(str(__import__("os").getpid()))
+        return Done()
+
+    monkeypatch.setattr(doctor_mod.subprocess, "run", fake_run)
+
+    snapshot = doctor_mod.Doctor(home, port=1).run()
+
+    assert calls and calls[0][-1] == "start"
+    assert "restarted the watchdog" in snapshot["actions"]
+    levels = {finding["code"]: finding["level"] for finding in snapshot["findings"]}
+    assert levels["watchdog.pid"] == "ok"
+    assert snapshot["level"] == "ok"
+
+
+def test_a_dead_watchdog_is_left_alone_while_the_api_is_down(box, monkeypatch):
+    home, _db = box
+    monkeypatch.setattr(doctor_mod, "_probe", lambda port, timeout=6.0: (0, "refused"))
+    calls = []
+    monkeypatch.setattr(doctor_mod.subprocess, "run", lambda argv, **kw: calls.append(argv))
+
+    doctor_mod.Doctor(home, port=1).run()
+
+    assert calls == []

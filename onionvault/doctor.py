@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -77,11 +78,15 @@ class Doctor:
         self.db_path = self.home / "ov.db"
         self.findings: list[dict[str, Any]] = []
         self.actions: list[str] = []
+        self.api_up = False
 
     # ------------------------------------------------------------ findings
 
     def note(self, level: str, code: str, message: str, **extra: Any) -> None:
         self.findings.append({"level": level, "code": code, "message": message, **extra})
+
+    def _clear(self, code: str) -> None:
+        self.findings = [finding for finding in self.findings if finding["code"] != code]
 
     def worst(self) -> str:
         level = "ok"
@@ -94,6 +99,7 @@ class Doctor:
 
     def check_process(self) -> None:
         code, body = _probe(self.port)
+        self.api_up = code == 200
         if code != 200:
             self.note("bad", "health", f"API on port {self.port} answers {code or 'nothing'}", body=body[:200])
         else:
@@ -206,6 +212,21 @@ class Doctor:
 
     def heal(self, db: Db | None) -> None:
         """Only things that are safe to repeat: checkpoint, trim, forget."""
+        if not _pid_alive(self.home / "watchdog.pid") and self.api_up:
+            # Nothing supervises the supervisor. `start` only adds the missing
+            # loop when the server is already answering.
+            try:
+                subprocess.run(
+                    [str(Path(__file__).resolve().parent.parent / "deploy" / "sandbox.sh"), "start"],
+                    capture_output=True,
+                    timeout=30,
+                    env={**os.environ, "OV_HOME": str(self.home), "OV_PORT": str(self.port)},
+                )
+                self.actions.append("restarted the watchdog")
+                self._clear("watchdog.pid")
+                self.note("ok", "watchdog.pid", "watchdog was down and has been started")
+            except (OSError, subprocess.SubprocessError):
+                pass
         wal = Path(f"{self.db_path}-wal")
         if db is not None and wal.exists() and wal.stat().st_size > 200 * 1024 ** 2:
             try:
