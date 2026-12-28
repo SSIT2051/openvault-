@@ -44,7 +44,7 @@ DEFAULTS: dict[str, Any] = {
     "gemini_base_url": "",
     "ai_max_calls_per_hour": 40,
     "ai_cache_hours": 48,
-    "ai_timeout_seconds": 10,
+    "ai_timeout_seconds": 15,
     # storage
     "storage_budget_gb": 19.0,
     # Never promised to a download: the disk still has to hold logs, the DB and

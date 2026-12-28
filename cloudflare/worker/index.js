@@ -713,7 +713,9 @@ var index_default = {
         if (hit) return hit;
         const resp = await catalog(env, url);
         const copy = new Response(resp.body, resp);
-        copy.headers.set("cache-control", "public, max-age=45, stale-while-revalidate=240");
+        // The library gains rows by the hour, not by the second: a minute of
+        // freshness cost every visitor a cold Turso query.
+        copy.headers.set("cache-control", "public, max-age=180, stale-while-revalidate=900");
         if (ctx?.waitUntil) {
           ctx.waitUntil(cache.put(key, copy.clone()));
           // Twenty-four cards each ask for a picture on first paint, and every
