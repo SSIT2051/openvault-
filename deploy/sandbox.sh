@@ -76,10 +76,17 @@ watchdog_running() {
   [[ -f "$WATCHDOG_PID" ]] && kill -0 "$(cat "$WATCHDOG_PID")" 2>/dev/null
 }
 
+loop_watchdogs() {
+  # Whatever the pidfile says, the truth is in the process table: a loop left by
+  # an earlier run kept the pidfile stale and a restart added another one.
+  pgrep -f "deploy/watchdog.sh --loop" 2>/dev/null | wc -l
+}
+
 start_watchdog() {
   # The image has no cron daemon, so the check runs as its own detached loop and
   # brings back the server, the node and the console after a kill or a reboot.
   watchdog_running && return 0
+  [[ "$(loop_watchdogs)" -gt 0 ]] && return 0
   # </dev/null and a closed stdout: the loop outlives this shell, and a child
   # holding the terminal's pipe is what makes a restart look hung.
   ( OV_HOME="$OV_HOME" OV_PORT="$OV_PORT" setsid bash -c \

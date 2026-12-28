@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -394,6 +396,41 @@ def test_worker_endpoints_require_token(anon, state):
         headers={"x-worker-token": state.worker_token},
     )
     assert fail.status_code == 200
+
+
+def test_a_slow_resolve_leaves_the_api_answering(anon, state, monkeypatch):
+    """A resolve blocks on curl; on the event loop it froze every other request."""
+    media_id = state.db.add_media("https://site.example/v/slow")
+    started = threading.Event()
+
+    def slow_resolve(media):
+        started.set()
+        time.sleep(2.0)
+        return {"stream_url": "https://cdn.example/a.m3u8"}
+
+    monkeypatch.setattr(state.pipeline.downloader, "resolve", slow_resolve)
+    answer: dict = {}
+
+    def ask():
+        answer["resolve"] = anon.post(
+            "/api/worker/resolve",
+            json={"media_id": media_id},
+            headers={"x-worker-token": state.worker_token},
+        )
+
+    worker = threading.Thread(target=ask)
+    worker.start()
+    assert started.wait(5.0), "the resolve never started"
+
+    began = time.monotonic()
+    health = anon.get("/api/health")
+    elapsed = time.monotonic() - began
+    worker.join(timeout=10)
+
+    assert health.status_code == 200
+    assert elapsed < 1.5, f"health waited {elapsed:.2f}s behind a resolve"
+    assert answer["resolve"].status_code == 200
+    assert answer["resolve"].json()["stream_url"].endswith(".m3u8")
 
 
 def test_login_sets_hardened_cookie(anon):

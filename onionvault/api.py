@@ -24,6 +24,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from . import (
     __version__,
@@ -915,7 +916,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"{source} is not configured")
         limit = int(payload.get("limit") or 0)
         try:
-            result = state.cloud.bootstrap(limit=limit, source=source)
+            result = await run_in_threadpool(lambda: state.cloud.bootstrap(limit=limit, source=source))
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
         return {"ok": True, **result}
@@ -927,7 +928,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="no cloud backend configured")
         limit = int(payload.get("limit") or 0) or None
         try:
-            result = state.cloud.sync(state.db, limit=limit)
+            result = await run_in_threadpool(lambda: state.cloud.sync(state.db, limit=limit))
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc))
         return {"ok": True, **result}
@@ -998,11 +999,15 @@ def create_app(state: AppState | None = None) -> FastAPI:
         _worker_auth(request)
         payload = await _json(request)
         media_id = int(payload.get("media_id") or 0)
-        media = state.db.media(media_id) if media_id else None
+        # A resolve fetches pages and embeds, and curl blocks for the whole of it.
+        # Run here and the single event loop is frozen, so every other request
+        # waits behind it -- health included, which is how a busy server used to
+        # look dead. The thread pool keeps the loop free while it works.
+        media = await run_in_threadpool(state.db.media, media_id) if media_id else None
         if not media:
             raise HTTPException(status_code=404, detail="no such media")
         try:
-            found = state.pipeline.downloader.resolve(media)
+            found = await run_in_threadpool(state.pipeline.downloader.resolve, media)
         except Exception as exc:  # a page that refuses is an answer, not a 500
             return {"ok": False, "error": str(exc)[:200], "candidates": [], "stream_url": ""}
         candidates = [url for url in [found.get("stream_url"), *(found.get("candidates") or [])] if url]

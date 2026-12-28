@@ -19,6 +19,21 @@ mkdir -p "$OV_HOME"
 if [[ "${1:-}" == "--loop" ]]; then
   # No cron daemon on the sandbox image, so the check runs as its own process.
   # It only ever starts things, never stops them.
+  #
+  # One loop only: a restart used to leave the old loop running beside the new
+  # one, and every extra loop restarted the server again, so three watchdogs cut
+  # each other's downloads short and each restart could start another.
+  LOCK="$OV_HOME/watchdog.lock"
+  if ! mkdir "$LOCK" 2>/dev/null; then
+    holder="$(cat "$LOCK/pid" 2>/dev/null || true)"
+    if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
+      exit 0
+    fi
+    rm -rf "$LOCK"
+    mkdir "$LOCK" 2>/dev/null || exit 0
+  fi
+  echo $$ >"$LOCK/pid"
+  trap 'rm -rf "$LOCK"' EXIT
   interval="${2:-120}"
   while true; do
     "$0" >/dev/null 2>&1 || true
@@ -31,14 +46,28 @@ health() {
   curl -fsS -m 8 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1
 }
 
-if ! health; then
-  say "control plane is down, restarting"
-  "$HERE/sandbox.sh" restart >>"$LOG" 2>&1
+wait_for_health() {
   # A cold start replays the schema and the pipeline; give it a moment.
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     sleep 3
-    health && break
+    health && return 0
   done
+  return 1
+}
+
+if ! health; then
+  # Start, never restart: a restart here killed a server that was only slow to
+  # boot, and the next check found it down again, so the box never settled.
+  say "control plane is down, starting it"
+  "$HERE/sandbox.sh" start >>"$LOG" 2>&1
+  if ! wait_for_health; then
+    # Alive but not answering is a hang, and only a restart clears one.
+    if "$HERE/sandbox.sh" status >/dev/null 2>&1; then
+      say "control plane is up but not answering; restarting it"
+      "$HERE/sandbox.sh" restart >>"$LOG" 2>&1
+      wait_for_health || true
+    fi
+  fi
   health && say "control plane is back" || say "control plane did not come back"
 fi
 
