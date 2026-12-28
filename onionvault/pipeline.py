@@ -28,6 +28,10 @@ from .storage import human
 NODE_LOCAL = "sandbox"
 
 
+# A hoster slot that answered like this will not try again on its own.
+SETTLED_FAILURES = ("deferred", "skipped", "failed", "lost", "dead", "removed", "invalid")
+
+
 class Pipeline:
     def __init__(
         self,
@@ -307,6 +311,7 @@ class Pipeline:
                 if probe.get("height") and not getattr(result, "height", 0):
                     result.height = probe["height"]
             except DownloadCancelled as exc:
+                self._drop_partials(media_id)
                 self.db.job_defer(job_id, str(exc))
                 self.db.set_status(media_id, "pending", str(exc))
                 return "cancelled"
@@ -331,6 +336,13 @@ class Pipeline:
                 )
                 return "external"
             except DownloadError as exc:
+                freed = self._drop_partials(media_id)
+                if freed:
+                    self.db.event(
+                        "download",
+                        f"#{media_id} dropped {human(freed)} of unfinished file",
+                        meta={"media_id": media_id, "bytes": freed},
+                    )
                 attempts = int(job.get("attempts") or 1)
                 max_attempts = self.settings.int("max_download_attempts")
                 status = self.db.job_fail(job_id, str(exc), retry=attempts < max_attempts, max_attempts=max_attempts)
@@ -342,7 +354,7 @@ class Pipeline:
                 return status
 
             if self.storage.used_bytes() > self.settings.budget_bytes():
-                freed = self.storage.purge(str(result.path))
+                freed = self.storage.purge(str(result.path)) + self._drop_partials(media_id)
                 self.db.update_media(media_id, local_path="", filename="", status="pending", error="storage budget")
                 self.db.job_defer(job_id, "storage budget reached")
                 self.db.event(
@@ -593,6 +605,20 @@ class Pipeline:
         self._maybe_purge(media_id)
         return "done"
 
+    def _drop_partials(self, media_id: int) -> int:
+        """Delete what a download left behind when it did not finish.
+
+        yt-dlp writes fragments beside the finished file, and a run that dies in
+        the merge leaves both with no row pointing at them. The orphan sweep only
+        takes files an hour old, so between them they filled the disk and the
+        download side stopped admitting work.
+        """
+        freed = 0
+        for path in self.storage.media_dir.glob(f"{media_id:06d}__*"):
+            if path.is_file():
+                freed += self.storage.purge(path)
+        return freed
+
     def _pull_url(self, media_id: int, media: dict[str, Any], host: str) -> list[str]:
         """Links this host can pull the file from when it cannot take the bytes.
 
@@ -750,17 +776,22 @@ class Pipeline:
             return False, rows
         if len(held) == len(targets):
             return True, rows
+        # A fallback hoster's copy is a copy: Doodstream is never a target, so
+        # counting only targets called a row with Streamtape and Doodstream one
+        # copy short of the floor and kept its file for good, which is how
+        # twenty gigabytes of finished films filled a twenty-five gigabyte disk.
+        copies = sum(1 for row in rows.values() if (row or {}).get("status") == "uploaded")
         missing = [host for host in targets if host not in held]
-        # A mirror that answered "failed" or "lost" is not going to appear on
-        # its own; waiting for it kept the local file forever.
+        # A mirror that answered "failed", "dead" or "lost" is not going to
+        # appear on its own; waiting for it kept the local file forever.
         excused = all(
             hosts.is_down(self.settings, host)
             or hosts.is_paused(self.settings, host)
-            or rows.get(host, {}).get("status") in ("deferred", "skipped", "failed", "lost")
+            or rows.get(host, {}).get("status") in SETTLED_FAILURES
             for host in missing
         )
         floor = max(1, self.settings.int("min_mirror_copies"))
-        return bool(excused and len(held) >= floor), rows
+        return bool(excused and copies >= floor), rows
 
     def _maybe_purge(self, media_id: int) -> None:
         complete, rows = self.media_mirror_state(media_id)
@@ -807,6 +838,19 @@ class Pipeline:
             complete, _ = self.media_mirror_state(media_id)
             if complete:
                 self._maybe_purge(media_id)
+                settled += 1
+        # A row can lose its path while its copies live on -- a crash between
+        # the upload and the write, or a purge that cleared the path first. It
+        # still has mirrors, so it belongs in the catalogue rather than sitting
+        # half finished for ever with nothing left to do.
+        for row in self.db.query(
+            "SELECT id FROM media WHERE local_path = '' "
+            "AND status IN ('downloaded', 'uploading') ORDER BY id"
+        ):
+            media_id = int(row["id"])
+            complete, _ = self.media_mirror_state(media_id)
+            if complete:
+                self.db.update_media(media_id, status="uploaded", error="")
                 settled += 1
         return {"settled": settled, "requeued": dropped}
 

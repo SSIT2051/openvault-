@@ -51,6 +51,32 @@ def drain(pipeline: Pipeline, kinds=("download", "upload")) -> int:
     return processed
 
 
+def test_a_failed_download_drops_its_unfinished_file(wired, monkeypatch):
+    """yt-dlp leaves fragments and a part file; nothing else ever removes them."""
+    from onionvault.download import DownloadError
+
+    media_id = wired.db.add_media(page_url="https://site.example/v/breaks", title="Breaks")
+    media_dir = wired.storage.media_dir
+    media_dir.mkdir(parents=True, exist_ok=True)
+    part = media_dir / f"{media_id:06d}__breaks.mp4.part-Frag12"
+    part.write_bytes(b"0" * 8192)
+    half = media_dir / f"{media_id:06d}__breaks.mp4"
+    half.write_bytes(b"0" * 4096)
+
+    def refuse(media, **kwargs):
+        raise DownloadError("master: Expecting value: line 1 column 1 (char 0)")
+
+    monkeypatch.setattr(wired.pipeline.downloader, "download", refuse)
+    wired.db.set_status(media_id, "pending")
+    wired.db.enqueue("download", media_id, {})
+    job = wired.db.claim_job("download", "sandbox", local_only=True)
+    wired.pipeline.run_download_job(job)
+
+    assert not part.exists(), "the fragment pile stayed on disk"
+    assert not half.exists(), "the half file stayed on disk"
+    assert wired.db.media(media_id)["status"] in ("pending", "failed")
+
+
 def test_full_pipeline_download_upload_purge(wired, mock):
     crawl(wired, mock)
     reported = wired.maintenance.refill_downloads()
