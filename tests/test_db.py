@@ -201,10 +201,11 @@ def test_import_media_keeps_cloud_ids(tmp_path):
 
 def test_events_and_pruning(tmp_path):
     db = Db(tmp_path / "ov.db")
-    for index in range(5):
-        db.event("test", f"event {index}")
+    # Distinct wording: a repeat of the same fault is counted, not written twice.
+    for word in ("alpha", "beta", "gamma", "delta", "epsilon"):
+        db.event("test", f"event {word}")
     events = db.events(limit=3)
-    assert len(events) == 3 and events[0]["message"] == "event 4"
+    assert len(events) == 3 and events[0]["message"] == "event epsilon"
     db.prune_events(2)
     assert len(db.events(limit=10)) == 2
 

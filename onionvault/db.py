@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from . import errors
+
 MEDIA_STATUSES = (
     "pending",
     "queued",
@@ -126,6 +128,14 @@ CREATE TABLE IF NOT EXISTS clearance (
     cookies TEXT NOT NULL DEFAULT '{}',
     user_agent TEXT NOT NULL DEFAULT '',
     obtained_at REAL NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS ai_verdicts (
+    signature TEXT PRIMARY KEY,
+    action TEXT NOT NULL DEFAULT 'retry',
+    reason TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 0,
+    stamp TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_kind_status ON jobs(kind, status);
@@ -383,6 +393,8 @@ class Db:
         return self.one("SELECT * FROM media WHERE page_url = ?", (page_url,))
 
     def update_media(self, media_id: int, **fields: Any) -> None:
+        if "error" in fields:
+            fields["error"] = errors.scrub(fields["error"])
         allowed = {
             "title",
             "filename",
@@ -1106,16 +1118,62 @@ class Db:
     # ---------------------------------------------------------------- events
 
     def event(self, kind: str, message: str, level: str = "info", meta: dict | None = None) -> None:
+        text = errors.scrub(message) or kind
+        if self._bump_recent_event(kind, level, text):
+            return
         self.execute(
             "INSERT INTO events(ts, level, kind, message, meta) VALUES(?, ?, ?, ?, ?)",
             (
                 utcnow(),
                 level,
                 kind,
-                (message or "")[:1000],
+                text,
                 json.dumps(meta or {}, ensure_ascii=False),
             ),
         )
+
+    def _bump_recent_event(self, kind: str, level: str, text: str) -> bool:
+        """Count a repeat of the last ten minutes instead of printing it again.
+
+        One source site with a broken player wrote five hundred identical error
+        lines in an hour, which buried everything else on the dashboard. The
+        first line stays where it is and carries the tally.
+        """
+        minutes = self._setting_int("event_collapse_minutes", 10)
+        if minutes <= 0:
+            return False
+        sig = errors.signature(text)
+        since = (
+            datetime.now(timezone.utc) - timedelta(minutes=minutes)
+        ).isoformat(timespec="seconds")
+        for row in self.query(
+            "SELECT id, message, meta FROM events WHERE kind = ? AND level = ? AND ts > ? "
+            "ORDER BY id DESC LIMIT 40",
+            (kind, level, since),
+        ):
+            if errors.signature(row["message"]) != sig:
+                continue
+            try:
+                meta = json.loads(row["meta"] or "{}")
+            except json.JSONDecodeError:
+                meta = {}
+            meta["count"] = int(meta.get("count") or 1) + 1
+            meta["last"] = utcnow()
+            self.execute(
+                "UPDATE events SET ts = ?, meta = ? WHERE id = ?",
+                (utcnow(), json.dumps(meta, ensure_ascii=False), int(row["id"])),
+            )
+            return True
+        return False
+
+    def _setting_int(self, key: str, default: int) -> int:
+        row = self.one("SELECT value FROM settings WHERE key = ?", (key,))
+        if not row:
+            return default
+        try:
+            return int(json.loads(row["value"]))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return default
 
     def events(self, limit: int = 100, after_id: int = 0, kind: str | None = None) -> list[dict[str, Any]]:
         sql = "SELECT * FROM events WHERE id > ?"

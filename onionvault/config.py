@@ -28,6 +28,23 @@ DEFAULTS: dict[str, Any] = {
     "crawl_interval_minutes": 20,
     "login_max_failures": 5,
     "login_lockout_minutes": 10,
+    # A repeated error is counted, not written again: one broken source site
+    # used to bury the whole feed under five hundred identical lines.
+    "event_collapse_minutes": 10,
+    # Card pictures are fetched ahead of the first visitor rather than during
+    # their request; the budget is wall clock, so a slow source cannot stall
+    # the maintenance pass.
+    "thumb_warm_enabled": True,
+    "thumb_warm_rows": 80,
+    "thumb_warm_seconds": 40.0,
+    # Fault triage: a short model call turns "Expecting value" into a decision.
+    "ai_triage_enabled": True,
+    "gemini_api_key": "",
+    "gemini_model": "gemini-3.1-flash-lite",
+    "gemini_base_url": "",
+    "ai_max_calls_per_hour": 40,
+    "ai_cache_hours": 48,
+    "ai_timeout_seconds": 10,
     # storage
     "storage_budget_gb": 19.0,
     # Never promised to a download: the disk still has to hold logs, the DB and
@@ -221,6 +238,7 @@ SECRET_KEYS = frozenset(
         "supabase_key",
         "supabase_mgmt_token",
         "turso_token",
+        "gemini_api_key",
         "ytdlp_cookies",
         "auth_password_hash",
         "auth_secret",

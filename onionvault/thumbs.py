@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 import requests
 
@@ -201,6 +203,49 @@ def generate(home: str | Path, media_id: int, source: str | Path, *, duration: f
     if out.exists() and not usable(out):
         out.unlink(missing_ok=True)
     return False
+
+
+def source_cache(home: str | Path, media_id: int, url: str) -> Path:
+    suffix = Path(urlparse(url).path).suffix or ".jpg"
+    return directory(home) / f"{int(media_id)}{suffix}"
+
+
+def tried_marker(home: str | Path, media_id: int) -> Path:
+    """A source image that failed is not asked for again this hour."""
+    return directory(home) / f".failed-{int(media_id)}"
+
+
+def ensure(home: str | Path, row: dict) -> Path | None:
+    """A card picture for this row, fetched and shrunk at most once.
+
+    The thumb route used to fetch on demand, so the first visitor after a
+    deploy waited on the source site for every card on the page. The answer is
+    kept beside the state and served immutable after that.
+    """
+    media_id = int(row["id"])
+    poster = poster_path(home, media_id)
+    if poster.exists():
+        return poster
+    url = str(row.get("thumb_url") or "")
+    if not url:
+        return None
+    cache = source_cache(home, media_id, url)
+    if cache.exists():
+        return cache
+    marker = tried_marker(home, media_id)
+    try:
+        if marker.exists() and time.time() - marker.stat().st_mtime < 3600:
+            return None
+    except OSError:
+        pass
+    if store(url, cache):
+        marker.unlink(missing_ok=True)
+        return cache
+    try:
+        marker.write_text(str(int(time.time())), encoding="utf-8")
+    except OSError:
+        pass
+    return None
 
 
 def store(url: str, cache: Path, *, width: int = POSTER_WIDTH) -> str:

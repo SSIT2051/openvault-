@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import hosts, links, thumbs
+from . import errors, hosts, links, thumbs
+from .advisor import Advisor
 from . import page as html_page
 from .config import Settings
 from .crawler import Crawler, CrawlResult
@@ -42,9 +43,11 @@ class Pipeline:
         *,
         stop_event: threading.Event | None = None,
         host_clients: dict[str, Any] | None = None,
+        advisor: Advisor | None = None,
     ):
         self.db = db
         self.settings = settings
+        self.advisor = advisor or Advisor(db, settings)
         self.storage = storage
         self.media_dir = Path(media_dir)
         self.home = self.media_dir.parent
@@ -350,7 +353,15 @@ class Pipeline:
                 # the row: "downloading" with no error hides what went wrong.
                 self.db.set_status(media_id, "failed" if status == "failed" else "pending", str(exc)[:300])
                 if status == "failed":
-                    self.db.event("download", f"#{media_id} failed: {exc}", level="error", meta={"media_id": media_id})
+                    verdict = self._triage(media_id, str(exc), media)
+                    note = f"{verdict['source']}: {verdict['action']} ({verdict['reason']})"
+                    self.db.event(
+                        "download",
+                        f"#{media_id} failed: {exc} — {note}",
+                        level="error",
+                        meta={"media_id": media_id, **verdict},
+                    )
+                    self._apply_verdict(media_id, verdict)
                 return status
 
             if self.storage.used_bytes() > self.settings.budget_bytes():
@@ -604,6 +615,32 @@ class Pipeline:
         self.db.job_done(job_id)
         self._maybe_purge(media_id)
         return "done"
+
+    def _triage(self, media_id: int, error: str, media: dict[str, Any]) -> dict[str, Any]:
+        """Ask the advisor what kind of failure this is; it never raises."""
+        try:
+            return self.advisor.triage(
+                error=error,
+                title=str(media.get("title") or ""),
+                url=str(media.get("page_url") or ""),
+                site=str(media.get("source") or ""),
+            )
+        except Exception as exc:
+            return {"action": "retry", "reason": errors.scrub(exc), "confidence": 0.0, "source": "off"}
+
+    def _apply_verdict(self, media_id: int, verdict: dict[str, Any]) -> None:
+        """Park a row that no retry can save.
+
+        A dead link and an account wall are answers, not waits: left in
+        "failed", the retry button and the repair pass pick them up for ever and
+        the dashboard cannot tell them from a passing timeout.
+        """
+        action = str(verdict.get("action") or "")
+        reason = errors.scrub(verdict.get("reason") or "", limit=200)
+        if action == "dead_link":
+            self.db.set_status(media_id, "invalid", f"gone: {reason}" if reason else "gone")
+        elif action == "needs_account":
+            self.db.set_status(media_id, "account", f"login wall: {reason}" if reason else "login wall")
 
     def _drop_partials(self, media_id: int) -> int:
         """Delete what a download left behind when it did not finish.

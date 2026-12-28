@@ -17,6 +17,10 @@ import (
 	"time"
 )
 
+// NodeVersion is sent with every idle report, so the dashboard can tell which
+// build a node is running.
+const NodeVersion = "onionvault-worker/2"
+
 // VideoExts are the containers a direct link may hand back.
 var VideoExts = map[string]bool{
 	".mp4": true, ".m4v": true, ".webm": true, ".mkv": true, ".mov": true, ".avi": true, ".flv": true,
@@ -365,6 +369,11 @@ func RunLoop(ctx context.Context, control *Control, dir, kind string, idle time.
 		if claim.Job == nil {
 			if once {
 				return nil
+			}
+			// A node used to become visible only by claiming work, so an
+			// empty queue hid a healthy box from the dashboard.
+			if err := control.Alive(ctx, NodeVersion); err != nil {
+				fmt.Fprintf(os.Stderr, "ovworker: alive: %v\n", err)
 			}
 			select {
 			case <-ctx.Done():

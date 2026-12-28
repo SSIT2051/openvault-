@@ -74,9 +74,14 @@
 
   async function loadEvents() {
     const data = await api('/api/events?limit=40');
-    el('events').innerHTML = (data.events || []).map((event) => `
+    el('events').innerHTML = (data.events || []).map((event) => {
+      // A repeated fault is one line with a tally, not forty lines.
+      const repeat = Number((event.meta || {}).count || 1);
+      const badge = repeat > 1 ? ` <b class="repeat">×${repeat}</b>` : '';
+      return `
       <li><time>${when(event.ts)}</time>
-      <span class="level-${event.level}">${event.kind}: ${event.message}</span></li>`).join('');
+      <span class="level-${event.level}">${event.kind}: ${event.message}${badge}</span></li>`;
+    }).join('');
   }
 
   async function loadRunning() {

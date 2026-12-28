@@ -131,6 +131,15 @@ func (c *Control) Claim(ctx context.Context, kind string) (*Claim, error) {
 	return out, err
 }
 
+// Alive tells the control plane an idle node is up. Claiming work used to be
+// the only way to become visible, so an empty queue made a healthy box vanish
+// from the dashboard after five minutes.
+func (c *Control) Alive(ctx context.Context, version string) error {
+        return c.do(ctx, http.MethodPost, "/api/worker/alive", map[string]any{
+                "node": c.Node, "kind": "worker", "version": version,
+        }, nil)
+}
+
 func (c *Control) Heartbeat(ctx context.Context, jobID int64, lease, phase string) error {
 	return c.do(ctx, http.MethodPost, "/api/worker/heartbeat", map[string]any{
 		"job_id": jobID, "lease_id": lease, "phase": phase, "node": c.Node,

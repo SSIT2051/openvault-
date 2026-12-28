@@ -513,6 +513,30 @@ async function publicStatus(env) {
   });
 }
 __name(publicStatus, "publicStatus");
+// The first screen of a catalogue, warmed at the edge: the browser then asks for
+// pictures the cache already holds instead of starting twenty-four cold fetches.
+async function warmThumbs(cache, resp, env, url) {
+  try {
+    const limit = Math.max(0, Math.min(24, Number(url.searchParams.get("limit") || 24)));
+    if (!limit) return;
+    const body = await resp.clone().json();
+    const items = Array.isArray(body.items) ? body.items.slice(0, Math.min(limit, 12)) : [];
+    const base = new URL(url);
+    await Promise.all(
+      items.filter((item) => item && item.thumb).map(async (item) => {
+        const target = new URL(`/api/public/thumb/${item.id}`, base);
+        const request = new Request(target.toString(), { headers: { accept: "image/*" } });
+        const hit = await cache.match(cacheKey(request, 4));
+        if (hit) return;
+        await fetch(request, { cf: { cacheEverything: true, cacheTtl: 2592000 } }).catch(() => null);
+      })
+    );
+  } catch {
+  }
+}
+__name(warmThumbs, "warmThumbs");
+
+
 function cacheKey(request, version) {
   const u = new URL(request.url);
   u.searchParams.set("_v", String(version));
@@ -690,7 +714,13 @@ var index_default = {
         const resp = await catalog(env, url);
         const copy = new Response(resp.body, resp);
         copy.headers.set("cache-control", "public, max-age=45, stale-while-revalidate=240");
-        if (ctx?.waitUntil) ctx.waitUntil(cache.put(key, copy.clone()));
+        if (ctx?.waitUntil) {
+          ctx.waitUntil(cache.put(key, copy.clone()));
+          // Twenty-four cards each ask for a picture on first paint, and every
+          // miss is a round trip to the sandbox. Fetching the first screen of
+          // them here means the browser meets a warm edge instead of a queue.
+          ctx.waitUntil(warmThumbs(cache, resp, env, url));
+        }
         return copy;
       }
       if (url.pathname === "/api/public/catalog/meta") {
@@ -796,7 +826,10 @@ var index_default = {
           try {
             const candidate = await fetch(`${origin}/api/public/thumb/${thumb[1]}`, {
               headers: { accept: "image/*" },
-              signal: AbortSignal.timeout(2500)
+              signal: AbortSignal.timeout(1500),
+              // The origin answers with an immutable card picture; there is no
+              // reason for the edge to ask twice when it can hold it a month.
+              cf: { cacheEverything: true, cacheTtl: 2592000 }
             });
             const type = candidate.headers.get("content-type") || "";
             if (candidate.ok && type.startsWith("image/") && !type.includes("svg")) resp = candidate;
@@ -824,7 +857,7 @@ var index_default = {
           });
         } else {
           const out = new Headers(resp.headers);
-          out.set("cache-control", "public, max-age=86400, stale-while-revalidate=604800");
+          out.set("cache-control", "public, max-age=2592000, stale-while-revalidate=5184000");
           out.set("access-control-allow-origin", "*");
           resp = new Response(resp.body, { status: resp.status, headers: out });
         }

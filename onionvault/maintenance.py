@@ -141,6 +141,7 @@ class Maintenance:
         out["purged"] = self.purge_uploads()
         out["trimmed"] = self.db.trim_jobs("download", self.settings.int("max_download_queue"))
         out["stale_hosts"] = self.cancel_jobs_for_dead_hosts()
+        out["thumbs"] = self.warm_thumbs()
         out["attributed"] = self.attribute_sites()
         out["orphans"] = self.clean_orphans()
         out["ghosts"] = self.reap_ghosts()
@@ -200,6 +201,41 @@ class Maintenance:
         if made:
             self.db.event("thumb", f"Grabbed {made} poster(s) from the mirrors", meta={"made": made})
         return made
+
+    def warm_thumbs(self) -> dict[str, int]:
+        """Keep a card picture on disk for the rows a visitor will ask for first.
+
+        The edge serves pictures from its own cache, but a cold key falls back
+        to the origin, and the origin used to answer by fetching the source site
+        inside the request. Filling the disk in the background keeps the first
+        page view fast; a growing library is warmed newest first.
+        """
+        if not self.settings.bool("thumb_warm_enabled"):
+            return {"fetched": 0, "skipped": 0}
+        budget = max(5.0, self.settings.float("thumb_warm_seconds"))
+        started = time.time()
+        fetched = skipped = 0
+        rows = self.db.query(
+            "SELECT id, thumb_url FROM media WHERE status IN ('uploaded', 'purged') "
+            "AND thumb_url != '' ORDER BY id DESC LIMIT ?",
+            (max(1, self.settings.int("thumb_warm_rows")),),
+        )
+        for row in rows:
+            if time.time() - started > budget:
+                break
+            if thumbs.poster_path(self.home, int(row["id"])).exists():
+                continue
+            if thumbs.ensure(self.home, row) is None:
+                skipped += 1
+                continue
+            fetched += 1
+        if fetched or skipped:
+            self.db.event(
+                "thumb",
+                f"Warmed {fetched} card picture(s), {skipped} unavailable",
+                meta={"fetched": fetched, "skipped": skipped},
+            )
+        return {"fetched": fetched, "skipped": skipped}
 
     def prune_jobs(self) -> int:
         """Drop old finished jobs so failures cannot pile up in the queue view."""

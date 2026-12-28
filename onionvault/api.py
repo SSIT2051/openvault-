@@ -51,6 +51,7 @@ from .config import (
     media_dir,
 )
 from .db import Db, utcnow
+from .advisor import Advisor
 from .maintenance import Maintenance
 from .pipeline import NODE_LOCAL, Pipeline
 from .storage import Storage, human
@@ -83,7 +84,10 @@ class AppState:
         self.settings = Settings(self.db)
         self.storage = Storage(self.db, self.settings, media_dir(self.home))
         self.cloud = CloudSync(self.db, self.settings)
-        self.pipeline = Pipeline(self.db, self.settings, self.storage, media_dir(self.home))
+        self.advisor = Advisor(self.db, self.settings)
+        self.pipeline = Pipeline(
+            self.db, self.settings, self.storage, media_dir(self.home), advisor=self.advisor
+        )
         self.maintenance = Maintenance(
             self.db, self.settings, self.storage, pipeline=self.pipeline, cloud=self.cloud
         )
@@ -157,6 +161,22 @@ def _learn_public_host(state, request: Request) -> None:
 
 def create_app(state: AppState | None = None) -> FastAPI:
     state = state or AppState()
+    # Twenty-four cards a page, one catalogue lookup each: cheap, but it was paid
+    # again for every picture on every visit. Kept per app so a test never reads
+    # another test's rows.
+    thumb_rows: dict[int, tuple[float, dict]] = {}
+
+    def thumb_row(media_id: int) -> dict | None:
+        now = time.time()
+        hit = thumb_rows.get(int(media_id))
+        if hit and now - hit[0] < 120.0:
+            return hit[1]
+        row = state.db.public_item(int(media_id))
+        if row:
+            if len(thumb_rows) > 4096:
+                thumb_rows.clear()
+            thumb_rows[int(media_id)] = (now, row)
+        return row
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI):
         state.start_workers()
@@ -498,23 +518,21 @@ def create_app(state: AppState | None = None) -> FastAPI:
     def public_thumb(media_id: int):
         # Only a published row: a visitor walking the ids must not see what is
         # still downloading, and each miss costs a request to the source site.
-        row = state.db.public_item(media_id)
+        row = thumb_row(media_id)
         if not row:
             raise HTTPException(status_code=404, detail="no thumb")
-        headers = {"Cache-Control": "public, max-age=604800, immutable"}
-        poster = thumbs.poster_path(state.home, media_id)
-        if poster.exists():
-            return FileResponse(poster, media_type="image/jpeg", headers=headers)
-        if not row.get("thumb_url"):
+        if not row.get("thumb_url") and not thumbs.poster_path(state.home, media_id).exists():
             raise HTTPException(status_code=404, detail="no thumb")
-        url = str(row["thumb_url"])
-        cache = Path(state.home) / "thumbs" / f"{media_id}{Path(urlparse(url).path).suffix or '.jpg'}"
-        if cache.exists():
-            return FileResponse(cache, headers=headers)
-        media_type = thumbs.store(url, cache)
-        if not media_type:
+        path = thumbs.ensure(state.home, row)
+        if path is None:
             raise HTTPException(status_code=502, detail="thumb fetch failed")
-        return FileResponse(cache, media_type=media_type, headers=headers)
+        # A card picture of a published row never changes, so a browser and the
+        # edge may keep it for a year instead of paying a round trip per card.
+        headers = {
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "X-Robots-Tag": "noindex",
+        }
+        return FileResponse(path, headers=headers)
 
     @app.api_route("/api/public/pull/{media_id}", methods=["GET", "HEAD"])
     def public_pull(media_id: int, e: int = 0, s: str = ""):
@@ -595,6 +613,26 @@ def create_app(state: AppState | None = None) -> FastAPI:
         payload["worker_token_set"] = bool(state.worker_token)
         payload["tools"] = _tools()
         return payload
+
+    # --------------------------------------------------------------- advisor
+
+    @app.get("/api/ai/status")
+    def ai_status():
+        return {"ok": True, **state.advisor.status()}
+
+    @app.post("/api/ai/triage")
+    async def ai_triage(request: Request):
+        payload = await _json(request)
+        return {
+            "ok": True,
+            "verdict": state.advisor.triage(
+                error=str(payload.get("error") or ""),
+                title=str(payload.get("title") or ""),
+                url=str(payload.get("url") or ""),
+                site=str(payload.get("site") or ""),
+                use_ai=bool(payload.get("use_ai", True)),
+            ),
+        }
 
     # -------------------------------------------------------------- settings
 
@@ -937,8 +975,18 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     def _worker_auth(request: Request) -> None:
         token = request.headers.get("x-worker-token") or request.query_params.get("token") or ""
-        if not auth_mod.require_worker_token(token, state.worker_token):
-            raise HTTPException(status_code=401, detail="bad worker token")
+        if auth_mod.require_worker_token(token, state.worker_token):
+            return
+        # A node with the wrong token polls for ever and looks dead from here,
+        # which is indistinguishable from a machine that is off. Say so once.
+        node = (request.headers.get("x-worker-node") or "unknown")[:60]
+        state.db.event(
+            "worker",
+            f"rejected a node with a bad token: {node} from {request.client.host if request.client else '?'}",
+            level="warn",
+            meta={"node": node, "hint": "set OV_WORKER_TOKEN on the node to the control's token"},
+        )
+        raise HTTPException(status_code=401, detail="bad worker token")
 
     @app.get("/api/worker/nodes")
     def worker_nodes(request: Request):
@@ -977,10 +1025,31 @@ def create_app(state: AppState | None = None) -> FastAPI:
     async def worker_heartbeat(request: Request):
         _worker_auth(request)
         payload = await _json(request)
-        state.db.heartbeat(int(payload["job_id"]), str(payload.get("lease_id") or ""), str(payload.get("phase") or ""))
+        job_id = int(payload.get("job_id") or 0)
+        if job_id:
+            state.db.heartbeat(job_id, str(payload.get("lease_id") or ""), str(payload.get("phase") or ""))
         if payload.get("node"):
             state.db.touch_node(str(payload["node"]), "worker", {"phase": str(payload.get("phase") or "")})
         return {"ok": True}
+
+    @app.post("/api/worker/alive")
+    async def worker_alive(request: Request):
+        """An idle node saying it is up.
+
+        A node only used to become visible by claiming work, so a healthy box
+        with an empty queue dropped off the dashboard after five minutes and
+        looked like a machine that had died.
+        """
+        _worker_auth(request)
+        payload = await _json(request)
+        node = str(payload.get("node") or "").strip()
+        if not node:
+            raise HTTPException(status_code=400, detail="node name required")
+        detail = payload.get("detail") if isinstance(payload.get("detail"), dict) else {}
+        if payload.get("version"):
+            detail = {**detail, "version": str(payload["version"])[:40]}
+        state.db.touch_node(node, str(payload.get("kind") or "worker"), detail)
+        return {"ok": True, "nodes": len(vps.nodes_report(state.db)["nodes"])}
 
     @app.post("/api/worker/defer")
     async def worker_defer(request: Request):

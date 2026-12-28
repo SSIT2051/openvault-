@@ -353,7 +353,13 @@ button { font: inherit; color: inherit; }
   gap: 18px;
 }
 
-.card { min-width: 0; }
+.card {
+  min-width: 0;
+  /* A page holds hundreds of cards; the ones below the fold are laid out but
+     never painted or decoded until they scroll into view. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
+}
 
 .card-link { display: block; }
 

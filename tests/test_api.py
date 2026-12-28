@@ -632,3 +632,71 @@ def test_the_doctor_report_is_private_and_reads_the_last_check(admin, state):
 
 def test_the_doctor_report_is_not_public(anon):
     assert anon.get("/api/doctor").status_code == 401
+
+
+def test_a_card_picture_is_fetched_once_and_kept_for_a_year(state, anon, mock):
+    """The first visitor paid for the source fetch; the next one does not."""
+    media_id = state.db.add_media(f"{mock.url}/site/v/card", title="Card")
+    state.db.update_media(media_id, thumb_url=f"{mock.url}/thumb/card.jpg", duration=90)
+    state.db.set_host(media_id, "streamtape", remote_id="st-card")
+    state.db.set_status(media_id, "uploaded")
+    mock.route("GET", "/thumb/card.jpg", lambda request: (200, MP4_BYTES[:2048], {"Content-Type": "image/jpeg"}))
+
+    first = anon.get(f"/api/public/thumb/{media_id}")
+    second = anon.get(f"/api/public/thumb/{media_id}")
+
+    assert first.status_code == 200 and second.status_code == 200
+    assert first.content == second.content
+    assert "max-age=31536000" in second.headers["cache-control"]
+    fetches = [row for row in mock.log if row["path"].endswith("/thumb/card.jpg")]
+    assert len(fetches) == 1, "the source image was fetched again"
+
+
+def test_a_failed_source_picture_is_not_asked_for_again(state, anon, mock):
+    media_id = state.db.add_media(f"{mock.url}/site/v/nocard", title="No card")
+    state.db.update_media(media_id, thumb_url=f"{mock.url}/thumb/missing.jpg", duration=90)
+    state.db.set_host(media_id, "streamtape", remote_id="st-nocard")
+    state.db.set_status(media_id, "uploaded")
+
+    for _ in range(3):
+        assert anon.get(f"/api/public/thumb/{media_id}").status_code == 502
+    attempts = [row for row in mock.log if row["path"].endswith("/thumb/missing.jpg")]
+    assert len(attempts) == 1, "a picture that 404s was fetched on every view"
+
+
+def test_an_idle_node_reports_itself(anon, state):
+    """A node with nothing to claim must still look alive on the dashboard."""
+    answer = anon.post(
+        "/api/worker/alive",
+        json={"node": "vps-idle", "version": "onionvault-worker/2"},
+        headers={"x-worker-token": state.worker_token},
+    )
+
+    assert answer.status_code == 200
+    node = next(n for n in state.db.query("SELECT * FROM nodes") if n["name"] == "vps-idle")
+    assert node["kind"] == "worker"
+    assert "onionvault-worker/2" in node["detail"]
+
+
+def test_a_node_with_the_wrong_token_is_named_in_the_feed(anon, state):
+    answer = anon.post(
+        "/api/worker/alive",
+        json={"node": "vps-wrong"},
+        headers={"x-worker-token": "0" * 64, "x-worker-node": "vps-wrong"},
+    )
+
+    assert answer.status_code == 401
+    events = state.db.query("SELECT message FROM events WHERE kind = 'worker'")
+    assert any("vps-wrong" in row["message"] for row in events), "a rejected node left no trace"
+
+
+def test_a_heartbeat_without_a_job_still_reports_the_node(anon, state):
+    answer = anon.post(
+        "/api/worker/heartbeat",
+        json={"node": "vps-idle-heartbeat"},
+        headers={"x-worker-token": state.worker_token},
+    )
+
+    assert answer.status_code == 200
+    seen = [row["name"] for row in state.db.query("SELECT name FROM nodes")]
+    assert "vps-idle-heartbeat" in seen
