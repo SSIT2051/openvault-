@@ -55,6 +55,17 @@ class Storage:
     def reservation_floor(self) -> int:
         return int(self.settings.float("download_reserve_mb") * 1024 * 1024)
 
+    def reservation_cap(self) -> int:
+        """The most an unmeasured row may hold while it downloads.
+
+        The estimate for a row the index never measured is the mean of its site,
+        which on a site of full-length films is many gigabytes. Two of those
+        reservations filled the budget and left seven download workers idle with
+        the disk almost empty, so a guess is capped while a measured size is not.
+        """
+        cap = int(self.settings.float("reservation_cap_gb") * 1024 * 1024 * 1024)
+        return max(cap, self.reservation_floor())
+
     # ----------------------------------------------------------------- basics
 
     def used_bytes(self) -> int:

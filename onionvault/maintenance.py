@@ -778,6 +778,14 @@ class Maintenance:
             self.db.event("host", f"Repair queued: {queued}", meta=queued)
         if time.time() - self._last_writeoff > 3600:
             self._last_writeoff = time.time()
+            # A mirror that arrived since the write-off makes the note wrong, so
+            # the rows are offered to the audit again before it writes any off.
+            released = hosts.release_unfetchable(self.db)
+            if released:
+                self.db.event(
+                    "host", f"Offered {released} row(s) again: a fetchable copy exists now",
+                    level="info", meta={"released": released},
+                )
             skipped = hosts.note_unfetchable(self.db, self.settings)
             if skipped:
                 self.db.event(

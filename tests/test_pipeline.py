@@ -37,7 +37,7 @@ def drain(pipeline: Pipeline, kinds=("download", "upload")) -> int:
     for _ in range(50):
         progressed = False
         for kind in kinds:
-            job = pipeline.db.claim_job(kind, "sandbox")
+            job = pipeline.db.claim_job(kind, "sandbox", local_only=True)
             if not job:
                 continue
             progressed = True
@@ -98,6 +98,37 @@ def test_storage_pressure_defers_download(wired, mock):
     media = wired.db.media(int(job["media_id"]))
     assert media["status"] == "pending"
     assert wired.db.media_counts()["downloaded"] == 0
+
+
+def test_a_job_pinned_to_the_local_box_is_claimed_by_it(wired, mock):
+    """A Cloudflare-protected site only resolves from this box, so nobody else may take it."""
+    crawl(wired, mock)
+    queue_download = wired.db.media_list(limit=1)
+    media_id = int(queue_download[0]["id"])
+    wired.db.enqueue("download", media_id, {"local_only": 1})
+
+    assert wired.db.claim_job("download", "vps-eeee") is None, "a remote node must not take it"
+    job = wired.db.claim_job("download", "sandbox", local_only=True)
+    assert job is not None and int(job["media_id"]) == media_id
+
+
+def test_an_unmeasured_download_reserves_only_the_cap(wired, mock):
+    """Two guesses of whole-disk size used to idle every other worker."""
+    wired.settings.set_many({"storage_budget_gb": 19, "storage_headroom_gb": 1, "reservation_cap_gb": 3})
+    crawl(wired, mock)
+    ids = [int(row["id"]) for row in wired.db.media_list(limit=10)]
+    measured, unmeasured = ids[0], ids[1]
+    wired.db.update_media(measured, size=int(9 * 1024 ** 3))
+    wired.db.update_media(unmeasured, size=0)
+    assert wired.db.size_estimate(wired.db.media(unmeasured)) == 9 * 1024 ** 3
+
+    wired.db.enqueue("download", unmeasured)
+    job = wired.db.claim_job("download", "sandbox")
+    asked: list[int] = []
+    real = wired.storage.try_reserve
+    wired.storage.try_reserve = lambda size, **kwargs: (asked.append(size), real(size, **kwargs))[1]
+    wired.pipeline.run_download_job(job)
+    assert asked == [3 * 1024 ** 3], "the guess is capped, so the rest of the pool still fits"
 
 
 def test_paused_host_defers_only_that_mirror(wired, mock):

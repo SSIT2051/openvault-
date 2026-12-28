@@ -183,6 +183,26 @@ def test_a_dood_only_row_is_not_queued_for_a_repair(configured):
     assert hosts.note_unfetchable(configured.db, configured.settings) == 0
 
 
+def test_a_write_off_is_taken_back_when_a_mirror_appears(configured):
+    """The note said "no source outside Doodstream"; a later mirror makes it false."""
+    media_id = configured.db.add_media("https://site/v/3")
+    configured.db.set_host(media_id, "doodstream", remote_id="d3", url="https://dood.example/e/d3")
+    configured.db.set_status(media_id, "uploaded")
+    assert hosts.note_unfetchable(configured.db, configured.settings) == 4
+    assert configured.db.hosts_for(media_id)["anonmp4"]["status"] == "skipped"
+    assert hosts.release_unfetchable(configured.db) == 0
+
+    # Streamtape now holds a copy, so the bytes can be fetched after all.
+    configured.db.set_host(media_id, "streamtape", remote_id="st3", url="https://s.example/3")
+    assert hosts.release_unfetchable(configured.db) == 1
+    assert "anonmp4" not in configured.db.hosts_for(media_id)
+
+    # The audit offers the freed hosters, and the write-off is not repeated.
+    queued = hosts.queue_repairs(configured.db, configured.settings)
+    assert queued["anonmp4"] == 1
+    assert hosts.note_unfetchable(configured.db, configured.settings) == 0
+
+
 def test_each_repair_pass_is_capped_per_host(configured):
     """A short pass keeps the queue honest; the next one takes the rest."""
     configured.settings.set_many({"host_repair_limit": 1})

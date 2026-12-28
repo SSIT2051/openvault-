@@ -68,6 +68,15 @@ def test_small_rows_run_as_many_as_fit(budget):
     assert "capacity" in reason
 
 
+def test_an_unmeasured_reservation_is_capped(budget):
+    """A site of films must not let one guess eat the budget."""
+    storage = Storage(budget.db, budget.settings, budget.home / "media")
+    assert storage.reservation_cap() == 3 * GB
+
+    budget.settings.set("reservation_cap_gb", 0.05)
+    assert storage.reservation_cap() == storage.reservation_floor(), "the floor wins"
+
+
 def test_an_unmeasured_row_reserves_its_site_average(budget):
     site_id = budget.db.add_site("https://jav.guru/")
     for index, size in enumerate((1 * GB, 3 * GB)):

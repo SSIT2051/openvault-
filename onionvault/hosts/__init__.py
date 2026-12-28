@@ -488,6 +488,35 @@ def note_unfetchable(
             marked += 1
     return marked
 
+def release_unfetchable(db: Db, *, limit: int = 200) -> int:
+    """Take the write-off back once a fetchable copy turns up.
+
+    ``note_unfetchable`` marks a hoster ``skipped`` while the only copy sits
+    behind Doodstream's captcha. A mirror uploaded afterwards makes that note
+    false, and a ``skipped`` row counts as handled everywhere the queue looks, so
+    without this the row can never gain that hoster. The media is released, not
+    the hoster: every written-off host of those rows is offered again in the next
+    pass, smallest first.
+    """
+    rows = db.query(
+        "SELECT DISTINCT h.media_id FROM media_hosts h JOIN media m ON m.id = h.media_id "
+        "WHERE h.status = 'skipped' AND h.error = 'no source outside Doodstream' "
+        "AND m.status IN ('uploaded', 'downloaded', 'purged') "
+        "AND EXISTS (SELECT 1 FROM media_hosts s WHERE s.media_id = h.media_id "
+        "   AND s.host != 'doodstream' AND s.status = 'uploaded' AND s.remote_id != '') "
+        "ORDER BY m.size ASC LIMIT ?",
+        (int(limit),),
+    )
+    released = 0
+    for row in rows:
+        db.execute(
+            "DELETE FROM media_hosts WHERE media_id = ? AND status = 'skipped' "
+            "AND error = 'no source outside Doodstream'",
+            (int(row["media_id"]),),
+        )
+        released += 1
+    return released
+
 # --------------------------------------------------------------------- counts
 
 

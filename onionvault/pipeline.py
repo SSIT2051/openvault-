@@ -125,7 +125,10 @@ class Pipeline:
 
     def _download_loop(self) -> None:
         while not self.stop_event.is_set():
-            job = self.db.claim_job("download", NODE_LOCAL)
+            # This is the local worker, so it may take the rows pinned to it: a
+            # site behind Cloudflare only resolves with this box's fingerprint,
+            # and without the flag those jobs were unclaimable by anyone.
+            job = self.db.claim_job("download", NODE_LOCAL, local_only=True)
             if not job:
                 self.stop_event.wait(2.0)
                 continue
@@ -141,7 +144,7 @@ class Pipeline:
 
     def _upload_loop(self) -> None:
         while not self.stop_event.is_set():
-            job = self.db.claim_job("upload", NODE_LOCAL)
+            job = self.db.claim_job("upload", NODE_LOCAL, local_only=True)
             if not job:
                 self.stop_event.wait(2.0)
                 continue
@@ -200,14 +203,17 @@ class Pipeline:
                 level="warn", meta={"media_id": media_id, "bytes": size_hint},
             )
             return "failed"
-        # A row the crawl index never measured still has to reserve something.
-        # Ten of them starting at a 256 MB floor is how a 19 GiB disk filled
-        # itself with four films and then evicted them all.
-        estimated = size_hint or self.db.size_estimate(media)
         # The reservation is held until the file is on disk: a download whose
         # size is not known yet still occupies a slot, so the pool cannot all
-        # start against the same free space.
-        hold = max(min(estimated, max_file) if estimated else 0, self.storage.reservation_floor())
+        # start against the same free space. A measured row reserves what it will
+        # really take, so a big film keeps the disk to itself; an unmeasured one
+        # reserves its site average but no more than the cap, or two guesses of
+        # whole-disk size keep every other worker idle.
+        if size_hint:
+            hold = max(min(size_hint, max_file), self.storage.reservation_floor())
+        else:
+            guess = min(self.db.size_estimate(media), self.storage.reservation_cap())
+            hold = max(guess, self.storage.reservation_floor())
         admitted, reason = self.storage.try_reserve(hold, pending=inflight)
         if not admitted:
             self.storage.evict_to_fit(hold or max_file)

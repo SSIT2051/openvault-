@@ -30,6 +30,7 @@ DEFAULTS: dict[str, Any] = {
     # Never promised to a download: the disk still has to hold logs, the DB and
     # the ffmpeg scratch file while a file is being written.
     "storage_headroom_gb": 1.0,
+    "reservation_cap_gb": 3.0,
     # A download this big owns the disk: nothing else starts until it is done,
     # so an 18 GB row is not starved by a stream of 20 MB ones.
     "wide_download_share": 0.5,
