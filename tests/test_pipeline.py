@@ -100,6 +100,15 @@ def test_storage_pressure_defers_download(wired, mock):
     assert wired.db.media_counts()["downloaded"] == 0
 
 
+def test_a_site_is_crawled_once_its_interval_has_passed(wired, mock):
+    """Two thousand runs a day found seven new rows, and hammered four sites doing it."""
+    crawl(wired, mock)
+    site = wired.db.sites(enabled_only=True)[0]
+    assert wired.db.sites_due(20 * 60) == [], "just crawled, so not due again yet"
+    assert [int(row["id"]) for row in wired.db.sites_due(0)] == [int(site["id"])]
+    assert wired.pipeline.crawl_once() is None, "nothing due means no request at all"
+
+
 def test_a_job_pinned_to_the_local_box_is_claimed_by_it(wired, mock):
     """A Cloudflare-protected site only resolves from this box, so nobody else may take it."""
     crawl(wired, mock)

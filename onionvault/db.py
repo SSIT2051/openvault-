@@ -140,6 +140,12 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _shift(stamp: str, seconds: int) -> str:
+    """Move an ISO stamp by whole seconds, keeping the format comparable."""
+    moment = datetime.fromisoformat(stamp)
+    return (moment + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
 # A ranked feed for the home page: the newest eight rows carry no picture often
 # enough that the hero drew two slides. Every row here already has a mirror, so
 # the score is picture, views, freshness, plus a daily seed for variety.
@@ -265,6 +271,23 @@ class Db:
         if enabled_only:
             sql += " WHERE enabled = 1"
         return self.query(sql + " ORDER BY id")
+
+    def sites_due(self, seconds: int, *, now: str | None = None) -> list[dict[str, Any]]:
+        """Enabled sites whose last crawl is old enough to be worth repeating.
+
+        The crawl loop used to hand every site straight back to itself a few
+        seconds later: four sites, one page each, two thousand runs a day with
+        seven new rows to show for it. A site is due only once its own interval
+        has passed, which keeps the request rate a listing site sees at what its
+        operator expects instead of whatever the loop can manage.
+        """
+        cutoff = _shift(now or utcnow(), -int(seconds))
+        return self.query(
+            "SELECT * FROM sites WHERE enabled = 1 "
+            "AND (IFNULL(last_crawl_at, '') = '' OR last_crawl_at <= ?) "
+            "ORDER BY IFNULL(last_crawl_at, '') ASC, id ASC",
+            (cutoff,),
+        )
 
     def site(self, site_id: int) -> dict[str, Any] | None:
         return self.one("SELECT * FROM sites WHERE id = ?", (site_id,))

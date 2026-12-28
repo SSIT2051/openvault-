@@ -39,6 +39,7 @@ class Auth:
         self.db = db
         self.settings = settings
         self.home = Path(home) if home else None
+        self._failures: dict[str, list[float]] = {}
 
     # ------------------------------------------------------------------ setup
 
@@ -82,6 +83,41 @@ class Auth:
 
     def username(self) -> str:
         return self.settings.str("auth_username") or "admin"
+
+    # ------------------------------------------------------------- lockout
+
+    def _window(self) -> int:
+        return max(1, self.settings.int("login_lockout_minutes")) * 60
+
+    def locked_for(self, key: str) -> int:
+        """Seconds still to wait for this key, zero when it may try again.
+
+        The dashboard answers on a public Worker URL and the login form is the
+        only door, so a password may not be guessed at whatever rate the box can
+        hash: five misses inside the window lock the key out.
+        """
+        if not key:
+            return 0
+        now = time.time()
+        window = self._window()
+        hits = [stamp for stamp in self._failures.get(key, []) if now - stamp < window]
+        if hits:
+            self._failures[key] = hits
+        else:
+            self._failures.pop(key, None)
+        if len(hits) < max(1, self.settings.int("login_max_failures")):
+            return 0
+        return int(window - (now - hits[0])) + 1
+
+    def note_failure(self, *keys: str) -> None:
+        now = time.time()
+        for key in keys:
+            if key:
+                self._failures.setdefault(key, []).append(now)
+
+    def note_success(self, *keys: str) -> None:
+        for key in keys:
+            self._failures.pop(key, None)
 
     # ----------------------------------------------------------------- verify
 

@@ -246,9 +246,24 @@ def create_app(state: AppState | None = None) -> FastAPI:
         password = str(payload.get("password") or "")
         if not state.auth.password_set():
             raise HTTPException(status_code=409, detail="no admin password set")
+        client = getattr(request.client, "host", "") or ""
+        keys = (f"user:{username}", f"ip:{client}")
+        wait = max(state.auth.locked_for(key) for key in keys)
+        if wait:
+            state.db.event(
+                "auth", f"login refused for {username or '(empty)'}: locked out", level="warn",
+                meta={"retry_after": wait, "client": client},
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=f"too many failures, try again in {wait}s",
+                headers={"Retry-After": str(wait)},
+            )
         if not state.auth.check(username, password):
+            state.auth.note_failure(*keys)
             state.db.event("auth", f"failed login for {username or '(empty)'}", level="warn")
             raise HTTPException(status_code=401, detail="invalid credentials")
+        state.auth.note_success(*keys)
         token = state.auth.issue(username)
         response = JSONResponse({"ok": True, "user": username})
         response.set_cookie(

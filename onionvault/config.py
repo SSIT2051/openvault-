@@ -25,6 +25,9 @@ DEFAULTS: dict[str, Any] = {
     "clearnet_via_tor": False,
     "tor_socks": "socks5://127.0.0.1:9050",
     "crawl_delay_seconds": 0.5,
+    "crawl_interval_minutes": 20,
+    "login_max_failures": 5,
+    "login_lockout_minutes": 10,
     # storage
     "storage_budget_gb": 19.0,
     # Never promised to a download: the disk still has to hold logs, the DB and

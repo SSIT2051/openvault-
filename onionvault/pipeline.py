@@ -814,10 +814,10 @@ class Pipeline:
         if not self._crawl_lock.acquire(blocking=False):
             return None
         try:
-            sites = self.db.sites(enabled_only=True)
+            sites = self.db.sites_due(self.settings.int("crawl_interval_minutes") * 60)
             if not sites:
                 return None
-            site = min(sites, key=lambda row: (row.get("last_crawl_at") or "", row["id"]))
+            site = sites[0]
             return self.crawler.crawl_site(site)
         finally:
             self._crawl_lock.release()

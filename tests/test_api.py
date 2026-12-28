@@ -116,6 +116,31 @@ def test_login_rejects_bad_password(anon):
     assert "ov_session" not in response.cookies
 
 
+def test_login_locks_out_after_repeated_failures(anon, state):
+    """The form is a public door, so guesses may not run at hashing speed."""
+    for _ in range(state.settings.int("login_max_failures")):
+        assert anon.post("/api/login", json={"username": "admin", "password": "nope"}).status_code == 401
+
+    blocked = anon.post("/api/login", json={"username": "admin", "password": "secret123"})
+    assert blocked.status_code == 429, "the right password must not get in while locked out"
+    assert int(blocked.headers["Retry-After"]) > 0
+    assert "ov_session" not in blocked.cookies
+    assert any("locked out" in event["message"] for event in state.db.events(limit=5))
+
+    # The address is locked out too, so spraying usernames from one box does not
+    # reset the count, and a good login clears both buckets.
+    assert state.auth.locked_for("ip:testclient") > 0
+    state.auth.note_success("user:admin", "ip:testclient")
+    assert anon.post("/api/login", json={"username": "admin", "password": "secret123"}).status_code == 200
+
+
+def test_a_successful_login_clears_the_failure_count(anon, state):
+    state.auth.note_failure("user:admin")
+    assert state.auth.locked_for("user:admin") == 0
+    state.auth.note_success("user:admin")
+    assert state.auth._failures.get("user:admin") is None
+
+
 def test_dashboard_serves_spa_when_logged_in(admin):
     page = admin.get("/dashboard")
     assert page.status_code == 200
