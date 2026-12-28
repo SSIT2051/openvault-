@@ -13,13 +13,16 @@ fallthrough = true
 SUPABASE_URL = "https://juqofhvnnzhlewlhlkon.supabase.co"
 SUPABASE_TABLE = "onionvault_media"
 TURSO_URL = "https://onionvault-ssit.aws-us-east-1.turso.io"
+OV_CLOUD = "https://app.all-hands.dev"
+OV_CONVERSATION_ID = "da4feef4b87d4d6b9aa00a02cfd4501f"
 
 [[kv_namespaces]]
 binding = "ONIONVAULT_ORIGIN"
 id = "d3efa51833c24924be65dea1a84e4dbb"
 
-# The keepalive: one probe a minute to the origin's /api/health with
-# x-onionvault-live, which is what keeps the box counted as active and lets the
-# dashboard prove the edge can still reach it.
+# The keeper: one run a minute. It finds the address the sandbox answers on from
+# the cloud API, keeps the KV origin pointing at it, pokes /api/health with
+# x-onionvault-live, and resumes or restarts the sandbox when nobody is around.
+# OPENHANDS_API_KEY is a secret, set with `wrangler secret put OPENHANDS_API_KEY`.
 [triggers]
 crons = ["* * * * *"]

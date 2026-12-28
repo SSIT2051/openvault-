@@ -6,6 +6,7 @@ import dashboardHtml from "./dashboard.html";
 import loginHtml from "./login.html";
 import dashboardCss from "./dashboard.css.txt";
 import dashboardJs from "./dashboard.js.txt";
+import { keeper } from "./keeper.js";
 var FALLBACK_ORIGIN = "https://origin.invalid";
 var DEFAULT_SUPABASE_URL = "https://juqofhvnnzhlewlhlkon.supabase.co";
 var DEFAULT_TABLE = "onionvault_media";
@@ -596,6 +597,7 @@ var index_default = {
     ctx.waitUntil(
       catalog(env, new URL("https://warm.local/api/public/catalog?limit=1")).catch(() => null)
     );
+    ctx.waitUntil(keeper(env).catch((error) => console.log(`keeper: ${error}`)));
     ctx.waitUntil((async () => {
       const primary = await originBase(env).catch(() => "");
       if (!primary || primary === "https://origin.invalid") return;
@@ -612,6 +614,13 @@ var index_default = {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    if (url.pathname === "/__keeper") {
+      // Same secret the cron uses, so the state of the keeper is not public.
+      if (!env.OPENHANDS_API_KEY || request.headers.get("authorization") !== `Bearer ${env.OPENHANDS_API_KEY}`) {
+        return json({ ok: false, error: "unauthorized" }, 401);
+      }
+      return json(await keeper(env), 200);
+    }
     const dashboardPath = url.pathname === "/dashboard" || url.pathname === "/dashboard/" || url.pathname === "/login" || url.pathname === "/static/style.css" || url.pathname === "/static/app.js";
     if (dashboardPath) {
       if (url.pathname === "/login") {
