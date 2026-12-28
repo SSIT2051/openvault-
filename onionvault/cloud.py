@@ -488,3 +488,35 @@ def _upsert_statements(table: str, rows: list[dict[str, Any]]):
     )
     for row in rows:
         yield sql, [row.get(col) for col in columns]
+
+
+def publish_origin(settings: Settings) -> dict[str, Any]:
+    """Write this machine's public address into the Cloudflare KV pointer.
+
+    A resumed sandbox is given a new hostname, so anything that stored the old
+    one goes quiet without failing: the worker proxy falls back to the mirror
+    and the cron keeper pings a name that no longer resolves. Republishing on
+    boot is what keeps that pointer honest.
+    """
+    token = settings.str("cloudflare_api_token").strip()
+    account = settings.str("cloudflare_account_id").strip()
+    namespace = settings.str("cloudflare_kv_namespace").strip()
+    base = settings.str("public_base_url").strip().rstrip("/")
+    if not (token and account and namespace and base):
+        return {"ok": False, "reason": "cloudflare origin pointer is not configured"}
+    url = (
+        f"https://api.cloudflare.com/client/v4/accounts/{account}"
+        f"/storage/kv/namespaces/{namespace}/values/origin"
+    )
+    try:
+        response = requests.put(
+            url,
+            data=base,
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "text/plain"},
+            timeout=20,
+        )
+    except requests.RequestException as error:
+        return {"ok": False, "reason": f"{type(error).__name__}: {error}"[:200]}
+    if not response.ok:
+        return {"ok": False, "reason": f"HTTP {response.status_code}: {response.text[:160]}"}
+    return {"ok": True, "origin": base}

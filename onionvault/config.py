@@ -142,6 +142,11 @@ DEFAULTS: dict[str, Any] = {
     # the address another hoster can fetch a local file from
     "public_base_url": "",
     "pull_ttl_minutes": "180",
+    # A resumed sandbox gets a new public hostname, so the address the Cloudflare
+    # worker proxies and the cron keeper pings has to be republished on boot.
+    "cloudflare_api_token": "",
+    "cloudflare_account_id": "",
+    "cloudflare_kv_namespace": "",
     # Web Bot Auth: sign every outbound fetch and publish the key on our domain
     "bot_auth_enabled": True,
     "bot_key_dir": "",

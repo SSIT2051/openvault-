@@ -30,6 +30,7 @@ from . import (
     auth as auth_mod,
     backup,
     botauth,
+    cloud,
     console,
     download,
     hosts,
@@ -130,11 +131,39 @@ def _is_local_node(settings, node: str) -> bool:
     return node.strip().lower() in local
 
 
+RUNTIME_HOST_SUFFIX = ".prod-runtime.all-hands.dev"
+
+
+def _learn_public_host(state, request: Request) -> None:
+    """Follow the sandbox to the hostname it was given on this resume.
+
+    A resumed sandbox comes back on a new name, and the address stored for the
+    Cloudflare proxy then points at a name nobody answers on. The keeper's ping
+    arrives through that proxy, so the Host header is the live address; taking it
+    from there keeps the pointer correct without anyone having to notice.
+    """
+    host = (request.headers.get("host") or "").split(":")[0].strip().lower()
+    if not host.endswith(RUNTIME_HOST_SUFFIX):
+        return
+    current = urlparse(state.settings.str("public_base_url")).netloc.lower()
+    if host == current:
+        return
+    base = f"https://{host}"
+    state.settings.set_many({"public_base_url": base})
+    threading.Thread(target=cloud.publish_origin, args=(state.settings,), daemon=True).start()
+    state.db.event("keepalive", "moved to the new public address", meta={"origin": base})
+
+
 def create_app(state: AppState | None = None) -> FastAPI:
     state = state or AppState()
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI):
         state.start_workers()
+        # The pointer is published on every boot: a resumed sandbox is already
+        # on a new address before the first ping can correct it.
+        threading.Thread(
+            target=cloud.publish_origin, args=(state.settings,), daemon=True
+        ).start()
         try:
             yield
         finally:
@@ -256,6 +285,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         keepalive can be verified from the database instead of trusted.
         """
         stamp = utcnow()
+        _learn_public_host(state, request)
         if request.headers.get("x-onionvault-live"):
             state.settings.set_many({"keepalive_at": stamp})
             last = state.settings.str("keepalive_event_at")
