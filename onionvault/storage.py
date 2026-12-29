@@ -159,11 +159,15 @@ class Storage:
         """Delete local files whose media is fully mirrored. Returns (files, bytes).
 
         A file an upload is still waiting for is skipped: deleting it sent the
-        row back to the download queue for a source that is already dead.
+        row back to the download queue for a source that is already dead. The
+        ``uploading`` rows are in the list because a mirror that stopped
+        answering leaves the row parked there with its file on disk, and on a
+        small disk those strays were what filled the box.
         """
         busy = self.db.uploading_media_ids()
         rows = self.db.query(
-            "SELECT id, local_path, size FROM media WHERE status IN ('uploaded','failed') "
+            "SELECT id, local_path, size FROM media "
+            "WHERE status IN ('uploaded','failed','uploading') "
             "AND local_path != '' ORDER BY id",
         )
         files = 0
@@ -184,7 +188,7 @@ class Storage:
         busy = self.db.uploading_media_ids()
         rows = self.db.query(
             "SELECT id, local_path, size FROM media WHERE local_path != '' "
-            "AND status = 'uploaded' ORDER BY id ASC"
+            "AND status IN ('uploaded', 'uploading') ORDER BY id ASC"
         )
         for row in rows:
             if freed >= need_bytes:

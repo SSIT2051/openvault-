@@ -269,3 +269,16 @@ def test_a_player_that_returns_html_gets_one_more_go(wired):
     row = wired.db.media(media_id)
     assert row["repairs"] == 2
     assert row["status"] == "failed", "the budget is spent, so it stays failed"
+
+
+def test_a_row_parked_in_uploading_with_no_job_is_purged(wired):
+    """A mirror that went quiet left the file on disk for ever."""
+    media_id = wired.db.add_media("https://site/v/116")
+    path = wired.storage.media_dir / "116.mp4"
+    path.write_bytes(b"x" * 1024)
+    wired.db.update_media(media_id, local_path=str(path), status="uploading", size=1024)
+    assert wired.db.uploading_media_ids() == set()
+
+    files, freed = wired.storage.purge_uploaded(limit=50)
+    assert (files, freed) == (1, 1024)
+    assert not path.exists()
