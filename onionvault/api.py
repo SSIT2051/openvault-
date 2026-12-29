@@ -33,6 +33,7 @@ from . import (
     hosts,
     links,
     sites,
+    tags,
     thumbs,
     tools,
     vps,
@@ -387,6 +388,17 @@ def create_app(state: AppState | None = None) -> FastAPI:
             row, state.db.hosts_for(media_id), set(hosts.live_hosts(state.settings)), _poster_ids()
         )
         return {"item": item}
+
+    @app.get("/api/public/catalog/{media_id}/related")
+    def public_related(media_id: int, limit: int = 12):
+        rows = state.db.related(media_id, limit=limit)
+        host_map = _hosts_map(state.db, [int(row["id"]) for row in rows])
+        live = set(hosts.live_hosts(state.settings))
+        posters = _poster_ids()
+        items = [
+            _public_item(row, host_map.get(int(row["id"]), {}), live, posters) for row in rows
+        ]
+        return {"items": items, "id": media_id}
 
     @app.get("/api/public/status")
     def public_status():
@@ -930,6 +942,11 @@ def create_app(state: AppState | None = None) -> FastAPI:
     def hosts_repair():
         return {"queued": hosts.queue_repairs(state.db, state.settings)}
 
+    @app.post("/api/hosts/rebalance")
+    def hosts_rebalance():
+        """One rebalance pass now: copies, not downloads, so it is safe to poke."""
+        return {"result": state.pipeline.rebalance_tick()}
+
     @app.post("/api/hosts/{host}/resume")
     def hosts_resume(host: str):
         hosts.resume_host(state.settings, host)
@@ -1272,18 +1289,19 @@ def _public_item(
         host_rows = {host: row for host, row in host_rows.items() if host in live}
     page_host = urlparse(str(media.get("page_url") or "")).hostname or str(media.get("source") or "")
     media_id = int(media["id"])
-    tags = [tag.strip() for tag in str(media.get("tags") or "").split(",") if tag.strip()]
+    item_tags = tags.load(media.get("tags_canon"))
+    if not item_tags:
+        item_tags = tags.canonical(media.get("tags") or "", media.get("title") or "", media.get("source") or "")
     item: dict[str, Any] = {
         "id": media_id,
         "title": media.get("title") or "",
-        "tags": tags,
+        "tags": item_tags,
         "filename": media.get("filename") or "",
         "source": page_host,
         "site": page_host,
         "page_url": media.get("page_url") or "",
         "size": int(media.get("size") or 0),
         "duration": int(float(media.get("duration") or 0)),
-        "views": int(media.get("views") or 0),
         "created_at": media.get("created_at") or "",
         "thumb": (
             f"/api/public/thumb/{media_id}"
@@ -1291,6 +1309,7 @@ def _public_item(
             else ""
         ),
         "thumb_splash": bool(media.get("thumb_splash")),
+        "has_thumb": bool(media.get("thumb_url")) or bool(posters and media_id in posters),
     }
     # One slot per mirror, in priority order. The site plays each hoster's own
     # player; UpVid's copy is a plain CDN mp4, so it gets a video element. Every

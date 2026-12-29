@@ -6,6 +6,7 @@ import html
 import json
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import errors
+from . import tags as tagtable
 
 MEDIA_STATUSES = (
     "pending",
@@ -55,6 +57,7 @@ CREATE TABLE IF NOT EXISTS media (
     url TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
     tags TEXT NOT NULL DEFAULT '',
+    tags_canon TEXT NOT NULL DEFAULT '',
     filename TEXT NOT NULL DEFAULT '',
     kind TEXT NOT NULL DEFAULT 'stream',
     size INTEGER NOT NULL DEFAULT 0,
@@ -161,11 +164,32 @@ def _shift(stamp: str, seconds: int) -> str:
 # A ranked feed for the home page: the newest eight rows carry no picture often
 # enough that the hero drew two slides. Every row here already has a mirror, so
 # the score is picture, views, freshness, plus a daily seed for variety.
+# The home feed's score. A video is worth showing when it is new, holds a
+# picture and sits on several hosters: a mirror set is the one thing that keeps
+# a title playable when a hoster drops it, so it carries the most weight after
+# freshness. The last term is a per-day seed, so the same rows do not sit on top
+# for weeks. Views are not part of it -- they were scraped once and never
+# updated, and the site no longer shows them.
+_MIRRORS_EXPR = (
+    "(SELECT COUNT(*) FROM media_hosts h WHERE h.media_id = m.id AND h.status = 'uploaded')"
+)
 _RANK_EXPR = (
-    "((CASE WHEN m.thumb_url IS NOT NULL AND m.thumb_url != '' THEN 1 ELSE 0 END) * 0.35)"
-    " + (MIN(1.0, COALESCE(m.views, 0) * 1.0 / 5000.0) * 0.20)"
-    " + (MAX(0.0, 1.0 - (julianday('now') - julianday(m.created_at)) / 45.0) * 0.30)"
-    " + ((((m.id * 2654435761) + (CAST(strftime('%j', 'now') AS INTEGER) * 7919)) % 1000) / 1000.0 * 0.15)"
+    "((CASE WHEN m.thumb_url IS NOT NULL AND m.thumb_url != '' THEN 1 ELSE 0 END) * 0.20)"
+    f" + (MIN(1.0, {_MIRRORS_EXPR} / 4.0) * 0.30)"
+    " + (MAX(0.0, 1.0 - (julianday('now') - julianday(m.created_at)) / 30.0) * 0.40)"
+    " + ((((m.id * 2654435761) + (CAST(strftime('%j', 'now') AS INTEGER) * 7919)) % 1000) / 1000.0 * 0.10)"
+)
+# "Top picks": the same signals with the mirror set in front and no rotation, so
+# the section shows the titles that are safe to open on any hoster.
+_POPULAR_EXPR = (
+    f"(MIN(1.0, {_MIRRORS_EXPR} / 4.0) * 0.55)"
+    " + (MAX(0.0, 1.0 - (julianday('now') - julianday(m.created_at)) / 60.0) * 0.25)"
+    " + ((CASE WHEN m.thumb_url IS NOT NULL AND m.thumb_url != '' THEN 1 ELSE 0 END) * 0.20)"
+)
+_TAGS_JSON = "CASE WHEN json_valid(m.tags_canon) THEN m.tags_canon ELSE '[]' END"
+_PUBLIC_WHERE = (
+    "m.status IN ('uploaded','purged','downloaded','uploading')",
+    "EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = m.id AND h.status = 'uploaded')",
 )
 
 
@@ -214,6 +238,10 @@ class Db:
             if int(self.scalar("PRAGMA user_version", default=0) or 0) < 1:
                 self.execute("UPDATE media SET repairs = 2 WHERE status = 'failed' AND repairs = 0")
                 self.execute("PRAGMA user_version = 1")
+            if "tags_canon" not in media_columns:
+                # The canonical tag list, as JSON, so SQL can count and match
+                # tags without re-reading 60k rows in Python on every request.
+                self.execute("ALTER TABLE media ADD COLUMN tags_canon TEXT NOT NULL DEFAULT ''")
             if "started_at" not in columns:
                 self.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''")
                 # Attempts already running get a fresh window from now, not from
@@ -221,6 +249,9 @@ class Db:
                 self.execute(
                     "UPDATE jobs SET started_at = updated_at WHERE status = 'running' AND started_at = ''"
                 )
+        # The tag table changes with the site, so the stored column is rebuilt
+        # once per version, outside the write lock of the schema pass.
+        self.ensure_tags()
 
     def close(self) -> None:
         conn = getattr(self._local, "conn", None)
@@ -381,7 +412,7 @@ class Db:
         title = html.unescape(title or "").strip()
         cur = self.execute(
             "INSERT INTO media(id, page_url, site_id, title, source, thumb_url, status, url, tags, kind, "
-            "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "tags_canon, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(page_url) DO NOTHING",
             (
                 media_id,
@@ -394,6 +425,7 @@ class Db:
                 stream_url,
                 tags,
                 kind,
+                tagtable.store(tags, title, source),
                 now,
                 now,
             ),
@@ -445,6 +477,60 @@ class Db:
             return
         args.extend([utcnow(), media_id])
         self.execute(f"UPDATE media SET {', '.join(sets)}, updated_at = ? WHERE id = ?", args)
+        if "tags" in fields or "title" in fields:
+            self.refresh_tags(media_id)
+
+    def refresh_tags(self, media_id: int) -> None:
+        row = self.one("SELECT tags, title, source FROM media WHERE id = ?", (int(media_id),))
+        if not row:
+            return
+        self.execute(
+            "UPDATE media SET tags_canon = ? WHERE id = ?",
+            (tagtable.store(row.get("tags") or "", row.get("title") or "", row.get("source") or ""), int(media_id)),
+        )
+
+    def ensure_tags(self, force: bool = False) -> int:
+        """Rebuild ``tags_canon`` for rows the current tag table has not seen.
+
+        Runs once per :data:`tagtable.TAGS_VERSION`, and again for any row written
+        by an older process, so a taxonomy change reaches all 60k rows on the
+        next start without a separate migration.
+        """
+        version = str(self.setting_raw("tags_version") or "")
+        stale = force or version != str(tagtable.TAGS_VERSION)
+        updated = 0
+        last_id = 0
+        while True:
+            clause = "id > ?" if stale else "id > ? AND tags_canon = ''"
+            rows = self.query(
+                f"SELECT id, tags, title, source, tags_canon FROM media WHERE {clause} ORDER BY id LIMIT 2000",
+                (last_id,),
+            )
+            if not rows:
+                break
+            changed, same = [], []
+            for row in rows:
+                value = tagtable.store(
+                    row.get("tags") or "", row.get("title") or "", row.get("source") or ""
+                )
+                if value == (row.get("tags_canon") or ""):
+                    same.append((value, int(row["id"])))
+                else:
+                    changed.append((value, int(row["id"])))
+            with self._write_lock:
+                conn = self.conn()
+                conn.executemany("UPDATE media SET tags_canon = ? WHERE id = ?", same)
+                # A changed tag list has to reach the cloud copy as well, so the
+                # row goes back in the sync queue instead of waiting for an edit.
+                conn.executemany(
+                    "UPDATE media SET tags_canon = ?, synced_at = '' WHERE id = ?", changed
+                )
+                conn.commit()
+            updated += len(changed)
+            last_id = int(rows[-1]["id"])
+        if stale:
+            self.set_setting("tags_version", str(tagtable.TAGS_VERSION))
+        return updated
 
     def mark_uploading(self, media_id: int) -> None:
         """Note work in progress without undoing a mirror set that just settled.
@@ -700,6 +786,19 @@ class Db:
             "embed = excluded.embed, page = excluded.page, thumb = excluded.thumb, "
             "status = excluded.status, error = excluded.error, updated_at = excluded.updated_at",
             (media_id, host, remote_id, url, embed, page, thumb, status, error, utcnow()),
+        )
+
+    def set_host_error(self, media_id: int, host: str, error: str, *, status: str | None = None) -> None:
+        """Touch a mirror's note without rewriting the links it holds."""
+        if status is None:
+            self.execute(
+                "UPDATE media_hosts SET error = ?, updated_at = ? WHERE media_id = ? AND host = ?",
+                (error, utcnow(), media_id, host),
+            )
+            return
+        self.execute(
+            "UPDATE media_hosts SET error = ?, status = ?, updated_at = ? WHERE media_id = ? AND host = ?",
+            (error, status, utcnow(), media_id, host),
         )
 
     def clear_host(self, media_id: int, host: str) -> None:
@@ -1320,22 +1419,23 @@ class Db:
         sort: str = "latest",
     ) -> tuple[list[dict[str, Any]], int]:
         """Catalogue rows: media with at least one mirrored host."""
-        where = [
-            "m.status IN ('uploaded','purged','downloaded','uploading')",
-            "EXISTS (SELECT 1 FROM media_hosts h WHERE h.media_id = m.id AND h.status = 'uploaded')",
-        ]
+        where = list(_PUBLIC_WHERE)
         args: list[Any] = []
         if q:
-            where.append("m.title LIKE ?")
-            args.append(f"%{q}%")
+            where.append("(m.title LIKE ? OR m.tags LIKE ?)")
+            args.extend([f"%{q}%", f"%{q}%"])
         if tag:
-            where.append("(',' || lower(m.tags) || ',') LIKE ?")
-            args.append(f"%{tag.lower()}%")
+            # The site filters on the canonical tag, which the source spelling
+            # ("jav", "91porna", "big-boobs") never matches directly.
+            where.append(
+                f"EXISTS (SELECT 1 FROM json_each({_TAGS_JSON}) j WHERE lower(j.value) = lower(?))"
+            )
+            args.append(tag)
         clause = " AND ".join(where)
         order = {
             "latest": "m.created_at DESC, m.id DESC",
             "old": "m.created_at ASC, m.id ASC",
-            "best": "m.views DESC, m.remote_views DESC, m.id DESC",
+            "best": f"{_POPULAR_EXPR} DESC, m.id DESC",
             "top": f"{_RANK_EXPR} DESC, m.id DESC",
         }.get(sort, "m.created_at DESC, m.id DESC")
         total = int(self.scalar(f"SELECT COUNT(*) FROM media m WHERE {clause}", args, default=0))
@@ -1383,17 +1483,43 @@ class Db:
         return out
 
     def tag_counts(self, limit: int = 24) -> list[dict[str, Any]]:
-        counts: dict[str, int] = {}
-        for row in self.query(
-            "SELECT tags FROM media WHERE status IN ('uploaded','purged','downloaded','uploading') "
-            "AND tags != ''"
-        ):
-            for tag in str(row["tags"]).split(","):
-                tag = tag.strip().lower()
-                if tag:
-                    counts[tag] = counts.get(tag, 0) + 1
-        ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-        return [{"tag": tag, "count": count} for tag, count in ordered[:limit]]
+        """Canonical tags by number of playable videos, for the chip row."""
+        cached = getattr(self, "_tag_cache", None)
+        stamp = time.monotonic()
+        if cached and stamp - cached[0] < 120 and cached[2] >= limit:
+            return cached[1][:limit]
+        clause = " AND ".join(_PUBLIC_WHERE)
+        rows = self.query(
+            "SELECT j.value AS tag, COUNT(*) AS n FROM media m, "
+            f"json_each({_TAGS_JSON}) j "
+            f"WHERE {clause} GROUP BY j.value ORDER BY n DESC, j.value ASC LIMIT ?",
+            (max(24, int(limit)),),
+        )
+        counts = [{"tag": str(row["tag"]), "count": int(row["n"])} for row in rows]
+        self._tag_cache = (stamp, counts, max(24, int(limit)))
+        return counts[:limit]
+
+    def related(self, media_id: int, limit: int = 12) -> list[dict[str, Any]]:
+        """Videos sharing the most canonical tags with one, newest and best first."""
+        row = self.one("SELECT tags_canon FROM media WHERE id = ?", (int(media_id),))
+        if not row:
+            return []
+        mine = tagtable.load(row.get("tags_canon"))[:6]
+        limit = max(1, min(24, int(limit)))
+        clause = " AND ".join(_PUBLIC_WHERE)
+        if not mine:
+            rows, _ = self.public_media(limit=limit, sort="top")
+            return rows
+        marks = ",".join("?" for _ in mine)
+        rows = self.query(
+            "SELECT * FROM ("
+            f"  SELECT m.*, (SELECT COUNT(*) FROM json_each({_TAGS_JSON}) j WHERE j.value IN ({marks})) AS shared,"
+            f"    ({_RANK_EXPR}) AS rank_score"
+            f"  FROM media m WHERE {clause} AND m.id != ?"
+            ") WHERE shared > 0 ORDER BY shared DESC, rank_score DESC, id DESC LIMIT ?",
+            (*mine, int(media_id), limit),
+        )
+        return rows
 
     def queue_overview(self, pending: int) -> dict[str, int]:
         jobs = self.job_counts()

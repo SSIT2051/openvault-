@@ -186,6 +186,28 @@ def install_hosters(mock: MockHTTP, prefix: str = "") -> dict[str, str]:
 
     mock.route("POST", f"{prefix}/dood/upload", dood_upload)
 
+    def dood_info(req: dict[str, Any]):
+        code = req["query"].get("file_code", "")
+        size = mock.state["files"].get("doodstream", {}).get(code)
+        if size is None:
+            return 200, {"result": []}, {}
+        return 200, {"result": [{"filecode": code, "size": str(size), "title": code}]}, {}
+
+    mock.route("GET", f"{prefix}/dood/file/info", dood_info)
+
+    def dood_remote(req: dict[str, Any]):
+        # Dood pulls the link itself: the file is on the account by the time the
+        # call answers, which is what the size poll is there to see.
+        url = req["query"].get("url", "")
+        if not url:
+            return 200, {"status": 200, "msg": "no url", "result": {}}, {}
+        code = f"doodr{len(mock.state['files'].get('doodstream', {})) + 1}"
+        mock.state["files"].setdefault("doodstream", {})[code] = 4096
+        mock.state.setdefault("remote_pulls", []).append(url)
+        return 200, {"status": 200, "msg": "OK", "result": {"filecode": code}}, {}
+
+    mock.route("GET", f"{prefix}/dood/upload/url", dood_remote)
+
     # --- Streamtape -------------------------------------------------------
     mock.route("GET", f"{prefix}/st/file/ul", lambda req: (200, {"result": {"url": f"{base}{prefix}/st/upload"}}, {}))
     mock.route("GET", f"{prefix}/st/file/delete", lambda req: (200, {"result": "ok"}, {}))

@@ -9,7 +9,6 @@
 /app.js*
   Cache-Control: public, max-age=31536000, immutable
 
-/upload.js*
   Cache-Control: public, max-age=31536000, immutable
 
 /analytics.js*

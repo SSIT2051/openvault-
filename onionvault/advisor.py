@@ -16,6 +16,7 @@ import json
 import re
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 
 import requests
 
@@ -92,6 +93,10 @@ def guess(text: str | None) -> dict:
         if re.search(pattern, body):
             return {"action": action, "reason": errors.first_line(text), "confidence": 0.35, "source": "rule"}
     return {"action": "retry", "reason": errors.first_line(text) or "unknown fault", "confidence": 0.2, "source": "rule"}
+
+
+# 503 is the model being over capacity and 429 is our own rate; both pass.
+OVERLOADED = (429, 500, 502, 503, 504)
 
 
 class Advisor:
@@ -251,13 +256,48 @@ class Advisor:
             "signature": sig,
         }
 
+    def _post(self, body: dict, *, timeout: int):
+        return requests.post(
+            f"{self.base_url()}/models/{self.model()}:generateContent",
+            headers={
+                "x-goog-api-key": self.settings.str("gemini_api_key"),
+                "content-type": "application/json",
+            },
+            data=json.dumps(body),
+            timeout=timeout,
+        )
+
+    def _cooling(self) -> bool:
+        """A model that just refused is not asked again for a while."""
+        until = self.settings.str("ai_down_until")
+        if not until:
+            return False
+        try:
+            return datetime.fromisoformat(until) > datetime.now(UTC)
+        except ValueError:
+            return False
+
+    def _note_busy(self, status: int) -> None:
+        if status not in OVERLOADED:
+            return
+        hits = self.settings.int("ai_busy_hits") + 1
+        minutes = min(180, 15 * 2 ** (hits - 1))
+        self.settings.set_many({
+            "ai_busy_hits": str(hits),
+            "ai_down_until": (datetime.now(UTC) + timedelta(minutes=minutes)).isoformat(timespec="seconds"),
+        })
+
+    def _note_ok(self) -> None:
+        if self.settings.int("ai_busy_hits") or self.settings.str("ai_down_until"):
+            self.settings.set_many({"ai_busy_hits": "0", "ai_down_until": ""})
+
     def summary(self, snapshot: dict, *, actions: list[str]) -> dict | None:
         """One plain-language report over a snapshot of the pipeline.
 
         Optional like every other call: no key, no budget or a broken answer
         returns None and the caller shows the numbers alone.
         """
-        if not self.configured() or not self._within_budget():
+        if not self.configured() or not self._within_budget() or self._cooling():
             return None
         prompt = json.dumps(
             {"snapshot": snapshot, "repair_actions": actions},
@@ -275,18 +315,17 @@ class Advisor:
             },
         }
         try:
-            reply = requests.post(
-                f"{self.base_url()}/models/{self.model()}:generateContent",
-                headers={
-                    "x-goog-api-key": self.settings.str("gemini_api_key"),
-                    "content-type": "application/json",
-                },
-                data=json.dumps(body),
-                timeout=max(5, self.settings.int("ai_timeout_seconds")),
-            )
+            reply = self._post(body, timeout=max(5, self.settings.int("ai_timeout_seconds")))
+            if reply.status_code in OVERLOADED:
+                # The model is busy, not broken: wait once, then leave it alone
+                # for a while instead of failing the same way every hour.
+                time.sleep(4)
+                reply = self._post(body, timeout=max(5, self.settings.int("ai_timeout_seconds")))
             if reply.status_code >= 400:
-                self.db.event("ai", f"report answered {reply.status_code}", level="warn")
+                self._note_busy(reply.status_code)
+                self.db.event("ai", f"report answered {reply.status_code}", level="info")
                 return None
+            self._note_ok()
             text = reply.json()["candidates"][0]["content"]["parts"][0]["text"]
             data = json.loads(text)
         except Exception as exc:

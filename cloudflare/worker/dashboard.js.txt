@@ -504,6 +504,12 @@
       loadHosts();
     });
 
+    el('host-rebalance').addEventListener('click', async () => {
+      const result = await api('/api/hosts/rebalance', { method: 'POST', body: '{}' });
+      alert(JSON.stringify(result.result || result));
+      loadHosts();
+    });
+
     el('settings-save').addEventListener('click', saveSettings);
 
     el('cloud-bootstrap-supabase').addEventListener('click', async () => {

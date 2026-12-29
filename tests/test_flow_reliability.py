@@ -144,8 +144,9 @@ def test_an_inconclusive_verification_is_not_a_failure(state):
     rows = state.db.hosts_for(media_id)
     assert rows["byse"]["status"] == "uploaded"
     assert all(row["status"] == "uploaded" for row in rows.values())
-    warnings = state.db.query("SELECT message FROM events WHERE level = 'warn' AND kind = 'upload'")
-    assert any("inconclusive" in row["message"] for row in warnings)
+    # The copy is kept, but it is on probation: the note is what the later
+    # sweep in hosts.verify_pending reads to ask the hoster a second time.
+    assert rows["byse"]["error"] == "unverified"
 
 
 def test_verification_says_missing_and_the_row_stays(state):

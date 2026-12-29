@@ -23,19 +23,15 @@
   {"@context":"https://schema.org","@type":"WebSite","name":"OnionVault","url":"https://onionvault-web.pages.dev/","potentialAction":{"@type":"SearchAction","target":"https://onionvault-web.pages.dev/?q={search_term_string}","query-input":"required name=search_term_string"}}
   </script>
   <link rel="preconnect" href="https://onionvault-api.pns2051gaimer.workers.dev" crossorigin>
-  <link rel="stylesheet" href="/style.css?v=12">
+  <link rel="stylesheet" href="/style.css?v=13">
 </head>
 <body>
   <div class="top-bar">
     <div class="row">
       <a href="/" class="hide-sm">Home</a>
-      <a href="/upload" class="hide-sm">Upload</a>
       <a href="/status" class="hide-sm">Status</a>
       <span class="spacer"></span>
-      <a class="upload-link" href="/upload">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        Upload video
-      </a>
+      <span class="top-note">Curated library · 18+</span>
     </div>
   </div>
 
@@ -53,20 +49,16 @@
       </form>
       <div class="header-actions">
         <a class="btn ghost" href="/status">Status</a>
-        <a class="btn" href="/upload">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7 9m5-5 5 5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          Upload
-        </a>
       </div>
     </div>
     <nav class="main-nav" aria-label="Browse">
       <div class="row">
         <ul>
           <li><a class="is-active" href="/">Home</a></li>
+          <li><button type="button" data-nav="top">Trending now</button></li>
           <li><button type="button" data-nav="latest">Latest videos</button></li>
-          <li><button type="button" data-nav="best">Most popular</button></li>
+          <li><button type="button" data-nav="best">Top picks</button></li>
           <li><button type="button" data-nav="tag">Categories</button></li>
-          <li><a href="/upload">Upload</a></li>
           <li><a href="/status">Status</a></li>
         </ul>
       </div>
@@ -89,7 +81,7 @@
 
       <section class="section" id="results-section">
         <div class="section-head">
-          <h1 id="result-title">Latest videos</h1>
+          <h1 id="result-title">Trending now</h1>
           <button class="btn" type="button" id="clear-filters" hidden>Clear filters</button>
         </div>
         <p class="section-sub" id="result-label">Loading videos…</p>
@@ -131,16 +123,25 @@
 
       <section class="section is-loading" id="popular-section">
         <div class="section-head">
-          <h2>Most popular</h2>
+          <h2>Top picks</h2>
           <button class="btn" type="button" data-more="best">More videos</button>
         </div>
+        <p class="section-sub">Videos carried by the most hosters — they keep playing when one goes down.</p>
         <div class="grid" id="popular-grid"></div>
+      </section>
+
+      <section class="section is-loading" id="fresh-section">
+        <div class="section-head">
+          <h2>New this week</h2>
+          <button class="btn" type="button" data-more="latest">More videos</button>
+        </div>
+        <div class="grid" id="fresh-grid"></div>
       </section>
     </main>
 
     <aside class="widget-area">
       <section class="widget is-loading">
-        <div class="widget-head">Most viewed</div>
+        <div class="widget-head">Trending now</div>
         <div class="widget-body">
           <ul class="mini-list" id="mini-list"></ul>
         </div>
@@ -152,12 +153,12 @@
         </div>
       </section>
       <section class="widget">
-        <div class="widget-head">Upload a video</div>
+        <div class="widget-head">How the library is built</div>
         <div class="widget-body">
-          <p style="margin:0 0 12px;color:#ccc;font-size:13px;line-height:1.6">
-            Your video is published on Streamtape and Doodstream, then listed in the library.
+          <p style="margin:0;color:#ccc;font-size:13px;line-height:1.7">
+            Every title is mirrored on four independent hosters, so one dead service
+            never takes a video down. The player picks a working mirror for you.
           </p>
-          <a class="btn" href="/upload" style="width:100%">Upload a video</a>
         </div>
       </section>
     </aside>
@@ -173,13 +174,12 @@
         <h3>Browse</h3>
         <a href="/?sort=top">Trending now</a>
         <a href="/?sort=latest">Latest videos</a>
-        <a href="/?sort=best">Most popular</a>
+        <a href="/?sort=best">Top picks</a>
         <a href="/?sort=old">Oldest</a>
         <a href="/status">Library status</a>
       </div>
       <div>
         <h3>Site</h3>
-        <a href="/upload">Upload a video</a>
         <a href="/privacy.html">Privacy</a>
         <a href="/terms.html">Terms</a>
         <a href="/dmca.html">DMCA</a>
@@ -233,11 +233,15 @@
         </div>
       </div>
       <div class="player-tags" id="player-tags"></div>
+      <div class="player-related" id="player-related" hidden>
+        <h3>Related videos</h3>
+        <div class="related-grid" id="related-grid"></div>
+      </div>
     </div>
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=20" defer></script>
+  <script src="/app.js?v=23" defer></script>
   <script src="/analytics.js" defer></script>
 </body>
 </html>

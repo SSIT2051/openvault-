@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from . import tags
 from .config import Settings
 from .db import Db, utcnow
 
@@ -253,6 +254,8 @@ class CloudSync:
             "page_url": media.get("page_url") or "",
             "title": media.get("title") or "",
             "tags": media.get("tags") or "",
+            "tags_canon": media.get("tags_canon")
+            or tags.store(media.get("tags") or "", media.get("title") or "", media.get("source") or ""),
             "filename": media.get("filename") or "",
             "status": media.get("status") or "pending",
             "kind": media.get("kind") or "stream",
@@ -289,6 +292,7 @@ class CloudSync:
             "page_url": row.get("page_url") or "",
             "title": row.get("title") or "",
             "tags": row.get("tags") or "",
+            "tags_canon": row.get("tags_canon") or "",
             "filename": row.get("filename") or "",
             "status": row.get("status") or "pending",
             "kind": row.get("kind") or "stream",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -79,6 +80,96 @@ class DoodstreamClient(HostClient):
         except HostError:
             return False
         return True
+
+    def info(self, remote_id: str) -> dict[str, Any] | None:
+        """One row from the account listing, or None when Dood does not know it."""
+        if not self.configured() or not remote_id:
+            return None
+        payload = self._get_json(f"{self.api()}/file/info", key=self.key(), file_code=remote_id)
+        result = payload.get("result")
+        items = result if isinstance(result, list) else [result]
+        for item in items:
+            if isinstance(item, dict) and (item.get("filecode") or item.get("file_code")):
+                return item
+        return None
+
+    def copy_alive(self, remote_id: str) -> bool | None:
+        """A file the account lists with a size is a file that plays.
+
+        The embed page is behind Turnstile, so a page probe says nothing here;
+        the API listing is the only honest witness.
+        """
+        try:
+            item = self.info(remote_id)
+        except HostError as exc:
+            return False if exc.status == 404 else None
+        if item is None:
+            return False
+        return as_int(item.get("size")) > 0
+
+    def upload_remote(self, urls: str | list[str], *, title: str = "", wait: int = 600) -> UploadResult:
+        """Let Dood pull the file from a link on another hoster.
+
+        Dood fetches in the background and answers a code straight away, so the
+        wait is what turns "accepted" into "the bytes arrived": a code whose
+        size stays zero is a pull that failed, not a copy.
+        """
+        if not self.configured():
+            raise HostError(self.host, "api key not configured")
+        candidates = [urls] if isinstance(urls, str) else list(urls)
+        problems: list[str] = []
+        for url in candidates:
+            if not url:
+                continue
+            try:
+                payload = self._get_json(f"{self.api()}/upload/url", params={"key": self.key(), "url": url})
+            except HostError as exc:
+                problems.append(str(exc)[:120])
+                continue
+            result = payload.get("result")
+            code = ""
+            if isinstance(result, dict):
+                code = str(result.get("filecode") or result.get("file_code") or "")
+            elif isinstance(result, str):
+                code = result
+            if not code:
+                problems.append(str(payload.get("msg") or payload)[:120])
+                continue
+            if not self._wait_size(code, wait):
+                self.delete(code)
+                problems.append("pull produced no bytes")
+                continue
+            return UploadResult(
+                host=self.host,
+                remote_id=code,
+                url=f"{self.domain()}/e/{code}",
+                embed=f"https://doodstream.com/e/{code}",
+                page=f"{self.domain()}/d/{code}",
+            )
+        raise HostError(self.host, f"remote upload refused: {'; '.join(problems)[:200]}")
+
+    def _wait_size(self, code: str, seconds: int) -> bool:
+        deadline = time.time() + max(0, seconds)
+        while True:
+            try:
+                item = self.info(code)
+            except HostError:
+                item = None
+            if item and as_int(item.get("size")) > 0:
+                return True
+            if time.time() >= deadline:
+                return False
+            time.sleep(5)
+
+    def source_url(self, media: dict[str, Any], host_row: dict[str, Any]) -> str | None:
+        """Dood cannot seed a copy anywhere: it is a sink, not a source.
+
+        Both the player and the download page answer a Cloudflare Turnstile, so
+        there is no link this side can read. A copy on Doodstream is worth
+        keeping for viewers, but it never counts as a way to fill another
+        hoster: those rows have to be fetched from the page they came from.
+        """
+        return None
 
     def list_files(self, limit: int = 100) -> list[dict[str, Any]]:
         if not self.configured():

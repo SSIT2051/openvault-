@@ -4,7 +4,7 @@
   const API = 'https://onionvault-api.pns2051gaimer.workers.dev';
   const PAGE = 24;
   const JUNK = new Set(['hd', 'hq', 'full', 'free', 'new', 'latest', 'best', 'porn', 'sex', 'video', 'videos', 'watch', 'update', 'uncensored']);
-  const SORTS = { top: 'Trending now', latest: 'Latest videos', best: 'Most popular', old: 'Oldest' };
+  const SORTS = { top: 'Trending now', latest: 'Latest videos', best: 'Top picks', old: 'Oldest' };
   const DEFAULT_SORT = 'top';
   const state = { q: '', tag: '', sort: DEFAULT_SORT, page: 1, pages: 1, items: [], home: true };
 
@@ -25,11 +25,16 @@
   const featured = el('featured');
   const popularSection = el('popular-section');
   const popularGrid = el('popular-grid');
+  const freshSection = el('fresh-section');
+  const freshGrid = el('fresh-grid');
+  const relatedBox = el('player-related');
+  const relatedGrid = el('related-grid');
   const miniList = el('mini-list');
   const catList = el('cat-list');
   const toastEl = el('toast');
 
   let seq = 0;
+  let relatedSeq = 0;
   let toastTimer = 0;
   let slideTimer = 0;
   let activeItem = null;
@@ -77,8 +82,8 @@
 
   function tags(items) {
     return (items || []).filter((t) => {
-      const tag = String(t || '').trim().toLowerCase();
-      return tag && tag.length < 20 && !JUNK.has(tag) && /^[\x20-\x7e]+$/.test(tag);
+      const tag = String(t || '').trim();
+      return tag && tag.length < 24 && !JUNK.has(tag.toLowerCase());
     });
   }
 
@@ -182,9 +187,7 @@
 
     const meta = document.createElement('p');
     meta.className = 'card-meta';
-    const bits = [];
-    if (Number(item.views) > 0) bits.push(`${count(item.views)} views`);
-    bits.push(ago(item.created_at) || 'new');
+    const bits = [ago(item.created_at) || 'new'];
     const hosts = mirrors(item).length;
     if (hosts) bits.push(`${hosts} mirror${hosts > 1 ? 's' : ''}`);
     meta.textContent = bits.join(' · ');
@@ -215,7 +218,7 @@
     h3.textContent = clean(item.title) || 'Untitled video';
     const meta = document.createElement('span');
     meta.className = 'mini-meta';
-    meta.textContent = `${count(item.views)} views`;
+    meta.textContent = tags(item.tags).slice(0, 2).join(' · ') || ago(item.created_at);
     const body = document.createElement('div');
     body.append(h3, meta);
 
@@ -286,6 +289,7 @@
       empty.hidden = data.total !== 0;
       loadMore.hidden = data.page >= data.pages || data.total === 0;
       clearFilters.hidden = !(state.q || state.tag || state.sort !== DEFAULT_SORT);
+      syncExtras();
       if (reset) setHash();
     } catch (error) {
       if (ticket !== seq) return;
@@ -297,42 +301,72 @@
     }
   }
 
-  async function loadSidebar() {
+  // The home page is three answers to three questions: what is worth opening
+  // now (ranked feed), what is safest to open (most hosters), and what is new.
+  // Each one is its own request, so a slow one never blanks the others.
+  async function loadSections() {
     const widget = miniList.closest('.widget');
-    const categories = catList.closest('.widget');
-    if (widget) widget.classList.add('is-loading');
-    if (categories) categories.classList.add('is-loading');
-    try {
-      const best = await getJSON('/api/public/catalog?limit=12&sort=best');
-      const items = best.items || [];
-      miniList.replaceChildren();
-      items.slice(0, 5).forEach((item) => miniList.append(mini(item)));
-      popularGrid.replaceChildren();
-      items.slice(0, 8).forEach((item) => popularGrid.append(card(item, false)));
-      popularSection.hidden = !items.length;
-      if (widget) widget.hidden = !items.length;
-    } catch (error) {
-      popularSection.hidden = true;
-      if (widget) widget.hidden = true;
-    }
-    popularSection.classList.remove('is-loading');
-    if (widget) widget.classList.remove('is-loading');
-    if (categories) categories.classList.remove('is-loading');
+    const sections = [
+      { box: popularSection, grid: popularGrid, sort: 'best', limit: 8 },
+      { box: freshSection, grid: freshGrid, sort: 'latest', limit: 8 },
+    ];
+    sections.forEach(({ box }) => box && box.classList.add('is-loading'));
+    await Promise.all([
+      (async () => {
+        try {
+          const data = await getJSON('/api/public/catalog?limit=6&sort=top');
+          const items = data.items || [];
+          miniList.replaceChildren();
+          items.slice(0, 5).forEach((item) => miniList.append(mini(item)));
+          if (widget) widget.hidden = !items.length;
+        } catch (error) {
+          if (widget) widget.hidden = true;
+        }
+        if (widget) widget.classList.remove('is-loading');
+      })(),
+      ...sections.map(async ({ box, grid, sort, limit }) => {
+        try {
+          const data = await getJSON(`/api/public/catalog?limit=${limit}&sort=${sort}`);
+          const items = data.items || [];
+          grid.replaceChildren();
+          items.forEach((item) => grid.append(card(item, false)));
+          if (box) {
+            box.dataset.empty = items.length ? '' : '1';
+            box.hidden = !items.length;
+          }
+        } catch (error) {
+          if (box) box.hidden = true;
+        }
+        if (box) box.classList.remove('is-loading');
+      }),
+    ]);
+    syncExtras();
+  }
+
+  // The strips below the feed answer "what else is there", which is noise under
+  // a search result or a category page.
+  function syncExtras() {
+    const filtered = Boolean(state.q || state.tag);
+    [popularSection, freshSection].forEach((box) => {
+      if (!box) return;
+      box.hidden = filtered || box.dataset.empty === '1';
+    });
   }
 
   async function loadHome() {
     if (state.q || state.tag) {
       featured.hidden = true;
+      featured.classList.remove('is-loading');
       return;
     }
     try {
-      // The ranked feed, not the eight newest rows: the newest rows are the ones
-      // least likely to have a picture, which left the slider with two slides.
-      // The slides are drawn straight away: a probe of every candidate picture
-      // held the largest image back by a second, and a slide whose picture
-      // fails keeps its own gradient and title.
-      const ranked = await getJSON('/api/public/catalog?limit=24&sort=top');
-      renderSlider((ranked.items || []).filter((item) => item.thumb).slice(0, 6));
+      // The hero needs a picture: a slide with only a gradient is a blank band.
+      // The ranked feed is asked for more rows than slides because the newest
+      // and best-ranked rows are the ones most likely to have no poster yet.
+      const ranked = await getJSON('/api/public/catalog?limit=36&sort=top');
+      const items = ranked.items || [];
+      const pictured = items.filter((item) => item.has_thumb);
+      renderSlider((pictured.length >= 3 ? pictured : items).slice(0, 6));
     } catch (error) {
       featured.hidden = true;
       featured.classList.remove('is-loading');
@@ -351,6 +385,9 @@
       const slide = document.createElement('a');
       slide.className = 'slide';
       slide.href = '/?v=' + item.id;
+      const hue = (Number(item.id) * 47) % 360;
+      slide.style.background =
+        `linear-gradient(135deg, hsl(${hue} 30% 20%) 0%, hsl(${(hue + 40) % 360} 32% 11%) 100%)`;
       slide.addEventListener('click', (event) => {
         event.preventDefault();
         open(item);
@@ -378,7 +415,8 @@
       h2.textContent = clean(item.title) || 'Untitled video';
       const meta = document.createElement('p');
       const parts = [duration(item.duration) || 'HD'];
-      if (Number(item.views) > 0) parts.push(`${count(item.views)} views`);
+      const lead = tags(item.tags)[0];
+      if (lead) parts.push(lead);
       const mirrorCount = mirrors(item).length;
       if (mirrorCount) parts.push(`${mirrorCount} mirror${mirrorCount > 1 ? 's' : ''}`);
       meta.textContent = parts.join(' · ');
@@ -402,8 +440,8 @@
       const data = await getJSON('/api/public/catalog/meta');
       const chips = (data.tags || [])
         .map((row) => ({ tag: String(row.tag || '').trim(), count: Number(row.count) || 0 }))
-        .filter((row) => row.tag && row.tag.length < 20 && /^[\x20-\x7e]+$/.test(row.tag) && !JUNK.has(row.tag.toLowerCase()))
-        .slice(0, 10);
+        .filter((row) => row.tag && row.tag.length < 24 && !JUNK.has(row.tag.toLowerCase()))
+        .slice(0, 12);
 
       tagList.replaceChildren();
       chips.forEach((row) => {
@@ -563,8 +601,10 @@
     if (!item) return;
     activeItem = item;
     el('player-title').textContent = clean(item.title) || 'Untitled video';
-    el('player-eyebrow').textContent = [Number(item.views) > 0 ? `${count(item.views)} views` : '', ago(item.created_at)]
-      .filter(Boolean).join(' · ');
+    el('player-eyebrow').textContent = [
+      tags(item.tags).slice(0, 2).join(' · '),
+      ago(item.created_at),
+    ].filter(Boolean).join(' · ');
     const list = mirrors(item);
     mirrorList = list;
     mirrorIndex = 0;
@@ -593,6 +633,7 @@
     });
     el('player').hidden = false;
     document.body.style.overflow = 'hidden';
+    loadRelated(item);
     if (!list.length) {
       el('player-next').hidden = true;
       settleAllMirrors();
@@ -600,6 +641,25 @@
     }
     const saved = localStorage.getItem('ov_source');
     play(list.find((source) => source.key === saved) || list[0]);
+  }
+
+  // Related videos: the same canonical tags, ranked. A viewer who finishes a
+  // clip should not have to go back to the grid to find the next one.
+  async function loadRelated(item) {
+    if (!relatedBox || !relatedGrid) return;
+    relatedBox.hidden = true;
+    relatedGrid.replaceChildren();
+    const ticket = ++relatedSeq;
+    try {
+      const data = await getJSON('/api/public/catalog/' + encodeURIComponent(item.id) + '/related?limit=12');
+      if (ticket !== relatedSeq || !activeItem || activeItem.id !== item.id) return;
+      const items = (data.items || []).filter((row) => Number(row.id) !== Number(item.id)).slice(0, 8);
+      if (!items.length) return;
+      items.forEach((row) => relatedGrid.append(card(row, false)));
+      relatedBox.hidden = false;
+    } catch (error) {
+      /* the player works without the strip */
+    }
   }
 
   function closePlayer() {
@@ -731,8 +791,8 @@
     readQuery();
     loadMeta();
     load(true);
-    loadSidebar();
-    if (state.home) loadHome();
+    loadSections();
+    loadHome();
     const fromHash = location.hash.startsWith('#v=') ? location.hash.slice(3) : '';
     const fromQuery = new URLSearchParams(location.search).get('v') || '';
     if (fromHash || fromQuery) openById(fromHash || fromQuery);

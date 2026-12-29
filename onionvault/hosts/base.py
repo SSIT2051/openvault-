@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -116,6 +117,22 @@ class HostClient:
         except requests.RequestException:
             return None
 
+    def confirm(self, result: UploadResult, *, attempts: int = 3) -> bool | None:
+        """Is the copy really there? Ask again, then ask the account listing.
+
+        One probe that timed out used to be recorded as "inconclusive", which
+        left a mirror in the catalogue that nobody had seen answer. The page is
+        probed a few times with a growing pause, and when the link still will
+        not say, the hoster's own listing is the second witness.
+        """
+        for attempt in range(max(1, attempts)):
+            verdict = self.verify(result)
+            if verdict is not None:
+                return verdict
+            if attempt + 1 < attempts:
+                time.sleep(2 ** attempt)
+        return self.copy_alive(result.remote_id)
+
     def copy_alive(self, remote_id: str) -> bool | None:
         """Is a published copy still there? None when the check cannot tell."""
         return None
@@ -145,9 +162,13 @@ class HostClient:
 
     # --------------------------------------------------------------- helpers
 
-    def _get_json(self, url: str, **params: Any) -> dict[str, Any]:
+    def _get_json(self, url: str, *, params: dict[str, Any] | None = None, **kw: Any) -> dict[str, Any]:
+        # A query parameter can be called "url" (Doodstream's remote upload),
+        # which a bare **kwargs signature would collide with.
+        query = dict(params or {})
+        query.update(kw)
         try:
-            resp = self.http.get(url, params=params, timeout=self.timeout)
+            resp = self.http.get(url, params=query, timeout=self.timeout)
         except requests.RequestException as exc:
             raise HostError(self.host, str(exc)[:200]) from exc
         if resp.status_code == 429:

@@ -64,6 +64,21 @@ DEFAULTS: dict[str, Any] = {
     # It waits until no new content is queued, and it never runs for the
     # fallback hosters, whose copies are the cheapest to lose.
     "repair_download_requires_idle": True,
+    # Rebalancing spreads a title onto the hosters that are missing it, in the
+    # cheapest order: Doodstream and Byse pull the link themselves, Streamtape
+    # and UpVid need the bytes relayed, so the relay budget is what keeps the
+    # uplink from being spent on copies nobody is waiting for.
+    "rebalance_enabled": True,
+    "rebalance_per_tick": 4,
+    "rebalance_interval_seconds": 900,
+    "rebalance_min_copies": 3,
+    "rebalance_relay_mb": 1200.0,
+    "rebalance_relay_max_mb": 800.0,
+    # A row that exists only on Doodstream cannot be read back (Turnstile), so
+    # it is downloaded again from the page it came from. That is a full crawl
+    # plus a full download, hence one per pass by default.
+    "rebalance_refetch": True,
+    "rebalance_refetch_per_tick": 1,
     "ghost_part_hours": "6",
     "max_file_gb": 10.0,
     "delete_after_upload": True,

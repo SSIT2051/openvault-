@@ -531,6 +531,46 @@ def release_unfetchable(db: Db, *, limit: int = 200) -> int:
         released += 1
     return released
 
+def verify_pending(
+    db: Db,
+    settings: Settings,
+    host_clients: dict[str, HostClient] | None = None,
+    *,
+    limit: int = 25,
+) -> dict[str, int]:
+    """Ask the hoster again about copies that were recorded unconfirmed.
+
+    A link that would not answer at upload time is not proof of a dead file,
+    and neither is the reverse: the account listing is asked a second time, so a
+    mirror either earns its place or is marked gone instead of sitting in the
+    catalogue on probation for ever.
+    """
+    host_clients = host_clients or clients(settings)
+    rows = db.query(
+        "SELECT media_id, host, remote_id FROM media_hosts "
+        "WHERE status = 'uploaded' AND error = 'unverified' AND remote_id != '' "
+        "ORDER BY updated_at ASC LIMIT ?",
+        (int(limit),),
+    )
+    out = {"confirmed": 0, "gone": 0, "unknown": 0}
+    for row in rows:
+        host = str(row["host"])
+        client = host_clients.get(host)
+        if client is None or not client.configured():
+            out["unknown"] += 1
+            continue
+        verdict = client.copy_alive(str(row["remote_id"]))
+        if verdict is True:
+            db.set_host_error(int(row["media_id"]), host, "")
+            out["confirmed"] += 1
+        elif verdict is False:
+            db.set_host_error(int(row["media_id"]), host, "gone: the hoster no longer lists it", status="failed")
+            out["gone"] += 1
+        else:
+            out["unknown"] += 1
+    return out
+
+
 # --------------------------------------------------------------------- counts
 
 

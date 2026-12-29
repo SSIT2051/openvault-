@@ -308,6 +308,44 @@ def test_the_ranked_feed_puts_pictures_first(anon, state, mock):
     assert [item["id"] for item in body["items"]][0] == pictured
 
 
+def test_public_catalog_speaks_canonical_tags(anon, state, mock):
+    """Cards show one word per idea, and never a view count."""
+    ids = _published(state, mock, 2)
+    state.db.update_media(ids[0], tags="jav,big-tits")
+
+    body = anon.get("/api/public/catalog", params={"limit": 2}).json()
+    items = {item["id"]: item for item in body["items"]}
+    assert items[ids[0]]["tags"] == ["Japanese", "Big Tits"]
+    assert items[ids[1]]["tags"] == ["Action", "HD"]
+    assert "views" not in items[ids[1]]
+
+    # The site filters on the canonical tag, never on the source spelling.
+    assert anon.get("/api/public/catalog", params={"tag": "Japanese"}).json()["total"] == 1
+    assert anon.get("/api/public/catalog", params={"tag": "jav"}).json()["total"] == 0
+
+
+def test_related_videos_share_canonical_tags(anon, state, mock):
+    ids = _published(state, mock, 3)
+    state.db.update_media(ids[2], tags="jav")
+
+    body = anon.get(f"/api/public/catalog/{ids[0]}/related").json()
+    assert body["id"] == ids[0]
+    got = [row["id"] for row in body["items"]]
+    assert ids[0] not in got, "a video is not related to itself"
+    assert ids[1] in got
+    assert ids[2] not in got, "no shared tag, no relation"
+
+    assert anon.get("/api/public/catalog/999999/related").json()["items"] == []
+
+
+def test_tags_backfill_fills_old_rows(state):
+    media_id = state.db.add_media("https://site/v/legacy", title="STARS-923 4K")
+    state.db.execute("UPDATE media SET tags_canon = '' WHERE id = ?", (media_id,))
+    assert state.db.ensure_tags() >= 1
+    row = state.db.media(media_id)
+    assert row["tags_canon"] == '["Japanese", "JAV", "4K"]'
+
+
 def test_cloud_endpoints_require_config(admin, state):
     assert admin.get("/api/cloud/status").json()["turso"]["ok"] is False
     assert admin.post("/api/cloud/sync").status_code == 400
@@ -342,7 +380,7 @@ def test_public_catalog_filters_and_item(anon, state, mock):
 
     meta = anon.get("/api/public/catalog/meta").json()
     assert meta["total"] == 2
-    assert any(tag["tag"] == "action" for tag in meta["tags"])
+    assert any(tag["tag"] == "Action" for tag in meta["tags"]), "tags are canonical"
 
     assert anon.get("/api/public/catalog/999999").status_code == 404
     public_status = anon.get("/api/public/status").json()

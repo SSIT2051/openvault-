@@ -109,19 +109,28 @@ async function tursoQuery(env, sql, args = []) {
   return (body.rows || []).map((row) => Object.fromEntries(row.map((cell, i) => [cols[i], tCell(cell)])));
 }
 __name(tursoQuery, "tursoQuery");
-var TURSO_FIELDS = "id,title,tags,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at";
+var TURSO_FIELDS = "id,title,tags,tags_canon,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at";
 var TURSO_MEDIA_FILTER = "(remote_code IS NOT NULL AND remote_code != '' OR streamtape_id IS NOT NULL AND streamtape_id != '' OR upvid_id IS NOT NULL AND upvid_id != '' OR vidmoly_id IS NOT NULL AND vidmoly_id != '' OR byse_id IS NOT NULL AND byse_id != '' OR byse_backup_id IS NOT NULL AND byse_backup_id != '')";
 // A ranked feed instead of "newest first": the home page drew its hero from
 // the eight latest rows, and most of those carry no picture yet, so the slider
 // showed two slides. Thumbs, mirrors, views and freshness are scored, and a
 // daily seed keeps the order from freezing on the same rows for weeks.
+// json_each raises on an empty string, and a row synced before the tag table ran
+// still holds one; the guard keeps one bad row from failing a whole page.
+var TAGS_JSON = "CASE WHEN json_valid(tags_canon) THEN tags_canon ELSE '[]' END";
+var MIRROR_COUNT =
+  "((streamtape_id IS NOT NULL AND streamtape_id != '') + (byse_id IS NOT NULL AND byse_id != '') + (upvid_id IS NOT NULL AND upvid_id != '') + (remote_code IS NOT NULL AND remote_code != ''))";
 var TURSO_RANK = [
-  "((thumb_url IS NOT NULL AND thumb_url != '') * 0.30)",
-  "((byse_id IS NOT NULL AND byse_id != '') * 0.10)",
-  "((streamtape_id IS NOT NULL AND streamtape_id != '') * 0.10)",
-  "(MIN(1.0, COALESCE(remote_views, 0) / 5000.0) * 0.15)",
-  "(MAX(0.0, 1.0 - (julianday('now') - julianday(created_at)) / 45.0) * 0.25)",
+  "((thumb_url IS NOT NULL AND thumb_url != '') * 0.20)",
+  `(MIN(1.0, ${MIRROR_COUNT} / 4.0) * 0.30)`,
+  "(MAX(0.0, 1.0 - (julianday('now') - julianday(created_at)) / 30.0) * 0.40)",
   "((((id * 2654435761) + (CAST(strftime('%j', 'now') AS INTEGER) * 7919)) % 1000) / 1000.0 * 0.10)"
+].join(" + ");
+// "Top picks" is the same score with the mirror set in front and no rotation.
+var TURSO_POPULAR = [
+  `(MIN(1.0, ${MIRROR_COUNT} / 4.0) * 0.55)`,
+  "(MAX(0.0, 1.0 - (julianday('now') - julianday(created_at)) / 60.0) * 0.25)",
+  "((thumb_url IS NOT NULL AND thumb_url != '') * 0.20)"
 ].join(" + ");
 function likeTerm(value) {
   return `%${String(value || "").replace(/[%_]/g, " ").trim()}%`;
@@ -147,17 +156,19 @@ async function tursoCatalog(env, url) {
   const where = [TURSO_MEDIA_FILTER];
   const args = [];
   if (q) {
-    where.push("(title LIKE ? OR tags LIKE ? OR filename LIKE ?)");
-    args.push(likeTerm(q), likeTerm(q), likeTerm(q));
+    where.push("(title LIKE ? OR tags LIKE ? OR filename LIKE ? OR tags_canon LIKE ?)");
+    args.push(likeTerm(q), likeTerm(q), likeTerm(q), likeTerm(q));
   }
   if (tag) {
-    where.push("tags LIKE ?");
-    args.push(likeTerm(tag));
+    // The site filters on the canonical tag; the stored column is a JSON array,
+    // so json_each turns it into one row per tag without a second query.
+    where.push(`EXISTS (SELECT 1 FROM json_each(${TAGS_JSON}) j WHERE lower(j.value) = lower(?))`);
+    args.push(tag);
   }
   const clause = where.join(" AND ");
   const order =
     sort === "old" ? "id ASC"
-    : sort === "best" ? "remote_views DESC, id DESC"
+    : sort === "best" ? `${TURSO_POPULAR} DESC, id DESC`
     : sort === "top" ? `${TURSO_RANK} DESC, id DESC`
     : "id DESC";
   const offset = (page - 1) * limit;
@@ -199,17 +210,13 @@ async function tursoCatalogMeta(env) {
         WHERE byse_id IS NOT NULL AND byse_id != '' AND streamtape_id IS NOT NULL AND streamtape_id != ''
           AND upvid_id IS NOT NULL AND upvid_id != ''`
     ),
-    tursoQuery(env, `SELECT tags FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER} ORDER BY id DESC LIMIT 800`)
+    tursoQuery(
+      env,
+      `SELECT j.value AS tag, COUNT(*) AS n FROM onionvault_media, json_each(${TAGS_JSON}) j
+        WHERE ${TURSO_MEDIA_FILTER} GROUP BY j.value ORDER BY n DESC, j.value ASC LIMIT 24`
+    )
   ]);
-  const counts = /* @__PURE__ */ new Map();
-  for (const row of tagRows) {
-    for (const raw of String(row.tags || "").split(",")) {
-      const tag = raw.trim().toLowerCase();
-      if (!tag || tag.length > 32) continue;
-      counts.set(tag, (counts.get(tag) || 0) + 1);
-    }
-  }
-  const tags = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24).map(([tag, count]) => ({ tag, count }));
+  const tags = tagRows.map((row) => ({ tag: String(row.tag), count: Number(row.n || 0) }));
   const row = slots[0] || {};
   const coverage = {
     hd1: Number(row.hd1 || 0),
@@ -304,20 +311,35 @@ function streamType(url) {
   return "video";
 }
 __name(streamType, "streamType");
+function tagList(row) {
+  const stored = String(row.tags_canon || "").trim();
+  if (stored) {
+    try {
+      const parsed = JSON.parse(stored);
+      if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+    } catch (err) {
+      // An older row: fall through to the source tags.
+    }
+  }
+  return String(row.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
+}
+__name(tagList, "tagList");
 function publicItem(row) {
   const id = Number(row.id);
   const item = {
     id,
     title: row.title || row.filename || "Untitled",
-    tags: String(row.tags || "").split(",").map((t) => t.trim()).filter(Boolean),
+    tags: tagList(row),
     filename: row.filename || "",
     source: sourceHost(row.source || row.page_url),
     site: sourceHost(row.source || row.page_url),
     page_url: row.page_url || "",
     size: Number(row.size || 0),
     duration: row.duration == null ? null : Number(row.duration),
-    views: Number(row.remote_views || 0),
     created_at: row.created_at,
+    // Whether a real poster exists: the hero shows only those, because the
+    // thumb route answers with a placeholder that makes a blank slide.
+    has_thumb: Boolean(row.thumb_url),
     // The route falls back to a placeholder of its own, and a 404 costs one
     // cached request, so every catalogue row may point at it.
     thumb: `/api/public/thumb/${id}`,
@@ -349,6 +371,30 @@ function publicItem(row) {
   return item;
 }
 __name(publicItem, "publicItem");
+async function tursoRelated(env, id, limit) {
+  const base = await tursoRowById(env, id);
+  if (!base) return null;
+  const mine = tagList(base).slice(0, 6);
+  const size = Math.max(1, Math.min(24, Number(limit) || 12));
+  if (!mine.length) {
+    const rows = await tursoQuery(
+      env,
+      `SELECT ${TURSO_FIELDS} FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER} ORDER BY ${TURSO_RANK} DESC LIMIT ${size}`
+    );
+    return rows;
+  }
+  const marks = mine.map(() => "?").join(",");
+  return tursoQuery(
+    env,
+    `SELECT * FROM (
+      SELECT ${TURSO_FIELDS}, (SELECT COUNT(*) FROM json_each(${TAGS_JSON}) j WHERE j.value IN (${marks})) AS shared,
+        (${TURSO_RANK}) AS rank_score
+      FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER} AND id != ?
+    ) WHERE shared > 0 ORDER BY shared DESC, rank_score DESC, id DESC LIMIT ${size}`,
+    [...mine, Number(id)]
+  );
+}
+__name(tursoRelated, "tursoRelated");
 async function rowById(env, id) {
   if (tursoReady(env)) return tursoRowById(env, id);
   const params = new URLSearchParams({
@@ -795,6 +841,20 @@ var index_default = {
           fallback.headers.set("x-onionvault-live-error", String(err?.message || err).slice(0, 180));
           return fallback;
         }
+      }
+      const related = url.pathname.match(/^\/api\/public\/catalog\/(\d+)\/related$/);
+      if (related) {
+        const cache = caches.default;
+        const key = cacheKey(request, 4);
+        const hit = await cache.match(key);
+        if (hit) return hit;
+        const rows = await tursoRelated(env, related[1], url.searchParams.get("limit"));
+        if (rows === null) return json({ ok: false, error: "not found" }, 404);
+        const resp = json({ items: rows.map(publicItem), id: Number(related[1]) });
+        const copy = new Response(resp.body, resp);
+        copy.headers.set("cache-control", "public, max-age=300, stale-while-revalidate=900");
+        if (ctx?.waitUntil) ctx.waitUntil(cache.put(key, copy.clone()));
+        return copy;
       }
       const one = url.pathname.match(/^\/api\/public\/catalog\/(\d+)$/);
       if (one) {

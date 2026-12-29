@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import errors, hosts, links, thumbs
+from . import errors, hosts, links, rebalance, thumbs
 from . import page as html_page
 from .advisor import Advisor
 from .config import Settings
@@ -97,6 +97,7 @@ class Pipeline:
                 "download": self._download_loop,
                 "upload": self._upload_loop,
                 "monitor": self._monitor_loop,
+                "rebalance": self._rebalance_loop,
             }[kind]
             for index in range(count):
                 thread = threading.Thread(
@@ -118,15 +119,20 @@ class Pipeline:
         self.start()
 
     def _desired_counts(self) -> dict[str, int]:
+        # Rebalancing copies between hosters, so it is not a crawl, download or
+        # upload worker: a box that was told to stop taking new work still has
+        # to be able to spread what it already published.
+        spread = 1 if self.settings.bool("rebalance_enabled") else 0
         if not self.settings.bool("local_workers_enabled"):
-            return {"crawl": 0, "download": 0, "upload": 0, "monitor": 1}
+            return {"crawl": 0, "download": 0, "upload": 0, "monitor": 1, "rebalance": spread}
         if self.settings.bool("sequential_mode"):
-            return {"crawl": 1, "download": 1, "upload": 1, "monitor": 1}
+            return {"crawl": 1, "download": 1, "upload": 1, "monitor": 1, "rebalance": spread}
         return {
             "crawl": self.settings.int("crawl_workers"),
             "download": self.settings.int("download_workers"),
             "upload": self.settings.int("upload_workers"),
             "monitor": max(1, self.settings.int("monitor_workers")),
+            "rebalance": 1 if self.settings.bool("rebalance_enabled") else 0,
         }
 
     # ----------------------------------------------------------------- loops
@@ -182,6 +188,35 @@ class Pipeline:
             except Exception as exc:
                 self.db.event("monitor", f"Monitor error: {exc}", level="warn")
             self.stop_event.wait(max(10, self.settings.int("maintenance_interval_seconds")))
+
+    def _rebalance_loop(self) -> None:
+        """Spread titles onto the thin hosters, one pass at a time.
+
+        The pass runs on this box because it already holds the hoster keys and
+        the disk budget; it sleeps between passes so a queue of fresh uploads
+        keeps the uplink first.
+        """
+        while not self.stop_event.is_set():
+            if not self.settings.bool("rebalance_enabled"):
+                self.stop_event.wait(60.0)
+                continue
+            try:
+                outcome = self.rebalance_tick()
+                if outcome.get("failed") or outcome.get("filled"):
+                    self.db.event("rebalance", f"Pass: {outcome}", meta=outcome)
+            except Exception as exc:
+                self.db.event("rebalance", f"Rebalance pass failed: {exc}", level="warn")
+            self.stop_event.wait(rebalance.sleep_seconds(self.settings))
+
+    def rebalance_tick(self) -> dict[str, Any]:
+        worker = rebalance.Rebalancer(
+            self.db,
+            self.settings,
+            self.storage,
+            clients=self.clients(),
+            scratch_dir=self.media_dir,
+        )
+        return worker.tick()
 
     # ------------------------------------------------------------------ jobs
 
@@ -622,12 +657,8 @@ class Pipeline:
                 self._maybe_purge(media_id)
             return status
 
-        verdict = client.verify(result)
-        if verdict is None:
-            self.db.event(
-                "upload", f"#{media_id} -> {host} uploaded, verification was inconclusive",
-                level="warn", meta={"media_id": media_id, "host": host},
-            )
+        verdict = client.confirm(result)
+        unverified = verdict is None
         if verdict is False:
             message = "upload could not be read back from the hoster"
             hosts.note_failure(self.settings, host, RuntimeError(message))
@@ -643,7 +674,7 @@ class Pipeline:
             return status
 
         hosts.note_success(self.settings, host)
-        self._record_upload(media_id, host, result)
+        self._record_upload(media_id, host, result, unverified=unverified)
         self.db.job_done(job_id)
         self._maybe_purge(media_id)
         return "done"
@@ -814,7 +845,10 @@ class Pipeline:
         self._maybe_purge(media_id)
         return out
 
-    def _record_upload(self, media_id: int, host: str, result) -> None:
+    def _record_upload(self, media_id: int, host: str, result, *, unverified: bool = False) -> None:
+        # An unconfirmed copy is recorded, not hidden: the hoster answered with
+        # a code, and the sweep in hosts.verify_pending asks again later. The
+        # note is what tells the dashboard the mirror is still on probation.
         self.db.set_host(
             media_id,
             host,
@@ -824,7 +858,7 @@ class Pipeline:
             page=result.page,
             thumb=result.thumb,
             status="uploaded",
-            error="",
+            error="unverified" if unverified else "",
         )
         self.db.event(
             "upload",

@@ -726,6 +726,35 @@ button { font: inherit; color: inherit; }
 
 .player-tags { padding: 0 18px 16px; }
 
+/* Related videos: a strip under the player, so the next clip is one click away
+   without leaving the overlay. */
+.player-related {
+  padding: 4px 18px 20px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.player-related h3 {
+  margin: 14px 0 12px;
+  font-size: 14px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.related-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(180px, 210px);
+  gap: 12px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+  scroll-snap-type: x proximity;
+}
+
+.related-grid .card { scroll-snap-align: start; }
+
+.top-note { color: var(--muted); font-size: 12.5px; letter-spacing: .03em; }
+
 /* ---------------------------------------------------------------- states */
 
 .empty {

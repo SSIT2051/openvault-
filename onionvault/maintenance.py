@@ -153,6 +153,7 @@ class Maintenance:
         out["deduped"] = self.dedupe()
         out["folded"] = self.dedupe_library()
         out["mirrors_checked"] = self.audit_mirrors()
+        out["verified"] = hosts.verify_pending(self.db, self.settings)
         out["posters"] = self.poster_backfill()
         out["storage"] = self.storage_pressure()
         out["repair"] = self.repair(force=force)

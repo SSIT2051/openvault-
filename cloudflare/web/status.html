@@ -12,14 +12,14 @@
 <link rel="stylesheet" href="/style.css?v=12">
 </head>
 <body>
-<div class="top-bar"><div class="row"><a href="/">Home</a><a href="/upload">Upload</a><a href="/status">Status</a><span class="spacer"></span><a class="upload-link" href="/">Back to the library</a></div></div>
+<div class="top-bar"><div class="row"><a href="/">Home</a><a href="/status">Status</a><span class="spacer"></span><a class="upload-link" href="/">Back to the library</a></div></div>
 <header class="site-header"><div class="row branding-row"><a class="logo" href="/"><span class="mark"><svg viewBox="0 0 16 16"><path d="M5 2.5v11l9-5.5-9-5.5Z"/></svg></span><span><b>Onion</b>Vault</span></a></div></header>
 <main class="row upload-wrap"><div class="section-head"><h1>Library status</h1></div>
 <p class="section-sub" id="line">Reading the catalogue…</p>
 <div class="card-box">
   <div class="grid" id="stats" style="grid-template-columns:repeat(2,minmax(0,1fr))"></div>
 </div>
-<p class="upload-note">Every title carries up to five independent mirrors: HD 1 on Byse, HD 2 on Streamtape, HD 3 on AnonMP4, HD 4 on UpVid and HD 5 on Doodstream as the loud fallback. A title stays playable while any one of them is up.</p>
+<p class="upload-note">Every title carries up to four independent mirrors: HD 1 on Streamtape, HD 2 on Byse, HD 3 on UpVid and HD 4 on Doodstream as the loud fallback. A title stays playable while any one of them is up.</p>
 <script>
 (async function(){
   var line=document.getElementById('line'), box=document.getElementById('stats');
@@ -27,7 +27,7 @@
     var r=await fetch('https://onionvault-api.pns2051gaimer.workers.dev/api/public/catalog/meta');
     var d=await r.json();
     line.textContent=(d.total||0).toLocaleString()+' playable titles in the library.';
-    var rows=[['Titles',d.total],['HD 1 · Byse',d.coverage&&d.coverage.hd1],['HD 2 · Streamtape',d.coverage&&d.coverage.hd2],['HD 3 · AnonMP4',d.coverage&&d.coverage.hd3],['HD 4 · UpVid',d.coverage&&d.coverage.hd4],['HD 5 · Doodstream',d.coverage&&d.coverage.hd5],['Backup',d.coverage&&d.coverage.backup]];
+    var rows=[['Titles',d.total],['HD 1 · Streamtape',d.coverage&&d.coverage.hd1],['HD 2 · Byse',d.coverage&&d.coverage.hd2],['HD 3 · UpVid',d.coverage&&d.coverage.hd3],['HD 4 · Doodstream',d.coverage&&d.coverage.hd4],['Backup',d.coverage&&d.coverage.backup]];
     rows.forEach(function(pair){
       var cell=document.createElement('div');
       cell.innerHTML='<div style="color:#8b93a7;font-size:12px">'+pair[0]+'</div><div style="font-size:22px">'+((pair[1]||0).toLocaleString())+'</div>';
