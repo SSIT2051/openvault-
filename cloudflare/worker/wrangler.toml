@@ -21,8 +21,10 @@ binding = "ONIONVAULT_ORIGIN"
 id = "d3efa51833c24924be65dea1a84e4dbb"
 
 # The keeper: one run a minute. It finds the address the sandbox answers on from
-# the cloud API, keeps the KV origin pointing at it, pokes /api/health with
-# x-onionvault-live, and resumes or restarts the sandbox when nobody is around.
+# the cloud API, keeps the origin pointer in the edge cache, pokes /api/health
+# with x-onionvault-live, and resumes or restarts the sandbox when nobody is
+# around. It writes KV only when the address changes: the free tier allows 1,000
+# puts a day and a per-minute status write exhausted it.
 # OPENHANDS_API_KEY is a secret, set with `wrangler secret put OPENHANDS_API_KEY`.
 [triggers]
 crons = ["* * * * *"]

@@ -537,8 +537,22 @@ function cacheKey(request, version) {
   return new Request(u.toString(), { method: "GET" });
 }
 __name(cacheKey, "cacheKey");
+// The keeper keeps the current address in the edge cache. KV is only the
+// durable copy for cold datacentres, and it is read, never written, on this
+// path: a per-minute flood of KV writes is what exhausted the free tier.
+const ORIGIN_CACHE_URL = "https://onionvault.internal/keeper/origin";
 async function originBase(env) {
-  return await env.ONIONVAULT_ORIGIN?.get?.("origin") || FALLBACK_ORIGIN;
+  const cached = await caches.default.match(ORIGIN_CACHE_URL).catch(() => null);
+  if (cached) {
+    const origin = (await cached.text().catch(() => "")).trim();
+    if (origin) return origin;
+  }
+  try {
+    const pointer = await env.ONIONVAULT_ORIGIN?.get?.("origin");
+    if (pointer) return pointer;
+  } catch {
+  }
+  return FALLBACK_ORIGIN;
 }
 __name(originBase, "originBase");
 async function liveStatus(env) {
@@ -700,8 +714,21 @@ var index_default = {
       } catch {
       }
       if (!/^https?:\/\/[^/]+$/.test(origin)) return new Response("bad origin", { status: 400 });
-      await env.ONIONVAULT_ORIGIN.put("origin", origin);
-      return json({ ok: true, origin });
+      // Cache first so the new address is live even while KV refuses writes
+      // (its free tier blocks puts after 1,000 a day and answers 429).
+      await caches.default
+        .put(
+          ORIGIN_CACHE_URL,
+          new Response(origin, { headers: { "content-type": "text/plain", "cache-control": "public, max-age=3600" } })
+        )
+        .catch(() => {});
+      let stored = true;
+      try {
+        await env.ONIONVAULT_ORIGIN.put("origin", origin);
+      } catch (error) {
+        stored = false;
+      }
+      return json({ ok: true, origin, kv: stored ? "written" : "blocked" });
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
       return new Response(`<!doctype html><html><head><meta charset="utf-8"><title>OnionVault API</title><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{background:#0b0d12;color:#e8ecf3;font:16px system-ui;margin:0;display:grid;place-items:center;min-height:100vh}a{color:#ff5470}main{max-width:34rem;padding:2rem}code{background:#171b24;padding:.15rem .3rem;border-radius:.3rem}</style></head><body><main><h1>OnionVault API</h1><p>The catalogue is served directly from Supabase and does not need the sandbox worker.</p><ul><li><a href="/api/public/catalog?limit=24">/api/public/catalog</a></li><li><a href="/api/public/catalog/meta">/api/public/catalog/meta</a></li><li><a href="/api/public/status">/api/public/status</a></li><li><code>/api/public/embed/&lt;id&gt;/1|2</code></li><li><code>/api/public/stream/&lt;id&gt;</code></li><li><code>/api/public/thumb/&lt;id&gt;</code></li><li><a href="/dashboard">Control dashboard</a> (password protected)</li></ul><p><a href="https://onionvault-web.pages.dev">Open the library</a></p></main></body></html>`, {

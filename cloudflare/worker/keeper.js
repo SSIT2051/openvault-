@@ -19,10 +19,50 @@ const START_CMD =
   "cd /workspace/project && OV_HOME=/workspace/project/.runtime/ov " +
   "nohup setsid ./deploy/autostart.sh >.runtime/ov/keeper-start.log 2>&1 </dev/null & " +
   "echo launched";
-const LOCK_KEY = "keeper:lock";
-const TOUCH_KEY = "keeper:touched";
+// The keeper used to keep its bookkeeping in Workers KV: one put a minute for
+// the lock, one for the touch timer and one for the last run came to over
+// 4,000 writes a day, four times the free tier's 1,000, and the namespace
+// started answering 429 to every write (including the app's origin pointer).
+// None of that state has to outlive the run, so it lives in the edge cache,
+// which costs nothing and has no daily write budget.
+const CACHE = caches.default;
+const LOCK_URL = "https://onionvault.internal/keeper/lock";
+const TOUCH_URL = "https://onionvault.internal/keeper/touch";
+const ORIGIN_URL = "https://onionvault.internal/keeper/origin";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function cacheText(url) {
+  const hit = await CACHE.match(url).catch(() => null);
+  return hit ? await hit.text() : "";
+}
+
+async function cacheWrite(url, text, seconds) {
+  await CACHE.put(url, new Response(text, { headers: { "cache-control": `public, max-age=${seconds}` } })).catch(
+    () => {},
+  );
+}
+
+async function rememberedOrigin(env) {
+  const cached = await cacheText(ORIGIN_URL);
+  if (cached) return cached;
+  try {
+    return String((await env.ONIONVAULT_ORIGIN?.get?.("origin")) || "");
+  } catch {
+    return "";
+  }
+}
+
+async function rememberOrigin(env, origin) {
+  await cacheWrite(ORIGIN_URL, origin, 3600);
+  // Cold datacentres and a restarted Worker still read the pointer from KV, so
+  // it is written when the address actually changes: a few writes a day, inside
+  // the free tier. Per-minute bookkeeping is what broke it.
+  try {
+    await env.ONIONVAULT_ORIGIN?.put?.("origin", origin);
+  } catch {
+  }
+}
 
 async function call(url, key, init = {}, ms = 20000) {
   const response = await fetch(url, {
@@ -98,26 +138,26 @@ export async function keeper(env) {
   const key = env.OPENHANDS_API_KEY;
   if (!key) return { ok: false, reason: "OPENHANDS_API_KEY is not configured" };
   const cloud = (env.OV_CLOUD || "https://app.all-hands.dev").replace(/\/+$/, "");
-  const kv = env.ONIONVAULT_ORIGIN;
-  if (await kv?.get?.(LOCK_KEY)) return { ok: true, skipped: "another run is in flight" };
-  await kv?.put?.(LOCK_KEY, String(Date.now()), { expirationTtl: 300 });
+  if (await cacheText(LOCK_URL)) return { ok: true, skipped: "another run is in flight" };
+  await cacheWrite(LOCK_URL, String(Date.now()), 120);
 
   const state = { at: new Date().toISOString() };
   try {
     const live = await record(cloud, key, env.OV_CONVERSATION_ID);
     state.sandbox = live.sandbox_status;
     state.execution = live.execution_status;
-    const origin = originFrom(live.conversation_url) || (await kv?.get?.("origin")) || "";
+    const known = await rememberedOrigin(env);
+    const origin = originFrom(live.conversation_url) || known;
     state.origin = origin;
-    if (origin && origin !== (await kv?.get?.("origin"))) await kv?.put?.("origin", origin);
+    if (origin && origin !== known) await rememberOrigin(env, origin);
 
     if (await healthy(origin)) {
       state.health = "up";
-      const touched = Number(await kv?.get?.(TOUCH_KEY)) || 0;
+      const touched = Number(await cacheText(TOUCH_URL)) || 0;
       if (Date.now() - touched > 240000) {
         try {
           await shell(live, "true", 20000);
-          await kv?.put?.(TOUCH_KEY, String(Date.now()));
+          await cacheWrite(TOUCH_URL, String(Date.now()), 3600);
           state.touched = true;
         } catch (error) {
           state.touchError = String(error.message).slice(0, 120);
@@ -162,7 +202,8 @@ export async function keeper(env) {
     state.error = String(error.message || error).slice(0, 240);
     return state;
   } finally {
-    await kv?.put?.("keeper:last", JSON.stringify(state)).catch?.(() => {});
-    await kv?.delete?.(LOCK_KEY);
+    // The run's outcome is the cron's return value and the log line; nothing
+    // reads a stored copy, so nothing is written.
+    console.log("onionvault keeper", JSON.stringify(state));
   }
 }
