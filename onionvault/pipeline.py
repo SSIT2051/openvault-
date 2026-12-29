@@ -549,12 +549,14 @@ class Pipeline:
                 )
                 if not busy:
                     self.db.enqueue("download", media_id, {"host": host, "reason": "repair"})
-                self.db.event(
-                    "upload",
-                    f"#{media_id}: {host} waits for a re-download, the file was purged",
-                    level="warn",
-                    meta={"media_id": media_id, "host": host},
-                )
+                    # Said once per repair, not on every wake-up: a row held back
+                    # by a full disk used to log this same line every ten minutes.
+                    self.db.event(
+                        "upload",
+                        f"#{media_id}: {host} waits for a re-download, the file was purged",
+                        level="warn",
+                        meta={"media_id": media_id, "host": host},
+                    )
                 return "deferred"
             self.db.job_fail(job_id, "local file missing", retry=False)
             self.db.event("upload", f"#{media_id}: local file missing for {host}", level="warn")
