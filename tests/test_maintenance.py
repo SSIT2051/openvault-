@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -378,3 +378,31 @@ def _with_dead_byse(state) -> int:
         return state.maintenance.audit_mirrors()
     finally:
         hosts.clients = real_clients
+
+
+def test_a_quiet_node_is_reported_once_an_hour(wired):
+    wired.db.touch_node("vps-eeee", "worker")
+    wired.db.execute(
+        "UPDATE nodes SET last_seen = ? WHERE name = ?",
+        ((datetime.now(UTC) - timedelta(minutes=40)).isoformat(timespec="seconds"), "vps-eeee"),
+    )
+    assert wired.maintenance.node_silence() == ["vps-eeee"]
+    assert wired.maintenance.node_silence() == []
+    said = [e for e in wired.db.query("SELECT message FROM events WHERE message LIKE '%checked in%'")]
+    assert len(said) == 1
+    assert "40 minutes" in said[0]["message"]
+
+
+def test_a_node_that_checked_in_just_now_is_not_reported(wired):
+    wired.db.touch_node("vps-eeee", "worker")
+    assert wired.maintenance.node_silence() == []
+
+
+def test_the_silence_alarm_can_be_turned_off(wired):
+    wired.db.touch_node("vps-eeee", "worker")
+    wired.db.execute(
+        "UPDATE nodes SET last_seen = ? WHERE name = ?",
+        ((datetime.now(UTC) - timedelta(hours=5)).isoformat(timespec="seconds"), "vps-eeee"),
+    )
+    wired.settings.set("node_silent_minutes", "0")
+    assert wired.maintenance.node_silence() == []

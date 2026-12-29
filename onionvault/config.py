@@ -176,6 +176,8 @@ DEFAULTS: dict[str, Any] = {
     "poster_backfill_per_pass": 2,
     "mirror_backfill_limit": 4,
     "host_rate_limit_pause_minutes": 30,
+    # A node quiet this long is reported once an hour; 0 turns the alarm off.
+    "node_silent_minutes": 20,
     "auto_repair_minutes": 10,
     # housekeeping: fold rows that describe one file, retire copies the hoster lost
     "duplicate_cleanup": True,

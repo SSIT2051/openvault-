@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import backup, errors, hosts, sites, thumbs
+from . import backup, errors, hosts, sites, thumbs, vps
 from . import page as html_page
 from .config import Settings
 from .db import Db, utcnow
@@ -135,6 +135,7 @@ class Maintenance:
         # since then is gone, and leaving it in the list read as a failure of
         # the one that is working.
         out["pruned_nodes"] = self.db.prune_nodes(days=2)
+        out["silent_nodes"] = self.node_silence()
         out["rescued_downloads"] = self.rescue_stale_downloads()
         out["adopted"] = self.adopt_stray_files()
         out["queued_downloads"] = self.refill_downloads()
@@ -624,6 +625,35 @@ class Maintenance:
         return {"requeued": requeued, "failed": failed}
 
     # ----------------------------------------------------------------- purge
+
+    def node_silence(self) -> list[str]:
+        """Name the nodes that stopped checking in, once an hour each.
+
+        A node that dies takes its half of the throughput with it and nothing
+        else notices: the queue simply moves slower. One line per hour keeps it
+        visible without filling the event log.
+        """
+        minutes = self.settings.int("node_silent_minutes")
+        if minutes <= 0:
+            return []
+        silent = []
+        for node in vps.nodes_report(self.db)["remote"]:
+            age = node.get("age_seconds")
+            if age is None or age < minutes * 60:
+                continue
+            name = str(node["name"])
+            said = self.settings.str(f"node_silent_{name}")
+            if said and _minutes_ago(minutes) < said:
+                continue
+            self.settings.set(f"node_silent_{name}", utcnow())
+            silent.append(name)
+            self.db.event(
+                "nodes",
+                f"node {name} has not checked in for {age // 60} minutes",
+                level="warn",
+                meta={"node": name, "age_seconds": age},
+            )
+        return silent
 
     def purge_uploads(self) -> dict[str, int]:
         if not self.settings.bool("delete_after_upload"):
