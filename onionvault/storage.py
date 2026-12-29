@@ -156,15 +156,23 @@ class Storage:
         return freed
 
     def purge_uploaded(self, limit: int = 100) -> tuple[int, int]:
-        """Delete local files whose media is fully mirrored. Returns (files, bytes)."""
+        """Delete local files whose media is fully mirrored. Returns (files, bytes).
+
+        A file an upload is still waiting for is skipped: deleting it sent the
+        row back to the download queue for a source that is already dead.
+        """
+        busy = self.db.uploading_media_ids()
         rows = self.db.query(
             "SELECT id, local_path, size FROM media WHERE status IN ('uploaded','failed') "
-            "AND local_path != '' ORDER BY id LIMIT ?",
-            (int(limit),),
+            "AND local_path != '' ORDER BY id",
         )
         files = 0
         freed = 0
         for row in rows:
+            if files >= int(limit):
+                break
+            if int(row["id"]) in busy:
+                continue
             freed += self.purge(row["local_path"])
             self.db.update_media(int(row["id"]), local_path="", filename="")
             files += 1
@@ -173,6 +181,7 @@ class Storage:
     def evict_to_fit(self, need_bytes: int) -> int:
         """Purge oldest uploaded files until ``need_bytes`` fits. Returns bytes freed."""
         freed = 0
+        busy = self.db.uploading_media_ids()
         rows = self.db.query(
             "SELECT id, local_path, size FROM media WHERE local_path != '' "
             "AND status = 'uploaded' ORDER BY id ASC"
@@ -180,6 +189,8 @@ class Storage:
         for row in rows:
             if freed >= need_bytes:
                 break
+            if int(row["id"]) in busy:
+                continue
             freed += self.purge(row["local_path"])
             self.db.update_media(int(row["id"]), local_path="", filename="")
         return freed

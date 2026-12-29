@@ -396,3 +396,29 @@ def test_a_visitor_twin_must_already_be_published(state):
     state.db.set_host(pending, "streamtape", remote_id="st-pending")
     state.db.set_status(pending, "uploaded")
     assert state.db.find_content_duplicate(0, 300, 10_000_000, published_only=True)["id"] == pending
+
+
+def test_a_capped_site_takes_only_the_queue_slots_it_can_use(state):
+    """A capped site used to fill every slot with rows no worker could claim."""
+    capped = state.db.add_site("https://capped.example/", config={"max_active": 1})
+    free = state.db.add_site("https://free.example/")
+    for index in range(5):
+        state.db.add_media(f"https://capped.example/v/{index}", site_id=capped)
+        state.db.add_media(f"https://free.example/v/{index}", site_id=free)
+
+    assert state.db.queue_downloads(10) == 6
+    queued = lambda site: state.db.scalar(  # noqa: E731
+        "SELECT COUNT(*) FROM jobs j JOIN media m ON m.id = j.media_id "
+        "WHERE m.site_id = ? AND j.status = 'queued'",
+        (site,),
+    )
+    assert queued(capped) == 1
+    assert queued(free) == 5, "the uncapped site keeps its slots"
+
+    state.db.execute(
+        "UPDATE jobs SET status = 'done' WHERE media_id IN "
+        "(SELECT id FROM media WHERE site_id = ?)",
+        (capped,),
+    )
+    assert state.db.queue_downloads(10) == 1, "the freed slot is refilled"
+    assert queued(capped) == 1

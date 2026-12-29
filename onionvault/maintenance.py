@@ -131,7 +131,10 @@ class Maintenance:
         out: dict[str, Any] = {"at": utcnow()}
         out["stale_jobs"] = self.db.reset_stale_jobs(self.settings.int("job_lease_seconds"))
         out["expired_jobs"] = self.db.expire_long_jobs(self.settings.int("max_job_minutes"))
-        out["pruned_nodes"] = self.db.prune_nodes()
+        # Two days of silence is enough: a node that has not claimed a job
+        # since then is gone, and leaving it in the list read as a failure of
+        # the one that is working.
+        out["pruned_nodes"] = self.db.prune_nodes(days=2)
         out["rescued_downloads"] = self.rescue_stale_downloads()
         out["adopted"] = self.adopt_stray_files()
         out["queued_downloads"] = self.refill_downloads()

@@ -176,3 +176,96 @@ def test_a_broken_report_call_never_breaks_the_loop(state, monkeypatch):
     result = state.maintenance.hourly_report(force=True)
     assert result["ok"] is True and result["source"] == "numbers"
     assert json.loads(state.settings.str("ai_report"))["summary"]
+
+
+def test_a_purge_never_takes_the_file_an_upload_is_waiting_for(wired):
+    """The #114 loop: the file was purged, so UpVid asked for a re-download."""
+    media_id = wired.db.add_media("https://site/v/114")
+    path = wired.storage.media_dir / "114.mp4"
+    path.write_bytes(b"x" * 2048)
+    wired.db.update_media(media_id, local_path=str(path), status="uploaded", size=2048)
+    job_id = wired.db.enqueue("upload", media_id, {"host": "upvid"})
+    assert job_id is not None
+    assert wired.db.uploading_media_ids() == {media_id}
+
+    files, freed = wired.storage.purge_uploaded(limit=50)
+    assert (files, freed) == (0, 0)
+    assert path.exists(), "the upload still needs this file"
+
+    wired.db.job_done(job_id)
+    files, _ = wired.storage.purge_uploaded(limit=50)
+    assert files == 1
+    assert not path.exists()
+
+
+def test_eviction_leaves_the_file_an_upload_is_waiting_for_alone(wired):
+    busy_id = wired.db.add_media("https://site/v/115")
+    busy = wired.storage.media_dir / "115.mp4"
+    busy.write_bytes(b"x" * 4096)
+    wired.db.update_media(busy_id, local_path=str(busy), status="uploaded", size=4096)
+    wired.db.enqueue("upload", busy_id, {"host": "byse"})
+    idle_id = wired.db.add_media("https://site/v/116")
+    idle = wired.storage.media_dir / "116.mp4"
+    idle.write_bytes(b"x" * 4096)
+    wired.db.update_media(idle_id, local_path=str(idle), status="uploaded", size=4096)
+
+    wired.storage.evict_to_fit(4096)
+    assert busy.exists()
+    assert not idle.exists()
+
+
+def test_a_future_upload_claim_still_protects_the_file(wired):
+    media_id = wired.db.add_media("https://site/v/117")
+    path = wired.storage.media_dir / "117.mp4"
+    path.write_bytes(b"x" * 1024)
+    wired.db.update_media(media_id, local_path=str(path), status="uploaded", size=1024)
+    job_id = wired.db.enqueue("upload", media_id, {"host": "streamtape"})
+    wired.db.job_defer(job_id, "waiting its turn", backoff_seconds=60)
+
+    assert media_id in wired.db.uploading_media_ids(), "it runs within the window"
+    wired.db.job_defer(job_id, "hours away", backoff_seconds=3600)
+    assert media_id not in wired.db.uploading_media_ids()
+
+
+def test_a_dead_source_is_not_downloaded_again_and_again(wired):
+    """#212: every repair was re-queued because the old failure had been pruned."""
+    media_id = wired.db.add_media("https://site/v/212")
+    wired.db.set_status(media_id, "uploaded", "")
+    wired.db.set_host(media_id, "streamtape", remote_id="s", url="https://streamtape.com/e/s")
+
+    assert wired.pipeline._rebuild_settled(media_id, "byse") is False
+    wired.pipeline._repair_gave_up(media_id, {"host": "byse"}, {"status": "uploaded"}, "404")
+    assert wired.db.media(media_id)["repairs"] == 1
+    assert wired.db.hosts_for(media_id)["byse"]["status"] == "failed"
+    assert wired.pipeline._rebuild_settled(media_id, "byse") is False
+
+    wired.pipeline._repair_gave_up(media_id, {"host": "byse"}, {"status": "uploaded"}, "404")
+    assert wired.pipeline._rebuild_settled(media_id, "byse") is True, "the budget is spent"
+
+
+def test_a_real_download_resets_the_repair_budget(wired):
+    media_id = wired.db.add_media("https://site/v/213")
+    wired.db.note_repair(media_id)
+    wired.db.note_repair(media_id)
+    assert wired.db.media(media_id)["repairs"] == 2
+
+    wired.db.clear_repairs(media_id)
+    assert wired.db.media(media_id)["repairs"] == 0
+
+
+def test_a_player_that_returns_html_gets_one_more_go(wired):
+    """`Expecting value: line 1` is a transient player answer, not a dead row."""
+    media_id = wired.db.add_media("https://cosplaytele.com/little-strawberry-2/")
+    wired.db.set_status(media_id, "failed", "master: Expecting value: line 1 column 1 (char 0)")
+
+    verdict = {"action": "site_broken", "reason": "Expecting value", "source": "rule"}
+    wired.pipeline._apply_verdict(media_id, verdict)
+    row = wired.db.media(media_id)
+    assert row["status"] == "pending", "the row is offered to the queue again"
+    assert row["repairs"] == 1
+
+    wired.pipeline._apply_verdict(media_id, verdict)
+    wired.pipeline._apply_verdict(media_id, verdict)
+    row = wired.db.media(media_id)
+    assert row["repairs"] == 2
+    assert row["status"] == "failed", "the budget is spent, so it stays failed"

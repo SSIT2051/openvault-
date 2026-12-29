@@ -174,6 +174,10 @@ class Pipeline:
     def _monitor_loop(self) -> None:
         while not self.stop_event.is_set():
             try:
+                # The box running the pipeline is a worker like any other: it
+                # claims jobs, so the node list must show it reporting rather
+                # than listing it as silent beside the remote nodes.
+                self.db.touch_node(NODE_LOCAL, "worker", {"phase": "pipeline", **self.worker_counts()})
                 self.monitor_tick()
             except Exception as exc:
                 self.db.event("monitor", f"Monitor error: {exc}", level="warn")
@@ -404,6 +408,9 @@ class Pipeline:
                 status="uploading",
                 error="",
             )
+            # A file really arrived, so the row starts again with a clean
+            # repair budget for whatever mirror still needs it.
+            self.db.clear_repairs(media_id)
             self.db.event(
                 "download",
                 f"#{media_id} downloaded {human(result.size)} via {result.method}",
@@ -432,7 +439,17 @@ class Pipeline:
         host = str(payload.get("host") or "")
         if host:
             self.db.set_host(media_id, host, status="failed", error=reason[:400])
+        # Spend one repair from the row's own budget. The job table cannot hold
+        # this: prune_jobs deletes old failures, which made every dead source
+        # look untried and cost another full download each time.
+        spent = self.db.note_repair(media_id)
         self.db.set_status(media_id, str(media.get("status") or "purged"), "")
+        self.db.event(
+            "download",
+            f"#{media_id} repair {spent}/{self.settings.int('max_repairs')} gave up: {reason[:120]}",
+            level="warn",
+            meta={"media_id": media_id, "host": host},
+        )
 
     def _rebuild_settled(self, media_id: int, host: str) -> bool:
         """Has this mirror's re-download already run to its end?
@@ -441,6 +458,9 @@ class Pipeline:
         trailer, or the signed hoster link belongs to another address. One
         attempt is worth it; repeating it forever just re-downloads previews.
         """
+        media = self.db.media(media_id)
+        if media and int(media.get("repairs") or 0) >= self.settings.int("max_repairs"):
+            return True
         waiting = self.db.one(
             "SELECT id FROM jobs WHERE kind = 'download' AND media_id = ? "
             "AND json_extract(payload, '$.host') = ? AND status IN ('queued', 'running')",
@@ -519,7 +539,16 @@ class Pipeline:
             if sources and not self._rebuild_settled(media_id, host):
                 self.db.set_host(media_id, host, status="deferred", error="file purged, re-downloading")
                 self.db.job_defer(job_id, "local file purged, repair queued", backoff_seconds=600)
-                self.db.enqueue("download", media_id, {"host": host, "reason": "repair"})
+                # One fetch per row: the refill pass may already have queued a
+                # plain download, and a second job would download the same
+                # video twice into the same file.
+                busy = self.db.one(
+                    "SELECT id FROM jobs WHERE kind = 'download' AND media_id = ? "
+                    "AND status IN ('queued', 'running')",
+                    (media_id,),
+                )
+                if not busy:
+                    self.db.enqueue("download", media_id, {"host": host, "reason": "repair"})
                 self.db.event(
                     "upload",
                     f"#{media_id}: {host} waits for a re-download, the file was purged",
@@ -642,6 +671,23 @@ class Pipeline:
             self.db.set_status(media_id, "invalid", f"gone: {reason}" if reason else "gone")
         elif action == "needs_account":
             self.db.set_status(media_id, "account", f"login wall: {reason}" if reason else "login wall")
+        elif action == "site_broken":
+            # "Expecting value: line 1 column 1" is what a player that answered
+            # HTML to a playlist looks like, and it comes back on its own often
+            # enough to be worth another go -- but only from a row's own repair
+            # budget, or a site that is truly gone is downloaded for ever.
+            media = self.db.media(media_id) or {}
+            if int(media.get("repairs") or 0) < self.settings.int("max_repairs"):
+                self.db.note_repair(media_id)
+                self.db.set_status(media_id, "pending", f"player returned nothing: {reason}"[:300])
+                self.db.event(
+                    "download",
+                    f"#{media_id} player gave no playlist, back in the queue",
+                    level="warn",
+                    meta={"media_id": media_id, **verdict},
+                )
+            else:
+                self.db.set_status(media_id, "failed", f"player stays broken: {reason}"[:300])
 
     def _drop_partials(self, media_id: int) -> int:
         """Delete what a download left behind when it did not finish.

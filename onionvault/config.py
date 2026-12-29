@@ -106,6 +106,9 @@ DEFAULTS: dict[str, Any] = {
     "job_lease_seconds": 300,
     # An upload that has not moved in this long is stuck, not slow.
     "upload_stale_minutes": 90,
+    # How many repair downloads one row may spend before a source that no
+    # longer yields a file is written off. Each is a full re-fetch.
+    "max_repairs": 2,
     "upload_max_attempts": 3,
     "remote_download_limit": 4,
     "maintenance_interval_seconds": 60,

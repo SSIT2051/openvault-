@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS media (
     remote_views INTEGER NOT NULL DEFAULT 0,
     bytes_done INTEGER NOT NULL DEFAULT 0,
     raw TEXT NOT NULL DEFAULT '',
+    repairs INTEGER NOT NULL DEFAULT 0,
     synced_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -199,6 +200,20 @@ class Db:
             }
             if "run_after" not in columns:
                 self.execute("ALTER TABLE jobs ADD COLUMN run_after TEXT NOT NULL DEFAULT ''")
+            media_columns = {row["name"] for row in self.query("PRAGMA table_info(media)")}
+            if "repairs" not in media_columns:
+                # How many repair downloads this row has already spent. The job
+                # history cannot answer that: prune_jobs deletes old rows, so a
+                # dead source looked untried and was re-downloaded for ever.
+                self.execute("ALTER TABLE media ADD COLUMN repairs INTEGER NOT NULL DEFAULT 0")
+            # Rows already written off have had their attempts; without this the
+            # new budget would hand each of them two more full downloads of
+            # sources that are known not to answer. Keyed on the schema version
+            # because a half-finished start can add the column without reaching
+            # the backfill in the same pass.
+            if int(self.scalar("PRAGMA user_version", default=0) or 0) < 1:
+                self.execute("UPDATE media SET repairs = 2 WHERE status = 'failed' AND repairs = 0")
+                self.execute("PRAGMA user_version = 1")
             if "started_at" not in columns:
                 self.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''")
                 # Attempts already running get a fresh window from now, not from
@@ -592,7 +607,8 @@ class Db:
             "CASE WHEN COALESCE(json_extract(si.config, '$.local_only'), 0) = 1 "
             "THEN '{\"local_only\": 1}' ELSE '{}' END, ?, ? FROM ("
             "  SELECT id, status, site_id, size, ROW_NUMBER() OVER ("
-            "    PARTITION BY COALESCE(site_id, -1) ORDER BY id) AS place FROM media"
+            "    PARTITION BY COALESCE(site_id, -1) ORDER BY id) AS place FROM media "
+            "  WHERE status = 'pending'"
             ") m LEFT JOIN sites si ON si.id = m.site_id "
             "WHERE m.status = 'pending' AND NOT EXISTS ("
             "  SELECT 1 FROM jobs j WHERE j.media_id = m.id AND j.kind = 'download' "
@@ -603,6 +619,14 @@ class Db:
             "AND (" + live + " OR NOT EXISTS ("
             "  SELECT 1 FROM jobs f WHERE f.media_id = m.id AND f.kind = 'download' "
             "  AND f.status = 'failed')) "
+            # A site with a concurrency cap only gets the slots it can use. Left
+            # out, one capped site filled the whole queue with rows no worker was
+            # allowed to claim, and every other site starved behind them.
+            "AND (COALESCE(json_extract(si.config, '$.max_active'), 0) = 0 OR "
+            "  m.place <= COALESCE(json_extract(si.config, '$.max_active'), 0) + ("
+            "    SELECT COUNT(*) FROM jobs c JOIN media cm ON cm.id = c.media_id "
+            "    WHERE c.kind = 'download' AND c.status IN ('queued', 'running') "
+            "    AND cm.site_id IS m.site_id)) "
             # A row big enough to need the disk to itself goes to the head of the
             # queue, and only one such row is ever queued, so a stream of 20 MB
             # clips cannot hold every slot while a 15 GB row waits behind them.
@@ -1110,6 +1134,30 @@ class Db:
         for row in rows:
             self.job_fail(int(row["id"]), reason, retry=False)
         return len(rows)
+
+    def note_repair(self, media_id: int) -> int:
+        self.execute(
+            "UPDATE media SET repairs = repairs + 1, updated_at = ? WHERE id = ?", (utcnow(), media_id)
+        )
+        return int(self.scalar("SELECT repairs FROM media WHERE id = ?", (media_id,), default=0))
+
+    def clear_repairs(self, media_id: int) -> None:
+        self.execute("UPDATE media SET repairs = 0, updated_at = ? WHERE id = ?", (utcnow(), media_id))
+
+    def uploading_media_ids(self, window_seconds: int = 300) -> set[int]:
+        """Rows whose file an upload still needs: running now or due shortly.
+
+        A purge that takes one of these files hands the uploader an empty path
+        and the row has to be fetched again, which is how the same video was
+        downloaded four times.
+        """
+        soon = (datetime.now(UTC) + timedelta(seconds=int(window_seconds))).isoformat(timespec="seconds")
+        rows = self.query(
+            "SELECT DISTINCT media_id FROM jobs WHERE kind = 'upload' AND media_id IS NOT NULL "
+            "AND (status = 'running' OR (status = 'queued' AND (run_after = '' OR run_after <= ?)))",
+            (soon,),
+        )
+        return {int(row["media_id"]) for row in rows}
 
     def trim_jobs(self, kind: str, keep: int) -> int:
         """Trim the queued tail beyond ``keep`` for a kind. Returns removed count."""
