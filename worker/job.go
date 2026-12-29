@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -285,8 +286,9 @@ func needsSiteResolver(err error) bool {
 //
 // A heartbeat used to go out only when a job changed phase, so a long download
 // left the node silent for as long as the transfer took: the dashboard showed a
-// working box as lost, and its lease could expire under it.
-func keepAlive(ctx context.Context, control *Control, job *Job, lease string) context.CancelFunc {
+// working box as lost, and its lease could expire under it. The ticker sends the
+// phase the job is really in, so a slow upload does not read as a download.
+func keepAlive(ctx context.Context, control *Control, job *Job, lease string, phase *atomic.Value) context.CancelFunc {
 	beat, cancel := context.WithCancel(ctx)
 	go func() {
 		ticker := time.NewTicker(45 * time.Second)
@@ -296,8 +298,9 @@ func keepAlive(ctx context.Context, control *Control, job *Job, lease string) co
 			case <-beat.Done():
 				return
 			case <-ticker.C:
+				current, _ := phase.Load().(string)
 				beatCtx, done := context.WithTimeout(beat, 20*time.Second)
-				if err := control.Heartbeat(beatCtx, job.ID, lease, "download"); err != nil {
+				if err := control.Heartbeat(beatCtx, job.ID, lease, current); err != nil {
 					log.Printf("job %d: heartbeat: %v", job.ID, err)
 				}
 				done()
@@ -316,7 +319,9 @@ func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) err
 	if err := control.Heartbeat(ctx, job.ID, job.LeaseID, "download"); err != nil {
 		return err
 	}
-	stop := keepAlive(ctx, control, job, job.LeaseID)
+	phase := &atomic.Value{}
+	phase.Store("download")
+	stop := keepAlive(ctx, control, job, job.LeaseID, phase)
 	defer stop()
 	log.Printf("job %d: fetching %s", job.ID, media.PageURL)
 	path, err := Download(ctx, control, media, dir, claim.Limits.MaxFileBytes)
@@ -344,6 +349,7 @@ func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) err
 	if err := control.Heartbeat(ctx, job.ID, job.LeaseID, "upload"); err != nil {
 		return err
 	}
+	phase.Store("upload")
 
 	hosts := map[string]Uploaded{}
 	for host, cfg := range claim.Upload {
