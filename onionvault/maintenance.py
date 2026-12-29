@@ -434,7 +434,7 @@ class Maintenance:
         ):
             recent[str(row["kind"])] = int(row["n"] or 0)
         return {
-            "queues": {kind: counts for kind, counts in jobs.items()},
+            "queues": dict(jobs),
             # The queue totals are cumulative, so a month of old failures hides
             # what broke this hour: this is the number the report must read.
             "failed_last_hour": recent,
