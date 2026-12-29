@@ -517,11 +517,11 @@ func uploadGofile(ctx context.Context, cfg HostConfig, path string) (Uploaded, e
 const byseAPI = "https://api.byse.sx/v2"
 
 type byseAnswer struct {
-	Data   map[string]any `json:"data"`
-	State  string         `json:"state"`
-	Code   string         `json:"code"`
-	Error  string         `json:"error"`
-	Detail map[string]any `json:"detail"`
+	Data   json.RawMessage `json:"data"`
+	State  string          `json:"state"`
+	Code   string          `json:"code"`
+	Error  string          `json:"error"`
+	Detail map[string]any  `json:"detail"`
 }
 
 // callByse sends one JSON request and unwraps the {"data": ...} envelope.
@@ -566,10 +566,82 @@ func callByse(ctx context.Context, cfg HostConfig, method, target string, body a
 	if err := json.Unmarshal(payload, &answer); err != nil {
 		return nil, err
 	}
-	if answer.Data != nil {
-		return answer.Data, nil
+	// data is an object on most endpoints and a list on the file endpoints.
+	if len(answer.Data) > 0 && string(answer.Data) != "null" {
+		var object map[string]any
+		if err := json.Unmarshal(answer.Data, &object); err == nil {
+			return object, nil
+		}
+		var rows []any
+		if err := json.Unmarshal(answer.Data, &rows); err == nil {
+			return map[string]any{"data": rows}, nil
+		}
 	}
 	return map[string]any{"state": answer.State, "code": answer.Code, "error": answer.Error}, nil
+}
+
+// sendBysePart sends one part, and tries again when the node gives no answer.
+//
+// The part goes with POST: Byse's node used to answer a PUT, then started
+// dropping the connection part-way through the body, which reads as a network
+// fault and cost every upload. Their own example program posts the bytes too.
+func sendBysePart(ctx context.Context, target string, chunk []byte, number int) error {
+	last := "no answer"
+	for _, pause := range []time.Duration{0, time.Second, 3 * time.Second, 6 * time.Second} {
+		if pause > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(pause):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(chunk))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, err := uploadHTTP().Do(req)
+		if err != nil {
+			last = err.Error()
+			continue
+		}
+		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		resp.Body.Close()
+		if resp.StatusCode < 400 {
+			return nil
+		}
+		last = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, excerpt(payload))
+		if resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+			break
+		}
+	}
+	return fmt.Errorf("byse part %d: %s", number, last)
+}
+
+// findByseName is the code of a file the account already holds under this name
+// and size, or "" while it is not there yet.
+func findByseName(ctx context.Context, cfg HostConfig, name string, size int64) string {
+	if name == "" || size <= 0 {
+		return ""
+	}
+	answer, err := callByse(ctx, cfg, http.MethodGet,
+		"/files?limit=100&search="+url.QueryEscape(truncate(name, 80)), nil)
+	if err != nil {
+		return ""
+	}
+	rows, _ := answer["data"].([]any)
+	for _, raw := range rows {
+		row, ok := raw.(map[string]any)
+		if !ok || int64(asFloat(row["size_bytes"])) != size {
+			continue
+		}
+		code := fmt.Sprint(row["code"])
+		status := fmt.Sprint(row["status"])
+		if code != "" && code != "<nil>" && status != "failed" && status != "deleted" {
+			return code
+		}
+	}
+	return ""
 }
 
 // uploadByse sends the file in the parts Byse sizes itself, then waits for the
@@ -614,19 +686,8 @@ func uploadByse(ctx context.Context, cfg HostConfig, path, title string) (Upload
 			break
 		}
 		target := strings.ReplaceAll(partURL, "{n}", fmt.Sprint(number))
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, bytes.NewReader(chunk[:read]))
-		if err != nil {
+		if err := sendBysePart(ctx, target, chunk[:read], number); err != nil {
 			return Uploaded{}, err
-		}
-		req.Header.Set("Content-Type", "application/octet-stream")
-		resp, err := uploadHTTP().Do(req)
-		if err != nil {
-			return Uploaded{}, fmt.Errorf("byse part %d: %w", number, err)
-		}
-		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-		resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			return Uploaded{}, fmt.Errorf("byse part %d: HTTP %d: %s", number, resp.StatusCode, excerpt(payload))
 		}
 		if err == io.EOF {
 			break
@@ -634,22 +695,29 @@ func uploadByse(ctx context.Context, cfg HostConfig, path, title string) (Upload
 	}
 
 	code := ""
-	for attempt := 0; stateURL != "" && stateURL != "<nil>" && attempt < 100; attempt++ {
-		state, err := callByse(ctx, cfg, http.MethodGet, stateURL, nil)
-		if err != nil {
-			break
+	// The account listing is what says the file is there: the state answer can
+	// keep saying "receiving" long after the video has landed, so a big upload
+	// used to be reported as failed minutes after it was on the account.
+	deadline := time.Now().Add(20 * time.Minute)
+	for code == "" && time.Now().Before(deadline) {
+		code = findByseName(ctx, cfg, filepath.Base(path), info.Size())
+		if code == "" && stateURL != "" && stateURL != "<nil>" {
+			state, err := callByse(ctx, cfg, http.MethodGet, stateURL, nil)
+			if err == nil {
+				if fmt.Sprint(state["state"]) == "failed" {
+					return Uploaded{}, fmt.Errorf("byse: upload state failed: %v", state["error"])
+				}
+				if value := orString(fmt.Sprint(state["code"]), fmt.Sprint(state["file_code"])); value != "" && value != "<nil>" {
+					code = value
+				}
+			}
 		}
-		if fmt.Sprint(state["state"]) == "failed" {
-			return Uploaded{}, fmt.Errorf("byse: upload state failed: %v", state["error"])
-		}
-		if value := orString(fmt.Sprint(state["code"]), fmt.Sprint(state["file_code"])); value != "" && value != "<nil>" {
-			code = value
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return Uploaded{}, ctx.Err()
-		case <-time.After(3 * time.Second):
+		if code == "" {
+			select {
+			case <-ctx.Done():
+				return Uploaded{}, ctx.Err()
+			case <-time.After(10 * time.Second):
+			}
 		}
 	}
 	if code == "" {
@@ -699,6 +767,22 @@ func asFloat(value any) float64 {
 }
 
 // excerpt keeps an error readable: hosters answer a 404 with a whole ad page.
+// truncate keeps the first n bytes of a search word, on a rune boundary so a
+// cut title still matches.
+func truncate(text string, n int) string {
+	if len(text) <= n {
+		return text
+	}
+	cut := 0
+	for i := range text {
+		if i > n {
+			break
+		}
+		cut = i
+	}
+	return text[:cut]
+}
+
 func excerpt(body []byte) string {
 	text := strings.Join(strings.Fields(string(body)), " ")
 	if len(text) > 160 {

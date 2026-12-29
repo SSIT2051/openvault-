@@ -274,8 +274,11 @@ func TestByseUploadsInPartsThenPollsForTheCode(t *testing.T) {
 		}})
 	})
 	mux.HandleFunc("/part/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPut {
-			t.Errorf("part method = %s", r.Method)
+		// Byse takes the parts with POST and drops a PUT mid-body.
+		if r.Method != http.MethodPost {
+			t.Errorf("part method = %s, want POST", r.Method)
+			http.Error(w, "method_not_allowed", http.StatusMethodNotAllowed)
+			return
 		}
 		blob, _ := io.ReadAll(r.Body)
 		if len(blob) == 0 {
@@ -314,6 +317,62 @@ func TestByseUploadsInPartsThenPollsForTheCode(t *testing.T) {
 	}
 	if parts != 3 || stateCalls < 2 {
 		t.Fatalf("parts %d state calls %d", parts, stateCalls)
+	}
+}
+
+func TestByseFindsTheCodeInTheListingWhenTheStateStaysQuiet(t *testing.T) {
+	path := tempFile(t)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/uploads", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"id":        "up_2",
+			"part_url":  srv.URL + "/part/{n}",
+			"part_size": info.Size(),
+			"parts":     1,
+			"state_url": srv.URL + "/state",
+		}})
+	})
+	mux.HandleFunc("/part/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method_not_allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	// The state answer never reports the code, which is what a big upload does.
+	mux.HandleFunc("/state", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"state": "receiving"})
+	})
+	mux.HandleFunc("/files", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("search") == "" {
+			t.Errorf("listing asked without a search word")
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{
+			map[string]any{"code": "byselate", "size_bytes": info.Size(), "status": "ready"},
+		}})
+	})
+	mux.HandleFunc("/files/byselate", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"watch_url": "https://byse.sx/watch/byselate",
+			"embed_url": "https://byse.sx/embed/byselate",
+		}})
+	})
+
+	mirror, err := UploadTo(context.Background(), "byse", HostConfig{
+		API: srv.URL, Key: "byse-key",
+	}, path, "a clip")
+	if err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if mirror.RemoteID != "byselate" || mirror.Embed != "https://byse.sx/embed/byselate" {
+		t.Fatalf("mirror = %+v", mirror)
 	}
 }
 

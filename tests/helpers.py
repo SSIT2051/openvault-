@@ -357,7 +357,10 @@ def install_hosters(mock: MockHTTP, prefix: str = "") -> dict[str, str]:
 
     mock.route("POST", f"{prefix}/byse/uploads", byse_upload_start)
     mock.route("GET", f"{prefix}/byse/uploads/up1", lambda req: (200, {"state": "done", "code": "bysemulti"}, {}))
-    mock.route("PUT", f"{prefix}/byse/part/*", byse_part)
+    # Byse takes the parts with POST. A PUT is what the node silently drops, so
+    # the mock answers it the way the real one does: no answer at all.
+    mock.route("POST", f"{prefix}/byse/part/*", byse_part)
+    mock.route("PUT", f"{prefix}/byse/part/*", lambda req: (405, {"error": "method_not_allowed"}, {}))
     mock.route("GET", f"{prefix}/byse/files", lambda req: (200, {"data": [byse_file("bysemulti")]}, {}))
     mock.route("GET", f"{prefix}/byse/files/*", lambda req: (
         200,

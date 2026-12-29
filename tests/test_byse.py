@@ -43,6 +43,8 @@ def test_byse_sends_the_file_in_parts(configured, mock, tmp_path):
     assert result.thumb == "https://img.example/bysemulti.jpg"
     assert len(mock.state["byse_parts"]) >= 1
     assert sum(mock.state["byse_parts"].values()) == len(MP4_BYTES)
+    # A PUT is dropped by the real node mid-body; the mock refuses it outright.
+    assert all(entry["method"] == "POST" for entry in mock.log if "/byse/part/" in entry["path"])
     assert mock.state["byse_upload"]["title"] == "clip"
     assert mock.state["byse_upload"]["size_bytes"] == len(MP4_BYTES)
 
@@ -54,7 +56,8 @@ def test_byse_remote_upload_is_used_when_the_node_refuses(configured, mock, monk
     def refuse(*args, **kwargs):
         raise ConnectionResetError("connection reset by peer")
 
-    monkeypatch.setattr("requests.put", refuse)
+    monkeypatch.setattr("requests.post", refuse)
+    monkeypatch.setattr("onionvault.hosts.byse.PART_RETRY_PAUSES", (0,))
 
     result = client.upload(_video(tmp_path), title="clip", remote_source="https://cdn.example/a.mp4")
 
@@ -205,3 +208,26 @@ def test_a_purged_row_uploads_from_its_mirror_link(configured, mock, tmp_path):
     client = hosts.clients(configured.settings)["byse"]
     result = client.upload(tmp_path / "gone.mp4", title="clip", remote_source="https://cdn.example/a.mp4")
     assert "remote" in result.remote_id
+
+
+def test_byse_finds_the_code_in_the_listing_when_the_state_never_gives_one(
+    configured, monkeypatch, tmp_path
+):
+    """A 522 MB upload landed, but the state answer kept saying "receiving"."""
+    client = hosts.clients(configured.settings)["byse"]
+    path = _video(tmp_path)
+    size = path.stat().st_size
+    monkeypatch.setattr("onionvault.hosts.byse.STATE_POLL_SECONDS", 0)
+    real_call = client._call
+
+    def fake_call(method, target, **kwargs):
+        if str(target).startswith("http"):
+            return {"state": "receiving", "bytes": 0}
+        if str(target).startswith("/files?"):
+            return {"data": [{"code": "byselate", "size_bytes": size, "status": "ready"}]}
+        return real_call(method, target, **kwargs)
+
+    monkeypatch.setattr(client, "_call", fake_call)
+    code = client._await_parts({"state_url": "https://upload.example/up/state?u=1"}, size, path.name)
+
+    assert code == "byselate"

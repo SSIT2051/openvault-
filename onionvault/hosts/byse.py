@@ -25,6 +25,12 @@ import requests
 
 from .base import HostClient, HostError, UploadResult
 
+# Byse asks for a part to be sent again when it gets no answer, so the pauses
+# grow: a busy node usually takes the second try.
+PART_RETRY_PAUSES = (0, 1, 3, 6)
+# Each upload asks the account twice a round, so the wait stays off the 600 rpm.
+STATE_POLL_SECONDS = 10
+
 API = "https://api.byse.sx/v2"
 
 
@@ -159,7 +165,9 @@ class ByseClient(HostClient):
         # A purged row reaches this client with an empty path: only a real file
         # may be sent by parts, everything else goes through remote_source.
         local = path.is_file()
-        existing = self.existing(title=title, size=path.stat().st_size if local else 0)
+        existing = self.existing(
+            title=title, size=path.stat().st_size if local else 0, name=path.name if local else ""
+        )
         if existing:
             return existing
         if local:
@@ -186,28 +194,33 @@ class ByseClient(HostClient):
                 problems.append(f"{str(exc)[:120]} ({source[:50]})")
         raise HostError(self.host, "; ".join(problems) or "nothing to upload")
 
-    def existing(self, *, title: str, size: int) -> UploadResult | None:
+    def existing(self, *, title: str, size: int, name: str = "") -> UploadResult | None:
         """The code this file already has on the account, if any.
 
         A retry used to make a second copy of the same video, so a title that
-        the account already holds at the same byte size is this file.
+        the account already holds at the same byte size is this file. The file
+        name is asked too: it is what the upload sends, and a title can be
+        empty or cut short.
         """
-        needle = (title or "").strip()
         # A size of zero means the file is already gone, and a title alone is
         # too weak a match: only the same bytes under the same name count.
-        if not needle or needle.startswith("http") or size <= 0:
+        if size <= 0:
             return None
-        try:
-            answer = self._call("GET", f"/files?limit=100&search={requests.utils.quote(needle[:80])}")
-        except HostError:
-            return None
-        for row in answer.get("data") or []:
-            if int(row.get("size_bytes") or 0) != int(size):
+        for needle in (title, name):
+            needle = (needle or "").strip()
+            if len(needle) < 2 or needle.startswith("http"):
                 continue
-            code = str(row.get("code") or "")
-            if not code or str(row.get("status") or "") in ("failed", "deleted"):
+            try:
+                answer = self._call("GET", f"/files?limit=100&search={requests.utils.quote(needle[:80])}")
+            except HostError:
                 continue
-            return self._result(code, row, title=title)
+            for row in answer.get("data") or []:
+                if int(row.get("size_bytes") or 0) != int(size):
+                    continue
+                code = str(row.get("code") or "")
+                if not code or str(row.get("status") or "") in ("failed", "deleted"):
+                    continue
+                return self._result(code, row, title=title)
         return None
 
     def _multipart(
@@ -241,53 +254,88 @@ class ByseClient(HostClient):
                 chunk = handle.read(part_size)
                 if not chunk:
                     break
-                target = part_url.replace("{n}", str(number))
-                try:
-                    # The upload node is not the API: it takes the bytes alone.
-                    resp = requests.put(
-                        target,
-                        data=chunk,
-                        timeout=max(self.timeout, 300),
-                        headers={
-                            "Content-Type": "application/octet-stream",
-                            "Content-Length": str(len(chunk)),
-                        },
-                    )
-                except (requests.RequestException, OSError) as exc:
-                    raise HostError(self.host, f"part {number}: {exc}"[:180]) from exc
-                if resp.status_code >= 400:
-                    raise HostError(
-                        self.host,
-                        f"part {number}: HTTP {resp.status_code} {resp.text[:120]}",
-                        status=resp.status_code,
-                    )
+                self._send_part(part_url.replace("{n}", str(number)), chunk, number)
                 sent += len(chunk)
                 if progress:
                     progress(sent, size)
 
-        code = self._await_parts(started, size)
+        code = self._await_parts(started, size, os.path.basename(path))
         data = self._file(code)
         return self._result(code, data, title=title)
 
-    def _await_parts(self, started: dict[str, Any], size: int) -> str:
-        state_url = str(started.get("state_url") or "")
-        deadline = time.monotonic() + max(self.settings.int("byse_wait_seconds"), 60)
-        while state_url and time.monotonic() < deadline:
+    def _send_part(self, target: str, chunk: bytes, number: int) -> None:
+        """Send one part, and try again when the node gives no answer.
+
+        The part goes with POST: the node used to answer a PUT, then started
+        dropping the connection part-way through the body, which reads as a
+        network fault and cost every upload. Byse's own example program uses
+        `curl --data-binary`, which is a POST too.
+        """
+        last: str = "no answer"
+        for pause in PART_RETRY_PAUSES:
+            if pause:
+                time.sleep(pause)
             try:
-                state = self._call("GET", state_url, absolute=True, timeout=60)
-            except HostError:
-                state = {}
-            if str(state.get("state") or "") in ("failed",):
-                raise HostError(self.host, f"upload state: {state.get('error') or 'failed'}")
-            code = str(state.get("code") or state.get("file_code") or "")
-            if code:
-                return code
-            time.sleep(3)
-        # The parts landed but the code is only on the account listing.
-        newest = self._call("GET", "/files?limit=1").get("data") or []
-        if newest and int(newest[0].get("size_bytes") or size) == size:
-            return str(newest[0].get("code") or "")
+                resp = requests.post(
+                    target,
+                    data=chunk,
+                    timeout=max(self.timeout, 300),
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(len(chunk)),
+                    },
+                )
+            except (requests.RequestException, OSError) as exc:
+                last = str(exc)[:180]
+                continue
+            if resp.status_code < 400:
+                return
+            last = f"HTTP {resp.status_code} {resp.text[:120]}"
+            if resp.status_code not in (429,) and resp.status_code < 500:
+                raise HostError(self.host, f"part {number}: {last}", status=resp.status_code)
+        raise HostError(self.host, f"part {number}: {last}"[:180])
+
+    def _await_parts(self, started: dict[str, Any], size: int, name: str) -> str:
+        """Wait for the code, which comes only once every part is assembled.
+
+        The account listing is what says the file is there: the state answer can
+        keep saying "receiving" long after the video is on the account, so a
+        big upload used to be reported as failed minutes after it had landed.
+        """
+        state_url = str(started.get("state_url") or "")
+        deadline = time.monotonic() + max(self.settings.int("byse_wait_seconds"), 1200)
+        while time.monotonic() < deadline:
+            found = self._find_uploaded(name, size)
+            if found:
+                return found
+            if state_url:
+                try:
+                    state = self._call("GET", state_url, absolute=True, timeout=60)
+                except HostError:
+                    state = {}
+                if str(state.get("state") or "") == "failed":
+                    raise HostError(self.host, f"upload state: {state.get('error') or 'failed'}")
+                code = str(state.get("code") or state.get("file_code") or "")
+                if code:
+                    return code
+            time.sleep(STATE_POLL_SECONDS)
         raise HostError(self.host, "upload finished without a file code")
+
+    def _find_uploaded(self, name: str, size: int) -> str:
+        """The code of a file that landed after the state answer went quiet."""
+        if not name or size <= 0:
+            return ""
+        try:
+            answer = self._call("GET", f"/files?limit=100&search={requests.utils.quote(name[:80])}")
+        except HostError:
+            return ""
+        for row in answer.get("data") or []:
+            if int(row.get("size_bytes") or 0) != size:
+                continue
+            code = str(row.get("code") or "")
+            if code and str(row.get("status") or "") not in ("failed", "deleted"):
+                return code
+        return ""
 
     def _remote(
         self,
