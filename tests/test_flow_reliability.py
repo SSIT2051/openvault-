@@ -87,7 +87,10 @@ def _clients(state, **kwargs):
 
 
 def _media_with_file(state, media_id, size=2048):
-    path = state.home / f"{media_id:06d}__clip.mp4"
+    # A downloaded file lives in the media directory; the purge only ever
+    # deletes there.
+    path = state.storage.media_dir / f"{media_id:06d}__clip.mp4"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"v" * size)
     state.db.update_media(media_id, local_path=str(path), status="downloaded")
     return path
@@ -131,7 +134,7 @@ def test_an_inconclusive_verification_is_not_a_failure(state):
     clients = _clients(state)
     pipe = _pipeline(state, clients)
     media_id = state.db.add_media(page_url="https://site.example/v/1", title="clip")
-    path = _media_with_file(state, media_id)
+    _media_with_file(state, media_id)
 
     pipe.queue_uploads(media_id)
     clients["byse"].reachable = False  # the check cannot see the hoster

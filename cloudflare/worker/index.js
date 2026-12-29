@@ -110,7 +110,10 @@ async function tursoQuery(env, sql, args = []) {
 }
 __name(tursoQuery, "tursoQuery");
 var TURSO_FIELDS = "id,title,tags,tags_canon,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at";
-var TURSO_MEDIA_FILTER = "(remote_code IS NOT NULL AND remote_code != '' OR streamtape_id IS NOT NULL AND streamtape_id != '' OR upvid_id IS NOT NULL AND upvid_id != '' OR vidmoly_id IS NOT NULL AND vidmoly_id != '' OR byse_id IS NOT NULL AND byse_id != '' OR byse_backup_id IS NOT NULL AND byse_backup_id != '')";
+// A row a curator took down keeps its links until the next sync, and one that
+// was never a video can carry a stale code, so the status is checked as well.
+var TURSO_PUBLISHED = "(status IS NULL OR status NOT IN ('rejected', 'invalid'))";
+var TURSO_MEDIA_FILTER = `(remote_code IS NOT NULL AND remote_code != '' OR streamtape_id IS NOT NULL AND streamtape_id != '' OR upvid_id IS NOT NULL AND upvid_id != '' OR vidmoly_id IS NOT NULL AND vidmoly_id != '' OR byse_id IS NOT NULL AND byse_id != '' OR byse_backup_id IS NOT NULL AND byse_backup_id != '') AND ${TURSO_PUBLISHED}`;
 // A ranked feed instead of "newest first": the home page drew its hero from
 // the eight latest rows, and most of those carry no picture yet, so the slider
 // showed two slides. Thumbs, mirrors, views and freshness are scored, and a
@@ -364,8 +367,13 @@ function publicItem(row) {
   ];
   slots.forEach(([, target, type], index) => {
     const slot = index + 1;
+    // The player used to open the redirect route, which cost a whole round trip
+    // before the hoster's own page even started loading. The direct address is
+    // handed out alongside it so a press on play goes straight there; the
+    // redirect stays for old links and for the "open in a tab" button.
+    item[`hd${slot}_direct`] = target || "";
+    // One address, not two: the page's "open in a tab" link uses this as well.
     item[`hd${slot}_embed`] = target ? `/api/public/embed/${id}/${slot}` : "";
-    item[`hd${slot}_open`] = target ? `/api/public/embed/${id}/${slot}` : "";
     item[`hd${slot}_type`] = target ? type : "";
   });
   return item;
@@ -912,11 +920,24 @@ var index_default = {
         if (hit) return hit;
         const row = await rowById(env, thumb[1]);
         let resp = null;
+        // The poster frames are published as static files on the site's own CDN,
+        // so the usual cold card costs one edge fetch and never waits for the
+        // sandbox to wake up.
+        const images = String(env.IMAGES_BASE || "https://onionvault-img.pages.dev").replace(/\/$/, "");
+        try {
+          const candidate = await fetch(`${images}/gen-${thumb[1]}.jpg`, {
+            headers: { accept: "image/*" },
+            signal: AbortSignal.timeout(2500),
+            cf: { cacheEverything: true, cacheTtl: 2592000 }
+          });
+          const type = candidate.headers.get("content-type") || "";
+          if (candidate.ok && type.startsWith("image/") && !type.includes("svg")) resp = candidate;
+        } catch {
+        }
         // The origin knows about posters cut from the video itself, and those are
         // card-sized; the source image is often black, or the full-size capture.
-        // Ask it first and keep the source URL as the fallback for the times the
-        // sandbox is asleep.
-        const origin = String((await originBase(env)) || "").replace(/\/$/, "");
+        // Ask it next and keep the source URL as the last resort.
+        const origin = resp ? "" : String((await originBase(env)) || "").replace(/\/$/, "");
         if (origin && origin !== "https://origin.invalid") {
           try {
             const candidate = await fetch(`${origin}/api/public/thumb/${thumb[1]}`, {

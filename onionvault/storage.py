@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,28 +30,64 @@ class Storage:
         # Bytes promised to downloads that have started but whose files are not
         # complete yet. Without it two workers both see free space, both start,
         # and the pair overshoots the budget by a whole file each.
-        self._reserved = 0
-        self._widest = 0
+        #
+        # Each hold is kept under the key of the job that took it. A hold whose
+        # job is gone can then be dropped by ``reap``: a plain counter leaked
+        # one reservation whenever a thread died between taking it and entering
+        # its ``finally``, and because the widest hold was remembered for ever,
+        # a single leak refused every download with "a wide download owns the
+        # disk" while the disk stood empty.
+        self._holds: dict[str, tuple[int, float]] = {}
         self._reserve_lock = threading.RLock()
 
-    def try_reserve(self, size: int, *, pending: int = 0) -> tuple[bool, str]:
+    def try_reserve(self, size: int, *, pending: int = 0, key: str = "") -> tuple[bool, str]:
         """Admit and hold in one step, so two workers cannot both pass the check."""
         with self._reserve_lock:
             admitted, reason = self.can_admit(size, pending=pending)
             if admitted:
-                self._reserved += max(0, int(size))
-                self._widest = max(getattr(self, "_widest", 0), int(size))
+                self._holds[key or f"anon-{time.time_ns()}"] = (max(0, int(size)), time.time())
             return admitted, reason
 
-    def release(self, size: int) -> None:
+    def release(self, size: int | None = None, *, key: str = "") -> None:
+        """Drop one hold: by key when given, else the oldest of that size."""
         with self._reserve_lock:
-            self._reserved = max(0, self._reserved - max(0, int(size)))
-            if self._reserved == 0:
-                self._widest = 0
+            if key:
+                self._holds.pop(key, None)
+                return
+            if size is None:
+                return
+            for held_key, (held, _stamp) in sorted(self._holds.items(), key=lambda item: item[1][1]):
+                if held == max(0, int(size)):
+                    self._holds.pop(held_key, None)
+                    return
+            # No matching hold: the ledger is already short by this much, so
+            # there is nothing to give back.
+
+    def reap(self, active_keys: set[str] | None = None, *, max_age_seconds: int = 0) -> int:
+        """Forget holds whose job no longer exists. Returns how many were dropped.
+
+        Only ``download-`` holds are matched against ``active_keys``: those name
+        a job row that can be asked about. A relay hold belongs to the pass that
+        took it and has no job row, so it is retired by age alone.
+        """
+        with self._reserve_lock:
+            dropped = 0
+            now = time.time()
+            for held_key, (_bytes, stamp) in list(self._holds.items()):
+                job_gone = (
+                    active_keys is not None
+                    and held_key.startswith("download-")
+                    and held_key not in active_keys
+                )
+                too_old = bool(max_age_seconds) and (now - stamp) > max_age_seconds
+                if job_gone or too_old:
+                    self._holds.pop(held_key, None)
+                    dropped += 1
+            return dropped
 
     def reserved_bytes(self) -> int:
         with self._reserve_lock:
-            return self._reserved
+            return sum(size for size, _stamp in self._holds.values())
 
     def reservation_floor(self) -> int:
         return int(self.settings.float("download_reserve_mb") * 1024 * 1024)
@@ -129,7 +166,8 @@ class Storage:
 
     def _widest_running(self) -> int:
         """The largest reservation still outstanding, so a wide job can be seen."""
-        return getattr(self, "_widest", 0)
+        with self._reserve_lock:
+            return max((size for size, _stamp in self._holds.values()), default=0)
 
     # ----------------------------------------------------------------- action
 
@@ -141,6 +179,15 @@ class Storage:
         if not path:
             return 0
         target = Path(path)
+        # Only ever delete inside the media directory. A local_path can arrive
+        # from a restored bundle or a hand-edited row, and this method runs on a
+        # timer with no operator watching: pointed at ov.db it would take the
+        # catalogue with it.
+        try:
+            if not target.resolve().is_relative_to(self.media_dir.resolve()):
+                return 0
+        except OSError:
+            return 0
         try:
             if not target.exists():
                 return 0
@@ -205,7 +252,7 @@ class Storage:
             row["local_path"]
             for row in self.db.query("SELECT local_path FROM media WHERE local_path != ''")
         }
-        now = __import__("time").time()
+        now = time.time()
         out: list[Path] = []
         for path in self.media_dir.rglob("*"):
             if not path.is_file() or str(path) in known:

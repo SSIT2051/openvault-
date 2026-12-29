@@ -149,3 +149,55 @@ def test_ytdlp_page_blocklist_is_remembered(budget):
         assert downloader._prefer_ytdlp(media, low) is False
     finally:
         Downloader._unsupported_pages.discard("jav.guru")
+
+
+def test_a_leaked_hold_is_reaped_and_downloads_resume(budget):
+    """One hold left behind refused every download for ever.
+
+    The ledger used to be a counter plus a remembered widest hold: a thread that
+    died between taking the hold and reaching its ``finally`` left both behind,
+    and every later download was told "a wide download owns the disk" while the
+    disk stood empty. Holds are keyed now, so the maintenance pass can drop the
+    ones whose job is gone.
+    """
+    storage = Storage(budget.db, budget.settings, budget.home / "media")
+    admitted, _ = storage.try_reserve(12 * GB, key="download-7")
+    assert admitted
+    assert storage.reserved_bytes() == 12 * GB
+
+    # The job died; nothing releases the hold.
+    dropped = storage.reap({"download-9"})
+    assert dropped == 1
+    assert storage.reserved_bytes() == 0
+
+    admitted, reason = storage.try_reserve(12 * GB, key="download-9")
+    assert admitted, reason
+
+
+def test_a_hold_is_given_back_by_its_own_key(budget):
+    storage = Storage(budget.db, budget.settings, budget.home / "media")
+    storage.try_reserve(2 * GB, key="download-1")
+    storage.try_reserve(3 * GB, key="download-2")
+    storage.release(key="download-1")
+    assert storage.reserved_bytes() == 3 * GB, "the other job's hold must survive"
+    storage.release(key="download-2")
+    assert storage.reserved_bytes() == 0
+
+
+def test_reaping_keeps_holds_of_live_jobs(budget):
+    storage = Storage(budget.db, budget.settings, budget.home / "media")
+    storage.try_reserve(2 * GB, key="download-1")
+    assert storage.reap({"download-1"}) == 0
+    assert storage.reserved_bytes() == 2 * GB
+
+
+def test_an_aged_hold_is_dropped_even_without_a_job(budget):
+    """A relay hold has no job row, so only its age can retire it."""
+    storage = Storage(budget.db, budget.settings, budget.home / "media")
+    storage.try_reserve(2 * GB, key="relay-5")
+    assert storage.reap(set(), max_age_seconds=3600) == 0
+    with storage._reserve_lock:
+        size, _stamp = storage._holds["relay-5"]
+        storage._holds["relay-5"] = (size, 0.0)
+    assert storage.reap(set(), max_age_seconds=3600) == 1
+    assert storage.reserved_bytes() == 0

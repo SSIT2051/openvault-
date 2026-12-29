@@ -153,9 +153,9 @@ def test_an_unmeasured_download_reserves_only_the_cap(wired, mock):
     crawl(wired, mock)
     ids = [int(row["id"]) for row in wired.db.media_list(limit=10)]
     measured, unmeasured = ids[0], ids[1]
-    wired.db.update_media(measured, size=(9 * 1024 ** 3))
+    wired.db.update_media(measured, size=(9 * 1024**3))
     wired.db.update_media(unmeasured, size=0)
-    assert wired.db.size_estimate(wired.db.media(unmeasured)) == 9 * 1024 ** 3
+    assert wired.db.size_estimate(wired.db.media(unmeasured)) == 9 * 1024**3
 
     wired.db.enqueue("download", unmeasured)
     job = wired.db.claim_job("download", "sandbox")
@@ -163,7 +163,7 @@ def test_an_unmeasured_download_reserves_only_the_cap(wired, mock):
     real = wired.storage.try_reserve
     wired.storage.try_reserve = lambda size, **kwargs: (asked.append(size), real(size, **kwargs))[1]
     wired.pipeline.run_download_job(job)
-    assert asked == [3 * 1024 ** 3], "the guess is capped, so the rest of the pool still fits"
+    assert asked == [3 * 1024**3], "the guess is capped, so the rest of the pool still fits"
 
 
 def test_paused_host_defers_only_that_mirror(wired, mock):
@@ -285,7 +285,11 @@ def test_remote_complete_records_hosts(wired, mock):
                 "duration": 12,
                 "hosts": {
                     "doodstream": {"remote_id": "d9", "url": "https://dood.example/e/d9"},
-                    "byse": {"remote_id": "b9", "embed": "https://byse.example/e/b9", "url": "https://byse.example/e/b9"},
+                    "byse": {
+                        "remote_id": "b9",
+                        "embed": "https://byse.example/e/b9",
+                        "url": "https://byse.example/e/b9",
+                    },
                 },
             },
             headers={"x-worker-token": wired.worker_token},
@@ -375,8 +379,11 @@ def test_a_repair_download_keeps_the_mirrors_it_downloaded_from(state, monkeypat
 
     media_id = state.db.add_media("https://91porna.com/view/repair", title="Repair me")
     state.db.set_host(
-        media_id, "streamtape", status="uploaded",
-        url="https://streamtape.com/v/keepme", remote_id="keepme",
+        media_id,
+        "streamtape",
+        status="uploaded",
+        url="https://streamtape.com/v/keepme",
+        remote_id="keepme",
     )
     path = state.storage.media_dir / "repair.mp4"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -397,7 +404,7 @@ def test_a_repair_download_keeps_the_mirrors_it_downloaded_from(state, monkeypat
 def test_a_file_larger_than_the_budget_fails_instead_of_waiting_forever(state, monkeypatch):
     state.settings.set("storage_budget_gb", 1)
     media_id = state.db.add_media("https://www.xvideos.com/video.abc/big", title="Huge")
-    state.db.update_media(media_id, size=5 * 1024 ** 3)
+    state.db.update_media(media_id, size=5 * 1024**3)
     job_id = state.db.enqueue("download", media_id, {})
 
     assert state.pipeline.run_download_job(state.db.job(job_id)) == "failed"
@@ -503,3 +510,96 @@ def test_a_repair_download_never_retires_a_live_row(wired, mock):
 
     assert wired.db.media(media_id)["status"] == "purged"
     assert wired.db.hosts_for(media_id)["byse"]["status"] == "failed"
+
+
+def test_a_short_pornhub_clip_is_dropped_before_it_is_uploaded(wired, mock, monkeypatch):
+    """The rule is cheaper at download time than a takedown after four uploads."""
+    from onionvault.download import DownloadResult
+
+    media_id = wired.db.add_media(
+        page_url="https://www.pornhub.com/view_video.php?viewkey=short",
+        title="Poolside Photoshoot",
+        stream_url=f"{mock.url}/files/clip.mp4",
+    )
+    wired.db.set_status(media_id, "pending")
+    target = wired.storage.media_dir / f"{media_id:06d}__clip.mp4"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(MP4_BYTES)
+
+    monkeypatch.setattr(
+        wired.pipeline.downloader,
+        "download",
+        lambda media, **kwargs: DownloadResult(path=target, size=len(MP4_BYTES), duration=42.0),
+    )
+    wired.db.enqueue("download", media_id, {})
+    job = wired.db.claim_job("download", "sandbox", local_only=True)
+    status = wired.pipeline.run_download_job(job)
+
+    assert status == "invalid"
+    row = wired.db.media(media_id)
+    assert row["status"] == "invalid"
+    assert "trailer" in row["error"]
+    assert not target.exists()
+    assert wired.db.job_counts()["upload"]["done"] == 0
+
+
+def test_an_upload_that_lands_after_a_takedown_is_dropped(wired, mock):
+    """Curation runs while uploads are in flight; a late copy must not go live."""
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+    job = wired.db.claim_job("download", "sandbox", local_only=True)
+    wired.pipeline.run_download_job(job)
+    media_id = int(job["media_id"])
+
+    wired.db.set_status(media_id, "rejected", "curation removed it")
+    upload = wired.db.claim_job("upload", "sandbox", local_only=True)
+    host = json.loads(upload["payload"])["host"]
+    status = wired.pipeline.run_upload_job(upload)
+
+    assert status in ("done", "skipped")
+    assert wired.db.media(media_id)["status"] == "rejected"
+    row = wired.db.hosts_for(media_id).get(host) or {}
+    assert row.get("status") != "uploaded", "the late copy was recorded as a live mirror"
+    assert not row.get("remote_id")
+    dropped = [r for r in mock.log if r["path"].endswith("/file/delete") and r["query"].get("file") == "st1"]
+    assert dropped, "the copy stayed on the hoster"
+
+
+def test_a_remote_worker_copy_landing_after_a_takedown_is_dropped(wired, mock):
+    """The VPS uploads straight to the hosters, so its report needs the same guard."""
+    from fastapi.testclient import TestClient
+
+    from onionvault.api import create_app
+
+    crawl(wired, mock)
+    wired.maintenance.refill_downloads()
+
+    with TestClient(create_app(wired)) as client:
+        job = client.post(
+            "/api/worker/claim",
+            json={"node": "vps-b"},
+            headers={"x-worker-token": wired.worker_token},
+        ).json()["job"]
+        media_id = int(wired.db.job(job["id"])["media_id"])
+        wired.db.set_status(media_id, "rejected", "curation removed it")
+
+        response = client.post(
+            "/api/worker/remote-complete",
+            json={
+                "job_id": job["id"],
+                "lease_id": job["lease_id"],
+                "node": "vps-b",
+                "size": 4096,
+                "duration": 12,
+                "hosts": {"doodstream": {"remote_id": "d9", "url": "https://dood.example/e/d9"}},
+            },
+            headers={"x-worker-token": wired.worker_token},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["rejected"] is True
+
+    assert wired.db.media(media_id)["status"] == "rejected"
+    row = wired.db.hosts_for(media_id).get("doodstream") or {}
+    assert row.get("status") == "skipped" and not row.get("remote_id")
+    assert [r for r in mock.log if r["path"].endswith("/dood/file/delete") and r["query"].get("file_code") == "d9"]

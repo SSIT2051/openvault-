@@ -106,6 +106,9 @@
         label,
         host,
         embed,
+        // Straight to the hoster when the catalogue hands out the address: one
+        // round trip less between the press and the first frame.
+        direct: item[key + '_direct'] || '',
         open: url(item[key + '_open']) || embed,
         type: item[key + '_type'] || 'iframe',
       });
@@ -575,7 +578,8 @@
     // no hoster page loads at all. Every other mirror is its own player.
     if (source.type === 'video') {
       video.onerror = () => nextMirror();
-      video.src = source.embed;
+      video.referrerPolicy = 'no-referrer';
+      video.src = source.direct || source.embed;
       video.hidden = false;
       video.play().catch(() => {});
       return;
@@ -586,7 +590,8 @@
         frameTimer = 0;
       }
     };
-    frame.src = source.embed;
+    frame.referrerPolicy = 'no-referrer';
+    frame.src = source.direct || source.embed;
     frame.hidden = false;
     // A cross-origin frame reports no error, so a hoster that never answers at
     // all is caught by the missing load event. A blank page that did load still

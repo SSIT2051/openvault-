@@ -7,15 +7,12 @@ import os
 from pathlib import Path
 from typing import Any
 
-GB = 1024 ** 3
+GB = 1024**3
 
 DEFAULTS: dict[str, Any] = {
     # general
     "site_name": "OnionVault",
-    "user_agent": (
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/122.0 Safari/537.36"
-    ),
+    "user_agent": ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36"),
     "http_timeout": 30,
     "download_stall_seconds": 300,
     # A multi-gigabyte upload to a slow hoster needs more than the request
@@ -49,6 +46,18 @@ DEFAULTS: dict[str, Any] = {
     "storage_budget_gb": 19.0,
     # Never promised to a download: the disk still has to hold logs, the DB and
     # the ffmpeg scratch file while a file is being written.
+    # Poster frames are copied to a Pages project so a card picture never waits
+    # for the sandbox; `poster_publish_minutes` spaces the deploys out.
+    # A Pornhub clip under five minutes is a trailer, and a clip that is not
+    # pornography has no place here. `curation_dry_run` records the verdicts
+    # without taking anything down, so the list can be read before it acts.
+    "curation_enabled": True,
+    "curation_dry_run": True,
+    "curation_batch": 40,
+    "curation_model": True,
+    "curation_minutes": 10,
+    "posters_enabled": True,
+    "poster_publish_minutes": 15,
     "storage_headroom_gb": 1.0,
     "reservation_cap_gb": 3.0,
     # A download this big owns the disk: nothing else starts until it is done,

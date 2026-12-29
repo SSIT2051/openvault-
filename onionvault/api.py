@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
-import shutil
+import os
 import threading
 import time
 from datetime import UTC, datetime
@@ -85,12 +85,8 @@ class AppState:
         self.storage = Storage(self.db, self.settings, media_dir(self.home))
         self.cloud = CloudSync(self.db, self.settings)
         self.advisor = Advisor(self.db, self.settings)
-        self.pipeline = Pipeline(
-            self.db, self.settings, self.storage, media_dir(self.home), advisor=self.advisor
-        )
-        self.maintenance = Maintenance(
-            self.db, self.settings, self.storage, pipeline=self.pipeline, cloud=self.cloud
-        )
+        self.pipeline = Pipeline(self.db, self.settings, self.storage, media_dir(self.home), advisor=self.advisor)
+        self.maintenance = Maintenance(self.db, self.settings, self.storage, pipeline=self.pipeline, cloud=self.cloud)
         self.auth = auth_mod.Auth(self.db, self.settings, str(self.home))
         if not self.auth.bootstrap_from_env():
             if self.auth.ensure_password():
@@ -127,17 +123,13 @@ def _needs_the_local_worker(error: str) -> bool:
     lowered = error.lower()
     if "impersonate target" in lowered:
         return True
-    return any(
-        needle in lowered
-        for needle in ("signal: killed", "out of memory", "cannot allocate memory", "oom")
-    )
+    return any(needle in lowered for needle in ("signal: killed", "out of memory", "cannot allocate memory", "oom"))
 
 
 def _transport_flake(error: str) -> bool:
     lowered = error.lower()
     return any(
-        needle in lowered
-        for needle in ("connection reset", "connection aborted", "broken pipe", "unexpected eof")
+        needle in lowered for needle in ("connection reset", "connection aborted", "broken pipe", "unexpected eof")
     )
 
 
@@ -188,14 +180,13 @@ def create_app(state: AppState | None = None) -> FastAPI:
                 thumb_rows.clear()
             thumb_rows[int(media_id)] = (now, row)
         return row
+
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI):
         state.start_workers()
         # The pointer is published on every boot: a resumed sandbox is already
         # on a new address before the first ping can correct it.
-        threading.Thread(
-            target=cloud.publish_origin, args=(state.settings,), daemon=True
-        ).start()
+        threading.Thread(target=cloud.publish_origin, args=(state.settings,), daemon=True).start()
         try:
             yield
         finally:
@@ -212,8 +203,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
     app.state.console = console.mount_console(
         app,
         state.home,
-        authorize=lambda ws: (ws.client is not None
-        and ws.client.host in {"127.0.0.1", "::1"})
+        authorize=lambda ws: (ws.client is not None and ws.client.host in {"127.0.0.1", "::1"})
         or bool(state.auth.verify(ws.cookies.get(auth_mod.COOKIE))),
     )
 
@@ -283,7 +273,9 @@ def create_app(state: AppState | None = None) -> FastAPI:
         wait = max(state.auth.locked_for(key) for key in keys)
         if wait:
             state.db.event(
-                "auth", f"login refused for {username or '(empty)'}: locked out", level="warn",
+                "auth",
+                f"login refused for {username or '(empty)'}: locked out",
+                level="warn",
                 meta={"retry_after": wait, "client": client},
             )
             raise HTTPException(
@@ -364,13 +356,15 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/public/catalog")
     def public_catalog(page: int = 1, limit: int = 24, sort: str = "latest", q: str = "", tag: str = ""):
+        # Clamped here as well as in the query: the page count is computed from
+        # this value, so a limit of zero divided by zero and answered 500.
+        limit = max(1, min(100, int(limit)))
+        page = max(1, int(page))
         rows, total = state.db.public_media(page=page, limit=limit, q=q or None, sort=sort, tag=tag or None)
         host_map = _hosts_map(state.db, [int(row["id"]) for row in rows])
         live = set(hosts.live_hosts(state.settings))
         posters = _poster_ids()
-        items = [
-            _public_item(row, host_map.get(int(row["id"]), {}), live, posters) for row in rows
-        ]
+        items = [_public_item(row, host_map.get(int(row["id"]), {}), live, posters) for row in rows]
         pages = max(1, (total + limit - 1) // limit)
         return {"items": items, "page": page, "limit": limit, "total": total, "pages": pages, "sort": sort}
 
@@ -384,9 +378,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         row = state.db.public_item(media_id)
         if not row:
             raise HTTPException(status_code=404, detail="not found")
-        item = _public_item(
-            row, state.db.hosts_for(media_id), set(hosts.live_hosts(state.settings)), _poster_ids()
-        )
+        item = _public_item(row, state.db.hosts_for(media_id), set(hosts.live_hosts(state.settings)), _poster_ids())
         return {"item": item}
 
     @app.get("/api/public/catalog/{media_id}/related")
@@ -395,9 +387,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         host_map = _hosts_map(state.db, [int(row["id"]) for row in rows])
         live = set(hosts.live_hosts(state.settings))
         posters = _poster_ids()
-        items = [
-            _public_item(row, host_map.get(int(row["id"]), {}), live, posters) for row in rows
-        ]
+        items = [_public_item(row, host_map.get(int(row["id"]), {}), live, posters) for row in rows]
         return {"items": items, "id": media_id}
 
     @app.get("/api/public/status")
@@ -449,7 +439,9 @@ def create_app(state: AppState | None = None) -> FastAPI:
                 if size > limit_bytes:
                     handle.close()
                     staged.unlink(missing_ok=True)
-                    raise HTTPException(status_code=413, detail=f"file is larger than {state.settings.int('upload_max_mb')} MB")
+                    raise HTTPException(
+                        status_code=413, detail=f"file is larger than {state.settings.int('upload_max_mb')} MB"
+                    )
                 handle.write(chunk)
         if size == 0:
             staged.unlink(missing_ok=True)
@@ -470,9 +462,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
             raise HTTPException(status_code=415, detail="that file is not playable video")
 
         # Only a row that already plays somewhere can answer "you have this one".
-        twin = (
-            state.db.find_content_duplicate(0, seconds, size, published_only=True) if seconds else None
-        )
+        twin = state.db.find_content_duplicate(0, seconds, size, published_only=True) if seconds else None
         if twin:
             staged.unlink(missing_ok=True)
             row = state.db.public_item(int(twin))
@@ -673,7 +663,9 @@ def create_app(state: AppState | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="no known settings")
         state.settings.set_many(known)
         state.db.event("settings", f"updated: {', '.join(sorted(known))}", meta={"keys": sorted(known)})
-        if {"crawl_workers", "download_workers", "upload_workers", "sequential_mode", "local_workers_enabled"} & set(known):
+        if {"crawl_workers", "download_workers", "upload_workers", "sequential_mode", "local_workers_enabled"} & set(
+            known
+        ):
             state.pipeline.restart()
             state.maintenance.start()
         return {"ok": True, "updated": sorted(known)}
@@ -760,8 +752,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         host_map = _hosts_map(state.db, [int(row["id"]) for row in rows])
         for row in rows:
             row["mirrors"] = {
-                host: bool((host_map.get(int(row["id"]), {}).get(host) or {}).get("url"))
-                for host in hosts.HOSTS
+                host: bool((host_map.get(int(row["id"]), {}).get(host) or {}).get("url")) for host in hosts.HOSTS
             }
             row["local_size_human"] = human(int(row.get("size") or 0))
         return {"media": rows, "counts": state.db.media_counts(), "total": state.db.media_total()}
@@ -782,8 +773,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         site = str(body.get("site") or "").strip()
         limit = max(1, min(int(body.get("limit") or 200), 5000))
         rows = state.db.query(
-            "SELECT id FROM media WHERE status = 'failed' AND page_url LIKE ? "
-            "ORDER BY id DESC LIMIT ?",
+            "SELECT id FROM media WHERE status = 'failed' AND page_url LIKE ? ORDER BY id DESC LIMIT ?",
             (f"%{site}%", limit),
         )
         for row in rows:
@@ -822,9 +812,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
     async def clear_queue(request: Request):
         payload = await _json(request)
         kind = str(payload.get("kind") or "download")
-        removed = state.db.execute(
-            "DELETE FROM jobs WHERE kind = ? AND status = 'queued'", (kind,)
-        ).rowcount
+        removed = state.db.execute("DELETE FROM jobs WHERE kind = ? AND status = 'queued'", (kind,)).rowcount
         state.db.event("queue", f"cleared {removed} queued {kind} jobs")
         return {"ok": True, "removed": removed}
 
@@ -852,21 +840,31 @@ def create_app(state: AppState | None = None) -> FastAPI:
             if name not in known:
                 seen = activity.get(name, "")
                 online = _fresh(seen, 180)
-                nodes.append({"name": name, "kind": "worker", "last_seen": seen, "running": count,
-                              "online": online, "detail": {},
-                              "state": "online" if online else ("stale" if _fresh(seen, 3600) else "offline")})
+                nodes.append(
+                    {
+                        "name": name,
+                        "kind": "worker",
+                        "last_seen": seen,
+                        "running": count,
+                        "online": online,
+                        "detail": {},
+                        "state": "online" if online else ("stale" if _fresh(seen, 3600) else "offline"),
+                    }
+                )
         if NODE_LOCAL not in {row["name"] for row in nodes}:
             seen = activity.get(NODE_LOCAL, "")
             online = bool(state.pipeline.running) or _fresh(seen, 180)
-            nodes.append({
-                "name": NODE_LOCAL,
-                "kind": "local",
-                "last_seen": seen or (utcnow() if online else ""),
-                "running": running.get(NODE_LOCAL, 0),
-                "online": online,
-                "state": "online" if online else "offline",
-                "detail": {},
-            })
+            nodes.append(
+                {
+                    "name": NODE_LOCAL,
+                    "kind": "local",
+                    "last_seen": seen or (utcnow() if online else ""),
+                    "running": running.get(NODE_LOCAL, 0),
+                    "online": online,
+                    "state": "online" if online else "offline",
+                    "detail": {},
+                }
+            )
         return {
             "nodes": nodes,
             "local_workers": state.settings.bool("local_workers_enabled"),
@@ -893,10 +891,7 @@ def create_app(state: AppState | None = None) -> FastAPI:
         except (OSError, ValueError):
             raise HTTPException(status_code=404, detail="no health check recorded yet")
         try:
-            report["log"] = [
-                line
-                for line in (Path(state.home) / "doctor.log").read_text().splitlines()[-5:]
-            ]
+            report["log"] = [line for line in (Path(state.home) / "doctor.log").read_text().splitlines()[-5:]]
         except OSError:
             report["log"] = []
         return report
@@ -1180,10 +1175,38 @@ def create_app(state: AppState | None = None) -> FastAPI:
         media = state.db.media(int(job["media_id"]))
         if not media:
             raise HTTPException(status_code=404, detail="media not found")
+        if job.get("status") == "done":
+            # A node whose request timed out retries the same completion; the
+            # work is already done, so the bytes are not sent a second time.
+            return {"ok": True, "duplicate": True, "media_id": int(media["id"]), "size": int(media.get("size") or 0)}
         target = state.storage.path_for(media, Path(file.filename or ".mp4").suffix or ".mp4")
-        with open(target, "wb") as handle:
-            shutil.copyfileobj(file.file, handle)
-        size = target.stat().st_size
+        # Written to a temporary name and moved into place only when whole: a
+        # node that dies mid-upload used to leave a truncated file at the final
+        # path, which then read as a finished download and was pushed to every
+        # hoster. The copy is also capped, because the node's own limit is not
+        # something the control plane can trust.
+        ceiling = state.settings.max_file_bytes()
+        scratch = target.with_name(f"{target.name}.temp.part")
+        size = 0
+        try:
+            with open(scratch, "wb") as handle:
+                while True:
+                    chunk = file.file.read(1 << 20)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if ceiling and size > ceiling:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"file exceeds max_file_gb ({human(ceiling)})",
+                        )
+                    handle.write(chunk)
+            if size == 0:
+                raise HTTPException(status_code=400, detail="empty file")
+            os.replace(scratch, target)
+        except BaseException:
+            scratch.unlink(missing_ok=True)
+            raise
         state.db.update_media(
             int(media["id"]),
             local_path=str(target),
@@ -1211,6 +1234,13 @@ def create_app(state: AppState | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="job not found")
         media_id = int(job["media_id"])
         uploads = payload.get("hosts") or {}
+        if (state.db.media(media_id) or {}).get("status") == "rejected":
+            for host, info in uploads.items():
+                if host in hosts.HOSTS and info.get("remote_id"):
+                    state.pipeline.discard_mirror(media_id, host, str(info["remote_id"]))
+            state.db.update_media(media_id, local_path="", status="rejected")
+            state.db.job_done(int(payload["job_id"]), str(payload.get("lease_id") or ""))
+            return {"ok": True, "media_id": media_id, "rejected": True}
         for host, info in uploads.items():
             if host not in hosts.HOSTS:
                 continue
@@ -1264,9 +1294,7 @@ def _hosts_map(db: Db, ids: list[int]) -> dict[int, dict[str, dict[str, Any]]]:
     if not ids:
         return {}
     placeholders = ",".join("?" for _ in ids)
-    rows = db.query(
-        f"SELECT * FROM media_hosts WHERE media_id IN ({placeholders})", tuple(ids)
-    )
+    rows = db.query(f"SELECT * FROM media_hosts WHERE media_id IN ({placeholders})", tuple(ids))
     out: dict[int, dict[str, dict[str, Any]]] = {}
     for row in rows:
         out.setdefault(int(row["media_id"]), {})[row["host"]] = row
@@ -1304,9 +1332,7 @@ def _public_item(
         "duration": int(float(media.get("duration") or 0)),
         "created_at": media.get("created_at") or "",
         "thumb": (
-            f"/api/public/thumb/{media_id}"
-            if media.get("thumb_url") or (posters and media_id in posters)
-            else ""
+            f"/api/public/thumb/{media_id}" if media.get("thumb_url") or (posters and media_id in posters) else ""
         ),
         "thumb_splash": bool(media.get("thumb_splash")),
         "has_thumb": bool(media.get("thumb_url")) or bool(posters and media_id in posters),
@@ -1404,11 +1430,7 @@ def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:
             "mode": "control",
         },
         "media": media,
-        "remote": {
-            key: value
-            for key, value in coverage.items()
-            if key in {"total", "backup"} or key.startswith("hd")
-        },
+        "remote": {key: value for key, value in coverage.items() if key in {"total", "backup"} or key.startswith("hd")},
         "keepalive_at": state.settings.str("keepalive_at"),
         "hosts": {
             "configured": hosts.configured_hosts(state.settings),
@@ -1440,10 +1462,7 @@ def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:
             "running": 0,
             "paused": len([s for s in state.db.sites() if not s.get("enabled")]),
         },
-        "targets": {
-            key: bool(client.configured())
-            for key, client in hosts.clients(state.settings).items()
-        },
+        "targets": {key: bool(client.configured()) for key, client in hosts.clients(state.settings).items()},
     }
     if public:
         # A visitor gets the size of the library and nothing about the work

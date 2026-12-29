@@ -88,3 +88,20 @@ def test_orphans_are_detected(state):
 
     found = storage.orphans(older_than_seconds=3600)
     assert orphan in found and keeper not in found
+
+
+def test_purge_refuses_anything_outside_the_media_directory(state, tmp_path):
+    """local_path can arrive from a restored bundle or a hand-edited row, and
+    the purge runs on a timer: pointed at ov.db it would take the catalogue."""
+    storage = state.storage
+    database = tmp_path / "ov" / "ov.db"
+    assert database.exists()
+
+    assert storage.purge(database) == 0
+    assert database.exists(), "the database must survive a purge"
+
+    inside = storage.media_dir / "000001.mp4"
+    inside.parent.mkdir(parents=True, exist_ok=True)
+    inside.write_bytes(b"x" * 32)
+    assert storage.purge(inside) == 32
+    assert not inside.exists()

@@ -241,7 +241,7 @@ class Rebalancer:
                     continue
             except Exception as exc:
                 hosts.note_failure(self.settings, target, exc)
-                self.db.set_host(media_id, target, status="deferred", error=str(exc)[:200])
+                self.db.note_host(media_id, target, status="deferred", error=str(exc)[:200])
                 self.db.event(
                     "rebalance",
                     f"#{media_id} -> {target} refused the copy: {str(exc)[:140]}",
@@ -274,7 +274,8 @@ class Rebalancer:
         if budget and size_hint and size_hint > budget:
             return 0
         hold = max(size_hint, self.storage.reservation_floor())
-        admitted, reason = self.storage.try_reserve(hold)
+        hold_key = f"relay-{media_id}"
+        admitted, reason = self.storage.try_reserve(hold, key=hold_key)
         if not admitted:
             self.db.event(
                 "rebalance",
@@ -290,11 +291,19 @@ class Rebalancer:
                 return 0
             floor = int(self.settings.float("min_upload_mb") * 1024 * 1024)
             if size < floor:
+                # Saying so once is enough: the row keeps coming back in the
+                # plan otherwise, and one 1 MiB clip cost a warning every pass.
                 self.db.event(
                     "rebalance",
                     f"#{media_id}: the {human(size)} relayed from {plan.relay[0][:60]} is not a video",
                     level="warn",
                     meta={"media_id": media_id, "host": target, "bytes": size},
+                )
+                self.db.note_host(
+                    media_id,
+                    target,
+                    status="deferred",
+                    error=f"source holds only {human(size)}, under the {human(floor)} floor",
                 )
                 return 0
             upload = client.upload(scratch, title=_title(media))
@@ -304,7 +313,7 @@ class Rebalancer:
         finally:
             with contextlib.suppress(OSError):
                 scratch.unlink(missing_ok=True)
-            self.storage.release(hold)
+            self.storage.release(key=hold_key)
 
     def _fetch(self, sources: list[str], dest: Path, ceiling: int) -> int:
         """Copy the first source that answers into ``dest``; 0 when none does."""

@@ -135,6 +135,16 @@ CREATE TABLE IF NOT EXISTS clearance (
     obtained_at REAL NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS curation (
+    media_id INTEGER PRIMARY KEY,
+    verdict TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    by TEXT NOT NULL DEFAULT '',
+    at TEXT NOT NULL,
+    acted INTEGER NOT NULL DEFAULT 0,
+    confidence REAL NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS ai_verdicts (
     signature TEXT PRIMARY KEY,
     action TEXT NOT NULL DEFAULT 'retry',
@@ -144,6 +154,9 @@ CREATE TABLE IF NOT EXISTS ai_verdicts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_kind_status ON jobs(kind, status);
+-- Every catalogue item and every mirror audit looks rows up by host alone; the
+-- primary key is (media_id, host), so without this each one scanned the table.
+CREATE INDEX IF NOT EXISTS idx_media_hosts_host ON media_hosts(host, status);
 CREATE INDEX IF NOT EXISTS idx_jobs_media ON jobs(media_id);
 CREATE INDEX IF NOT EXISTS idx_media_status ON media(status);
 CREATE INDEX IF NOT EXISTS idx_media_site ON media(site_id);
@@ -170,9 +183,7 @@ def _shift(stamp: str, seconds: int) -> str:
 # freshness. The last term is a per-day seed, so the same rows do not sit on top
 # for weeks. Views are not part of it -- they were scraped once and never
 # updated, and the site no longer shows them.
-_MIRRORS_EXPR = (
-    "(SELECT COUNT(*) FROM media_hosts h WHERE h.media_id = m.id AND h.status = 'uploaded')"
-)
+_MIRRORS_EXPR = "(SELECT COUNT(*) FROM media_hosts h WHERE h.media_id = m.id AND h.status = 'uploaded')"
 _RANK_EXPR = (
     "((CASE WHEN m.thumb_url IS NOT NULL AND m.thumb_url != '' THEN 1 ELSE 0 END) * 0.20)"
     f" + (MIN(1.0, {_MIRRORS_EXPR} / 4.0) * 0.30)"
@@ -219,9 +230,7 @@ class Db:
     def init_schema(self) -> None:
         with self._write_lock:
             self.conn().executescript(SCHEMA)
-            columns = {
-                row["name"] for row in self.query("PRAGMA table_info(jobs)")
-            }
+            columns = {row["name"] for row in self.query("PRAGMA table_info(jobs)")}
             if "run_after" not in columns:
                 self.execute("ALTER TABLE jobs ADD COLUMN run_after TEXT NOT NULL DEFAULT ''")
             media_columns = {row["name"] for row in self.query("PRAGMA table_info(media)")}
@@ -246,9 +255,7 @@ class Db:
                 self.execute("ALTER TABLE jobs ADD COLUMN started_at TEXT NOT NULL DEFAULT ''")
                 # Attempts already running get a fresh window from now, not from
                 # whenever they were claimed under the old schema.
-                self.execute(
-                    "UPDATE jobs SET started_at = updated_at WHERE status = 'running' AND started_at = ''"
-                )
+                self.execute("UPDATE jobs SET started_at = updated_at WHERE status = 'running' AND started_at = ''")
         # The tag table changes with the site, so the stored column is rebuilt
         # once per version, outside the write lock of the schema pass.
         self.ensure_tags()
@@ -311,8 +318,7 @@ class Db:
 
     def set_setting(self, key: str, value: Any) -> None:
         self.execute(
-            "INSERT INTO settings(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, json.dumps(value, ensure_ascii=False)),
         )
 
@@ -510,9 +516,7 @@ class Db:
                 break
             changed, same = [], []
             for row in rows:
-                value = tagtable.store(
-                    row.get("tags") or "", row.get("title") or "", row.get("source") or ""
-                )
+                value = tagtable.store(row.get("tags") or "", row.get("title") or "", row.get("source") or "")
                 if value == (row.get("tags_canon") or ""):
                     same.append((value, int(row["id"])))
                 else:
@@ -522,9 +526,7 @@ class Db:
                 conn.executemany("UPDATE media SET tags_canon = ? WHERE id = ?", same)
                 # A changed tag list has to reach the cloud copy as well, so the
                 # row goes back in the sync queue instead of waiting for an edit.
-                conn.executemany(
-                    "UPDATE media SET tags_canon = ?, synced_at = '' WHERE id = ?", changed
-                )
+                conn.executemany("UPDATE media SET tags_canon = ?, synced_at = '' WHERE id = ?", changed)
                 conn.commit()
             updated += len(changed)
             last_id = int(rows[-1]["id"])
@@ -724,9 +726,7 @@ class Db:
             "    ORDER BY m2.size DESC, m2.id LIMIT 1))) "
             "ORDER BY " + ("(m.size >= ?) DESC, " if wide_bytes > 0 else "") + live + " DESC, m.place, m.id LIMIT ?"
         )
-        args: list[Any] = [
-            now, now, now, limit, limit * 4, wide_bytes, wide_bytes, wide_bytes, wide_bytes
-        ]
+        args: list[Any] = [now, now, now, limit, limit * 4, wide_bytes, wide_bytes, wide_bytes, wide_bytes]
         if wide_bytes > 0:
             args.append(wide_bytes)
         args.append(limit)
@@ -788,6 +788,19 @@ class Db:
             (media_id, host, remote_id, url, embed, page, thumb, status, error, utcnow()),
         )
 
+    def note_host(self, media_id: int, host: str, *, status: str, error: str = "") -> None:
+        """Record a hoster's state without discarding a copy it already holds.
+
+        ``set_host`` writes every link column, so using it to say "this upload
+        failed" wiped the code and URL of a mirror that was already live.
+        """
+        self.execute(
+            "INSERT INTO media_hosts(media_id, host, status, error, updated_at) VALUES(?, ?, ?, ?, ?) "
+            "ON CONFLICT(media_id, host) DO UPDATE SET status = excluded.status, "
+            "error = excluded.error, updated_at = excluded.updated_at",
+            (media_id, host, status, error, utcnow()),
+        )
+
     def set_host_error(self, media_id: int, host: str, error: str, *, status: str | None = None) -> None:
         """Touch a mirror's note without rewriting the links it holds."""
         if status is None:
@@ -818,9 +831,7 @@ class Db:
             (host, int(limit), int(offset)),
         )
 
-    def missing_host_media(
-        self, host: str, limit: int, *, fetchable: bool = True
-    ) -> list[dict[str, Any]]:
+    def missing_host_media(self, host: str, limit: int, *, fetchable: bool = True) -> list[dict[str, Any]]:
         """Live media that has no working mirror row for ``host``.
 
         ``purged`` counts: the local file is gone, but the row still plays and a
@@ -875,23 +886,34 @@ class Db:
 
     # ------------------------------------------------------------------ jobs
 
-    def enqueue(
-        self, kind: str, media_id: int | None = None, payload: dict[str, Any] | None = None
-    ) -> int | None:
-        """Queue a job unless an identical queued/running one already exists."""
+    def enqueue(self, kind: str, media_id: int | None = None, payload: dict[str, Any] | None = None) -> int | None:
+        """Queue a job unless an identical queued/running one already exists.
+
+        The check and the insert are one statement: reading first and inserting
+        after let two threads that asked at the same moment both find the queue
+        empty and both add a job, which is how one row got two downloads and two
+        full uploads of the same film.
+        """
         payload_text = json.dumps(payload or {}, sort_keys=True, ensure_ascii=False)
-        existing = self.one(
-            "SELECT id FROM jobs WHERE kind = ? AND IFNULL(media_id, -1) = ? AND payload = ? "
-            "AND status IN ('queued', 'running')",
-            (kind, -1 if media_id is None else media_id, payload_text),
-        )
-        if existing:
-            return None
         now = utcnow()
         cur = self.execute(
-            "INSERT INTO jobs(kind, media_id, payload, created_at, updated_at) VALUES(?, ?, ?, ?, ?)",
-            (kind, media_id, payload_text, now, now),
+            "INSERT INTO jobs(kind, media_id, payload, created_at, updated_at) "
+            "SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS ("
+            "  SELECT 1 FROM jobs WHERE kind = ? AND IFNULL(media_id, -1) = ? AND payload = ? "
+            "  AND status IN ('queued', 'running'))",
+            (
+                kind,
+                media_id,
+                payload_text,
+                now,
+                now,
+                kind,
+                -1 if media_id is None else media_id,
+                payload_text,
+            ),
         )
+        if not cur.rowcount:
+            return None
         return int(cur.lastrowid)
 
     def job(self, job_id: int) -> dict[str, Any] | None:
@@ -948,11 +970,7 @@ class Db:
         self.execute(f"UPDATE jobs SET {sets} WHERE id = ? AND lease_id = ?", args)
 
     def claim_running_count(self, kind: str) -> int:
-        return int(
-            self.scalar(
-                "SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'running'", (kind,), default=0
-            )
-        )
+        return int(self.scalar("SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'running'", (kind,), default=0))
 
     # ------------------------------------------------------------------ nodes
 
@@ -988,8 +1006,7 @@ class Db:
         """Drop nodes that have said nothing for days, so the list stays readable."""
         return int(
             self.execute(
-                "DELETE FROM nodes WHERE last_seen != '' "
-                "AND last_seen < datetime('now', ?)",
+                "DELETE FROM nodes WHERE last_seen != '' AND last_seen < datetime('now', ?)",
                 (f"-{int(days * 24)} hours",),
             ).rowcount
         )
@@ -998,9 +1015,7 @@ class Db:
         """Latest job timestamp per node, for nodes that never send heartbeats."""
         return {
             str(row["node"]): str(row["ts"] or "")
-            for row in self.query(
-                "SELECT node, MAX(updated_at) AS ts FROM jobs WHERE node != '' GROUP BY node"
-            )
+            for row in self.query("SELECT node, MAX(updated_at) AS ts FROM jobs WHERE node != '' GROUP BY node")
         }
 
     def node_running(self) -> dict[str, int]:
@@ -1034,11 +1049,7 @@ class Db:
             return "missing"
         status = "queued" if (retry and int(job["attempts"]) < max_attempts) else "failed"
         wait = min(3600, backoff_seconds * max(1, int(job["attempts"]))) if status == "queued" else 0
-        run_after = (
-            (datetime.now(UTC) + timedelta(seconds=wait)).isoformat(timespec="seconds")
-            if wait
-            else ""
-        )
+        run_after = (datetime.now(UTC) + timedelta(seconds=wait)).isoformat(timespec="seconds") if wait else ""
         sql = (
             "UPDATE jobs SET status = ?, error = ?, updated_at = ?, node = '', lease_id = '', "
             "heartbeat_at = '', run_after = ? WHERE id = ?"
@@ -1077,8 +1088,7 @@ class Db:
         """
         marks = ", ".join("?" for _ in kinds)
         rows = self.query(
-            f"SELECT id FROM jobs WHERE kind IN ({marks}) AND status = 'failed' "
-            "ORDER BY id DESC LIMIT ?",
+            f"SELECT id FROM jobs WHERE kind IN ({marks}) AND status = 'failed' ORDER BY id DESC LIMIT ?",
             (*kinds, max(1, int(limit))),
         )
         for row in rows:
@@ -1113,16 +1123,14 @@ class Db:
         rows = self.query("SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status")
         out = {kind: {"queued": 0, "running": 0, "done": 0, "failed": 0} for kind in JOB_KINDS}
         for row in rows:
-            out.setdefault(row["kind"], {"queued": 0, "running": 0, "done": 0, "failed": 0})[
-                row["status"]
-            ] = int(row["n"])
+            out.setdefault(row["kind"], {"queued": 0, "running": 0, "done": 0, "failed": 0})[row["status"]] = int(
+                row["n"]
+            )
         return out
 
     def running_jobs(self, kind: str | None = None) -> list[dict[str, Any]]:
         if kind:
-            return self.query(
-                "SELECT * FROM jobs WHERE status = 'running' AND kind = ? ORDER BY id", (kind,)
-            )
+            return self.query("SELECT * FROM jobs WHERE status = 'running' AND kind = ? ORDER BY id", (kind,))
         return self.query("SELECT * FROM jobs WHERE status = 'running' ORDER BY id")
 
     def reset_stale_jobs(self, lease_seconds: int) -> int:
@@ -1152,9 +1160,7 @@ class Db:
         """
         if max_minutes <= 0:
             return 0
-        cutoff = (datetime.now(UTC) - timedelta(minutes=max_minutes)).isoformat(
-            timespec="seconds"
-        )
+        cutoff = (datetime.now(UTC) - timedelta(minutes=max_minutes)).isoformat(timespec="seconds")
         expired = 0
         for job in self.running_jobs():
             started = job.get("started_at") or job["updated_at"]
@@ -1235,9 +1241,7 @@ class Db:
         return len(rows)
 
     def note_repair(self, media_id: int) -> int:
-        self.execute(
-            "UPDATE media SET repairs = repairs + 1, updated_at = ? WHERE id = ?", (utcnow(), media_id)
-        )
+        self.execute("UPDATE media SET repairs = repairs + 1, updated_at = ? WHERE id = ?", (utcnow(), media_id))
         return int(self.scalar("SELECT repairs FROM media WHERE id = ?", (media_id,), default=0))
 
     def clear_repairs(self, media_id: int) -> None:
@@ -1260,11 +1264,7 @@ class Db:
 
     def trim_jobs(self, kind: str, keep: int) -> int:
         """Trim the queued tail beyond ``keep`` for a kind. Returns removed count."""
-        queued = int(
-            self.scalar(
-                "SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'queued'", (kind,), default=0
-            )
-        )
+        queued = int(self.scalar("SELECT COUNT(*) FROM jobs WHERE kind = ? AND status = 'queued'", (kind,), default=0))
         if queued <= keep:
             return 0
         excess = queued - keep
@@ -1312,12 +1312,9 @@ class Db:
         if minutes <= 0:
             return False
         sig = errors.signature(text)
-        since = (
-            datetime.now(UTC) - timedelta(minutes=minutes)
-        ).isoformat(timespec="seconds")
+        since = (datetime.now(UTC) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
         for row in self.query(
-            "SELECT id, message, meta FROM events WHERE kind = ? AND level = ? AND ts > ? "
-            "ORDER BY id DESC LIMIT 40",
+            "SELECT id, message, meta FROM events WHERE kind = ? AND level = ? AND ts > ? ORDER BY id DESC LIMIT 40",
             (kind, level, since),
         ):
             if errors.signature(row["message"]) != sig:
@@ -1427,9 +1424,7 @@ class Db:
         if tag:
             # The site filters on the canonical tag, which the source spelling
             # ("jav", "91porna", "big-boobs") never matches directly.
-            where.append(
-                f"EXISTS (SELECT 1 FROM json_each({_TAGS_JSON}) j WHERE lower(j.value) = lower(?))"
-            )
+            where.append(f"EXISTS (SELECT 1 FROM json_each({_TAGS_JSON}) j WHERE lower(j.value) = lower(?))")
             args.append(tag)
         clause = " AND ".join(where)
         order = {
@@ -1449,8 +1444,7 @@ class Db:
 
     def public_item(self, media_id: int) -> dict[str, Any] | None:
         return self.one(
-            "SELECT * FROM media WHERE id = ? AND status IN "
-            "('uploaded','purged','downloaded','uploading')",
+            "SELECT * FROM media WHERE id = ? AND status IN ('uploaded','purged','downloaded','uploading')",
             (media_id,),
         )
 
@@ -1462,9 +1456,7 @@ class Db:
         )
         per_host = {
             row["host"]: int(row["n"])
-            for row in self.query(
-                "SELECT host, COUNT(*) AS n FROM media_hosts WHERE status = 'uploaded' GROUP BY host"
-            )
+            for row in self.query("SELECT host, COUNT(*) AS n FROM media_hosts WHERE status = 'uploaded' GROUP BY host")
         }
         playable = len(rows)
         both = sum(1 for row in rows if int(row["hosts"]) >= 2)

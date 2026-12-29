@@ -237,10 +237,14 @@ def test_a_purged_row_is_still_repairable(configured):
 
 
 def test_address_bound_links_are_not_offered_to_a_puller(configured, monkeypatch):
-    monkeypatch.setattr(hosts, "mirror_sources", lambda *a, **k: [
-        "https://streamtape.com/get_video?id=abc&ip=FHE&token=t",
-        "https://cdn.example/a.mp4",
-    ])
+    monkeypatch.setattr(
+        hosts,
+        "mirror_sources",
+        lambda *a, **k: [
+            "https://streamtape.com/get_video?id=abc&ip=FHE&token=t",
+            "https://cdn.example/a.mp4",
+        ],
+    )
     assert hosts.pull_sources(configured.db, configured.settings, {"id": 1}) == ["https://cdn.example/a.mp4"]
 
 
@@ -287,3 +291,32 @@ def test_a_successful_upload_starts_the_rate_limit_ladder_again(configured):
 def test_an_explicit_pause_length_is_honoured(configured):
     stamp = hosts.pause_host(configured.settings, "upvid", minutes=30)
     assert 29 <= _minutes_until(stamp) <= 31
+
+
+def test_a_pause_that_has_run_out_is_not_reported(configured):
+    """A stale stamp kept the dashboard saying "paused until 19:25" all evening."""
+    from datetime import UTC, datetime, timedelta
+
+    past = (datetime.now(UTC) - timedelta(minutes=10)).isoformat(timespec="seconds")
+    configured.settings.set("upvid_pause_until", past)
+
+    assert hosts.pause_until(configured.settings, "upvid") == ""
+    assert hosts.is_paused(configured.settings, "upvid") is False
+    assert configured.settings.str("upvid_pause_until") == ""
+
+    ahead = (datetime.now(UTC) + timedelta(minutes=10)).isoformat(timespec="seconds")
+    configured.settings.set("upvid_pause_until", ahead)
+    assert hosts.pause_until(configured.settings, "upvid") == ahead
+    assert hosts.is_paused(configured.settings, "upvid") is True
+
+
+def test_an_expired_outage_is_not_reported(configured):
+    from datetime import UTC, datetime, timedelta
+
+    past = (datetime.now(UTC) - timedelta(minutes=5)).isoformat(timespec="seconds")
+    configured.settings.set_many({"streamtape_down_until": past, "streamtape_down_hits": "3"})
+
+    assert hosts.down_until(configured.settings, "streamtape") == ""
+    assert hosts.is_down(configured.settings, "streamtape") is False
+    audit = hosts.audit(configured.db, configured.settings)
+    assert audit["streamtape"]["down_until"] == ""

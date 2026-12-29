@@ -436,7 +436,7 @@ class CloudSync:
         stamp = utcnow()
         for media in pending:
             db.update_media(int(media["id"]), synced_at=stamp)
-        return {"pushed": len(rows), "backends": backends}
+        return {"pushed": max(pushed, len(rows) if "turso" in backends else 0), "backends": backends}
 
 
 def _text(value: Any) -> str:

@@ -318,3 +318,29 @@ def test_one_empty_page_does_not_rewind_the_index_cursor(state, mock):
     # Page 3 answered with a challenge, so that run found nothing but still moved
     # forward instead of reading page one again.
     assert state.settings.str(f"list_cursor_{site['id']}") == "4"
+
+
+def test_a_failing_site_is_stamped_so_the_next_one_gets_its_turn(state, monkeypatch):
+    """The due list orders on last_crawl_at. A crawl that raised never wrote
+    the stamp, so that site sat at the head and was retried every pass while no
+    other site was ever crawled: the catalogue stopped growing."""
+    from onionvault.crawler import Crawler
+
+    broken = state.db.add_site("https://broken.example/", adapter="generic", config={})
+    healthy = state.db.add_site("https://healthy.example/", adapter="generic", config={})
+
+    crawler = Crawler(state.db, state.settings)
+
+    def explode(site, **kwargs):
+        if site["id"] == broken:
+            raise RuntimeError("the site answers nothing")
+        return None
+
+    monkeypatch.setattr(crawler, "_crawl_site", explode)
+
+    with pytest.raises(RuntimeError):
+        crawler.crawl_site(state.db.site(broken))
+
+    assert state.db.site(broken)["last_crawl_at"], "the failed crawl must be stamped"
+    due = [row["id"] for row in state.db.sites_due(3600)]
+    assert due == [healthy], "the broken site no longer holds the head of the queue"

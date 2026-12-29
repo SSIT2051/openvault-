@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import backup, errors, hosts, sites, thumbs, vps
+from . import backup, curate, errors, hosts, posters, sites, thumbs, vps
 from . import page as html_page
 from .config import Settings
 from .db import Db, utcnow
@@ -101,6 +101,8 @@ class Maintenance:
         self._last_job_prune = 0.0
         self._last_writeoff = 0.0
         self._last_report = 0.0
+        self._publishing = False
+        self._last_curation = 0.0
         self.last_run: dict[str, Any] = {}
 
     # ------------------------------------------------------------- lifecycle
@@ -127,42 +129,144 @@ class Maintenance:
 
     # ------------------------------------------------------------------ pass
 
+    def steps(self, *, force: bool = False) -> list[tuple[str, Any]]:
+        """The pass, as named steps, in the order they run.
+
+        Every step used to be a line of one long method, so the first one to
+        raise took the rest of the pass with it: a hoster that refused to answer
+        the mirror audit meant the repair, the backup and the sync never ran, and
+        the failure looked like the whole loop being down. Each step now runs
+        alone, and a failure is recorded against its own name.
+        """
+        return [
+            ("stale_jobs", lambda: self.db.reset_stale_jobs(self.settings.int("job_lease_seconds"))),
+            ("expired_jobs", lambda: self.db.expire_long_jobs(self.settings.int("max_job_minutes"))),
+            # Two days of silence is enough: a node that has not claimed a job
+            # since then is gone, and leaving it in the list read as a failure of
+            # the one that is working.
+            ("pruned_nodes", lambda: self.db.prune_nodes(days=2)),
+            ("silent_nodes", self.node_silence),
+            ("rescued_downloads", self.rescue_stale_downloads),
+            ("adopted", self.adopt_stray_files),
+            ("reaped_holds", self.reap_holds),
+            ("queued_downloads", self.refill_downloads),
+            ("queued_uploads", self.refill_uploads),
+            ("settled", self.settle_files),
+            ("stalled", self.reclaim_stale_uploads),
+            ("purged", self.purge_uploads),
+            ("trimmed", lambda: self.db.trim_jobs("download", self.settings.int("max_download_queue"))),
+            ("stale_hosts", self.cancel_jobs_for_dead_hosts),
+            ("thumbs", self.warm_thumbs),
+            ("attributed", self.attribute_sites),
+            ("orphans", self.clean_orphans),
+            ("ghosts", self.reap_ghosts),
+            ("invalid", self.drop_invalid_rows),
+            ("deduped", self.dedupe),
+            ("folded", self.dedupe_library),
+            ("mirrors_checked", self.audit_mirrors),
+            ("verified", lambda: hosts.verify_pending(self.db, self.settings)),
+            ("posters", self.poster_backfill),
+            ("posters_published", self.publish_posters),
+            ("curation", self.curate),
+            ("storage", self.storage_pressure),
+            ("repair", lambda: self.repair(force=force)),
+            ("backup", self.backup),
+            ("sync", lambda: self.sync(force=force)),
+            ("pruned_jobs", self.prune_jobs),
+            ("report", self.hourly_report),
+        ]
+
     def tick(self, *, force: bool = False) -> dict[str, Any]:
         out: dict[str, Any] = {"at": utcnow()}
-        out["stale_jobs"] = self.db.reset_stale_jobs(self.settings.int("job_lease_seconds"))
-        out["expired_jobs"] = self.db.expire_long_jobs(self.settings.int("max_job_minutes"))
-        # Two days of silence is enough: a node that has not claimed a job
-        # since then is gone, and leaving it in the list read as a failure of
-        # the one that is working.
-        out["pruned_nodes"] = self.db.prune_nodes(days=2)
-        out["silent_nodes"] = self.node_silence()
-        out["rescued_downloads"] = self.rescue_stale_downloads()
-        out["adopted"] = self.adopt_stray_files()
-        out["queued_downloads"] = self.refill_downloads()
-        out["queued_uploads"] = self.refill_uploads()
-        out["settled"] = self.settle_files()
-        out["stalled"] = self.reclaim_stale_uploads()
-        out["purged"] = self.purge_uploads()
-        out["trimmed"] = self.db.trim_jobs("download", self.settings.int("max_download_queue"))
-        out["stale_hosts"] = self.cancel_jobs_for_dead_hosts()
-        out["thumbs"] = self.warm_thumbs()
-        out["attributed"] = self.attribute_sites()
-        out["orphans"] = self.clean_orphans()
-        out["ghosts"] = self.reap_ghosts()
-        out["invalid"] = self.drop_invalid_rows()
-        out["deduped"] = self.dedupe()
-        out["folded"] = self.dedupe_library()
-        out["mirrors_checked"] = self.audit_mirrors()
-        out["verified"] = hosts.verify_pending(self.db, self.settings)
-        out["posters"] = self.poster_backfill()
-        out["storage"] = self.storage_pressure()
-        out["repair"] = self.repair(force=force)
-        out["backup"] = self.backup()
-        out["sync"] = self.sync(force=force)
-        out["pruned_jobs"] = self.prune_jobs()
-        out["report"] = self.hourly_report()
-        self.db.prune_events(5000)
+        failed: dict[str, str] = {}
+        for name, step in self.steps(force=force):
+            try:
+                out[name] = step()
+            except Exception as exc:  # one broken step must not stop the pass
+                failed[name] = str(exc)[:300]
+                out[name] = None
+                self.db.event("maintenance", f"step {name} failed: {exc}"[:300], level="error")
+        out["failed"] = failed
+        # Events are pruned last, outside the step list: it must not be the one
+        # casualty of a step that fails every pass.
+        try:
+            self.db.prune_events(5000)
+        except Exception as exc:
+            failed["prune_events"] = str(exc)[:200]
         return out
+
+    def reap_holds(self) -> int:
+        """Drop disk holds whose job is no longer running.
+
+        A hold is taken before a download starts and given back when it ends; a
+        thread that died in between left the hold behind, and because the widest
+        hold was remembered for ever, one leak refused every later download with
+        "a wide download owns the disk" while the disk stood empty.
+        """
+        live = {
+            f"download-{int(row['id'])}"
+            for row in self.db.query("SELECT id FROM jobs WHERE kind = 'download' AND status = 'running'")
+        }
+        # A relay hold belongs to the rebalance pass, which has no job row, so it
+        # is only ever dropped by age -- and a relay is bounded by its own
+        # transfer timeouts, far inside this window.
+        return self.storage.reap(live, max_age_seconds=max(4 * 3600, self.settings.int("job_lease_seconds")))
+
+    def curate(self) -> dict[str, Any] | None:
+        """Take down trailers and clips that are not porn, a batch at a time."""
+        if not self.settings.bool("curation_enabled"):
+            return None
+        every = max(1, self.settings.int("curation_minutes")) * 60
+        if time.time() - self._last_curation < every:
+            return None
+        self._last_curation = time.time()
+        try:
+            result = curate.sweep(self.db, self.settings, self.storage)
+        except Exception as exc:
+            self.db.event("curation", f"Curation pass failed: {exc}", level="warn")
+            return None
+        taken = len(result.get("short") or []) + len(result.get("not_porn") or [])
+        if taken:
+            verb = "Would take down" if result.get("dry_run") else "Took down"
+            self.db.event(
+                "curation",
+                f"{verb} {taken} clips ({len(result['short'])} trailers, {len(result['not_porn'])} not porn)",
+                meta={
+                    "dry_run": result.get("dry_run"),
+                    "ids": [row["id"] for row in (result.get("short") or []) + (result.get("not_porn") or [])][:40],
+                },
+            )
+        return result
+
+    def publish_posters(self) -> dict[str, Any] | None:
+        """Copy the new poster frames to the CDN the site is served from.
+
+        Runs in the background: wrangler takes seconds, and a card picture must
+        never hold up a maintenance pass. ``due`` also spaces the runs out, so
+        twenty new posters cost one deploy, not twenty.
+        """
+        if self._publishing or not posters.due(self.home, self.settings):
+            return None
+        self._publishing = True
+
+        def run() -> None:
+            try:
+                result = posters.publish(self.home, self.settings)
+            except Exception as exc:  # a deploy failure is not a pass failure
+                result = {"ok": False, "error": str(exc)[:200]}
+            finally:
+                self._publishing = False
+            level = "info" if result.get("ok") else "warn"
+            self.db.event(
+                "posters",
+                f"Published {result.get('published', 0)} posters in {result.get('seconds', '?')}s"
+                if result.get("ok")
+                else f"Poster publish failed: {result.get('error', '')[:160]}",
+                level=level,
+            )
+
+        threading.Thread(target=run, name="poster-publish", daemon=True).start()
+        return {"queued": True}
 
     def poster_backfill(self) -> int:
         """Give a few published rows a real picture, from their own stream.
@@ -197,9 +301,7 @@ class Maintenance:
                 if thumbs.poster_path(self.home, media_id).exists():
                     continue
                 for url in hosts.mirror_sources(self.db, self.settings, row, clients):
-                    if thumbs.generate(
-                        self.home, media_id, url, duration=float(row.get("duration") or 0)
-                    ):
+                    if thumbs.generate(self.home, media_id, url, duration=float(row.get("duration") or 0)):
                         made += 1
                         break
             break
@@ -256,12 +358,14 @@ class Maintenance:
         UpVid stayed in the queue after it went down, so every pass spent a
         slot on a connection that could never succeed.
         """
-        # Fallbacks are legitimately absent from upload_targets: a Doodstream
-        # rescue job is a target even though no automatic pass queues one, and
-        # cancelling it deleted every rescue the repair loop created.
-        targets = set(hosts.upload_targets(self.settings)) | set(
-            hosts.fallback_hosts(self.settings)
-        )
+        # A hoster that is merely paused for a rate limit, or down for a while,
+        # is still a target: its jobs wait. Only a key that has been removed (or
+        # a slot that no longer exists) makes the work pointless. Judging by
+        # `upload_targets` failed 74 good uploads in one afternoon because Byse
+        # was unreachable for ten minutes at a time.
+        clients = hosts.clients(self.settings)
+        configured = set(hosts.configured_hosts(self.settings, clients))
+        targets = set(hosts.mirror_hosts(self.settings)) | set(hosts.FALLBACK_HOSTS) | set(hosts.PUBLIC_SLOTS.values())
         cancelled = 0
         for job in self.db.query(
             "SELECT id, payload FROM jobs WHERE kind = 'upload' AND status IN ('queued', 'running')"
@@ -270,12 +374,11 @@ class Maintenance:
                 host = (json.loads(job.get("payload") or "{}") or {}).get("host") or ""
             except json.JSONDecodeError:
                 host = ""
-            if host and host not in targets:
+            if host and (host not in targets or host not in configured):
                 self.db.job_fail(int(job["id"]), f"{host} is not a target any more", retry=False)
                 cancelled += 1
         if cancelled:
-            self.db.event("maintenance", f"Cancelled {cancelled} jobs for dead hosters",
-                          meta={"cancelled": cancelled})
+            self.db.event("maintenance", f"Cancelled {cancelled} jobs for dead hosters", meta={"cancelled": cancelled})
         return cancelled
 
     def backup(self) -> dict[str, Any]:
@@ -319,6 +422,16 @@ class Maintenance:
             "detail": "Finish rows whose mirrors are complete, then purge uploaded files.",
         },
         {
+            "id": "curate",
+            "title": "Take down off-list clips",
+            "detail": "Judge up to 40 unread titles and remove trailers and clips that are not porn.",
+        },
+        {
+            "id": "restore_rejected",
+            "title": "Undo takedowns",
+            "detail": "Put the 10 newest takedowns back in the download queue.",
+        },
+        {
             "id": "recheck",
             "title": "Recheck playback",
             "detail": "Probe the newest 20 published rows and mark dead copies.",
@@ -328,10 +441,7 @@ class Maintenance:
     def presets(self) -> list[dict[str, Any]]:
         """The repair buttons, with the last time each one ran."""
         last = self._stored_json("preset_runs")
-        return [
-            {**preset, "last_run": str(last.get(preset["id"]) or "")}
-            for preset in self.PRESETS
-        ]
+        return [{**preset, "last_run": str(last.get(preset["id"]) or "")} for preset in self.PRESETS]
 
     def run_preset(self, name: str) -> dict[str, Any]:
         """One bounded, idempotent repair. Never raises, never deletes rows."""
@@ -375,6 +485,16 @@ class Maintenance:
             settled = self.settle_files()
             purged = self.purge_uploads()
             return {"settled": settled, "purged": purged}
+        if name == "curate":
+            result = curate.sweep(self.db, self.settings, self.storage, limit=40)
+            return {
+                "trailers": len(result.get("short") or []),
+                "not_porn": len(result.get("not_porn") or []),
+                "dry_run": result.get("dry_run"),
+            }
+        if name == "restore_rejected":
+            newest = [row["id"] for row in curate.restorable(self.db, limit=10)]
+            return {"restored": sum(1 for media_id in newest if curate.restore(self.db, media_id))}
         if name == "recheck":
             checked = self.audit_mirrors()
             return {"checked": checked}
@@ -424,8 +544,7 @@ class Maintenance:
         since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 3600))
         seen: dict[str, int] = {}
         for row in self.db.query(
-            "SELECT message FROM events WHERE level IN ('warn', 'error') AND ts >= ? "
-            "ORDER BY id DESC LIMIT 200",
+            "SELECT message FROM events WHERE level IN ('warn', 'error') AND ts >= ? ORDER BY id DESC LIMIT 200",
             (since,),
         ):
             key = errors.first_line(str(row.get("message") or ""))[:90]
@@ -534,9 +653,7 @@ class Maintenance:
         pipeline crawled, queued nothing new and looked idle. Deferred jobs are
         still bounded, just by their own larger allowance.
         """
-        queued = self.db.queue_downloads(
-            self.settings.int("max_download_queue"), wide_bytes=self.storage.wide_bytes()
-        )
+        queued = self.db.queue_downloads(self.settings.int("max_download_queue"), wide_bytes=self.storage.wide_bytes())
         if queued:
             self.db.event("maintenance", f"Queued {queued} downloads", meta={"queued": queued})
         return queued
@@ -559,8 +676,6 @@ class Maintenance:
             path = media.get("local_path") or ""
             if not path:
                 continue
-            from pathlib import Path
-
             if not Path(path).exists():
                 self.db.update_media(media_id, local_path="", status="pending", error="local file lost")
                 continue
@@ -580,8 +695,7 @@ class Maintenance:
             return {"requeued": 0, "failed": 0}
         attempts_allowed = max(1, self.settings.int("upload_max_attempts"))
         stale = self.db.query(
-            "SELECT id, status FROM media WHERE status = 'uploading' "
-            "AND updated_at != '' AND updated_at < ?",
+            "SELECT id, status FROM media WHERE status = 'uploading' AND updated_at != '' AND updated_at < ?",
             (_minutes_ago(minutes),),
         )
         requeued = failed = 0
@@ -675,9 +789,7 @@ class Maintenance:
 
         running = {
             int(row["media_id"])
-            for row in self.db.query(
-                "SELECT media_id FROM jobs WHERE kind = 'download' AND status = 'running'"
-            )
+            for row in self.db.query("SELECT media_id FROM jobs WHERE kind = 'download' AND status = 'running'")
             if row.get("media_id")
         }
         adopted = 0
@@ -707,8 +819,9 @@ class Maintenance:
             )
             adopted += 1
         if adopted:
-            self.db.event("maintenance", f"Recovered {adopted} finished download(s) from disk",
-                          meta={"adopted": adopted})
+            self.db.event(
+                "maintenance", f"Recovered {adopted} finished download(s) from disk", meta={"adopted": adopted}
+            )
         return adopted
 
     def attribute_sites(self) -> int:
@@ -742,9 +855,7 @@ class Maintenance:
         """
         running = {
             int(row["media_id"])
-            for row in self.db.query(
-                "SELECT media_id FROM jobs WHERE kind = 'download' AND status = 'running'"
-            )
+            for row in self.db.query("SELECT media_id FROM jobs WHERE kind = 'download' AND status = 'running'")
             if row.get("media_id")
         }
         killed = 0
@@ -805,14 +916,16 @@ class Maintenance:
             if row.get("local_path"):
                 self.storage.purge(row["local_path"])
             self.db.update_media(
-                media_id, status="invalid", local_path="", filename="",
+                media_id,
+                status="invalid",
+                local_path="",
+                filename="",
                 error="listing page, not a video",
             )
             self.db.job_fail_pending(media_id, "listing page, not a video")
             dropped += 1
         if dropped:
-            self.db.event("maintenance", f"Retired {dropped} listing rows",
-                          meta={"dropped": dropped})
+            self.db.event("maintenance", f"Retired {dropped} listing rows", meta={"dropped": dropped})
         return dropped
 
     def dedupe(self, *, force: bool = False) -> int:
@@ -953,8 +1066,7 @@ class Maintenance:
         cursor_id = self.settings.int("mirror_audit_cursor")
         cursor_host = self.settings.str("mirror_audit_cursor_host")
         rows = self.db.query(
-            f"SELECT media_id, host, remote_id FROM media_hosts WHERE {where} "
-            "ORDER BY media_id, host LIMIT ?",
+            f"SELECT media_id, host, remote_id FROM media_hosts WHERE {where} ORDER BY media_id, host LIMIT ?",
             (cursor_id, cursor_id, cursor_host, budget),
         )
         if not rows:
@@ -1001,9 +1113,7 @@ class Maintenance:
             else:
                 # Queueing this would only fail three times: the row has no
                 # local file and no mirror left to copy from.
-                self.db.set_host(
-                    media_id, host, status="lost", error="copy gone, nothing left to rebuild from"
-                )
+                self.db.set_host(media_id, host, status="lost", error="copy gone, nothing left to rebuild from")
                 self.db.event(
                     "host",
                     f"#{media_id}: {host} cannot be rebuilt, no source left",
@@ -1079,14 +1189,18 @@ class Maintenance:
             released = hosts.release_unfetchable(self.db)
             if released:
                 self.db.event(
-                    "host", f"Offered {released} row(s) again: a fetchable copy exists now",
-                    level="info", meta={"released": released},
+                    "host",
+                    f"Offered {released} row(s) again: a fetchable copy exists now",
+                    level="info",
+                    meta={"released": released},
                 )
             skipped = hosts.note_unfetchable(self.db, self.settings)
             if skipped:
                 self.db.event(
-                    "host", f"Wrote off {skipped} mirror(s) with no fetchable source",
-                    level="info", meta={"skipped": skipped},
+                    "host",
+                    f"Wrote off {skipped} mirror(s) with no fetchable source",
+                    level="info",
+                    meta={"skipped": skipped},
                 )
         return queued
 

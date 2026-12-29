@@ -11,7 +11,7 @@ from __future__ import annotations
 import inspect
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,7 @@ import requests
 
 from ..config import Settings
 from ..db import Db
-from .base import HostClient, HostError, UploadResult
+from .base import HostClient, HostError
 from .byse import ByseBackupClient, ByseClient
 from .doodstream import DoodstreamClient
 from .streamtape import StreamtapeClient
@@ -263,14 +263,34 @@ def pull_sources(
     round-trip, and the row is better off re-downloading from the source site.
     """
     return [
-        url
-        for url in mirror_sources(db, settings, media, host_clients)
-        if "/get_video" not in url and "ip=" not in url
+        url for url in mirror_sources(db, settings, media, host_clients) if "/get_video" not in url and "ip=" not in url
     ]
 
 
+def _live_stamp(settings: Settings, key: str) -> str:
+    """The stored timestamp while it is still ahead, "" once it has passed.
+
+    A stamp is never cleared when it runs out, so the dashboard kept saying
+    "paused until 19:25" hours later and the hoster looked down while it was
+    uploading fine.
+    """
+    value = settings.str(key)
+    if not value:
+        return ""
+    try:
+        until = datetime.fromisoformat(value)
+    except ValueError:
+        return ""
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=UTC)
+    if until > datetime.now(UTC):
+        return value
+    settings.set(key, "")
+    return ""
+
+
 def pause_until(settings: Settings, host: str) -> str:
-    return settings.str(f"{host}_pause_until")
+    return _live_stamp(settings, f"{host}_pause_until")
 
 
 def is_paused(settings: Settings, host: str) -> bool:
@@ -305,11 +325,13 @@ def pause_host(settings: Settings, host: str, minutes: int | None = None) -> str
 
 
 def clear_down(settings: Settings, host: str) -> None:
-    settings.set_many({
-        f"{host}_down_until": "",
-        f"{host}_down_detail": "",
-        f"{host}_down_hits": "0",
-    })
+    settings.set_many(
+        {
+            f"{host}_down_until": "",
+            f"{host}_down_detail": "",
+            f"{host}_down_hits": "0",
+        }
+    )
 
 
 def resume_host(settings: Settings, host: str) -> None:
@@ -320,7 +342,7 @@ def resume_host(settings: Settings, host: str) -> None:
 
 
 def down_until(settings: Settings, host: str) -> str:
-    return settings.str(f"{host}_down_until")
+    return _live_stamp(settings, f"{host}_down_until")
 
 
 def is_down(settings: Settings, host: str) -> bool:
@@ -343,11 +365,13 @@ def mark_down(settings: Settings, host: str, detail: str = "") -> str:
     minutes = min(ceiling, 5 * 2 ** (hits - 1))
     until = datetime.now(UTC) + timedelta(minutes=minutes)
     stamp = until.isoformat(timespec="seconds")
-    settings.set_many({
-        f"{host}_down_until": stamp,
-        f"{host}_down_detail": detail[:200],
-        f"{host}_down_hits": str(hits),
-    })
+    settings.set_many(
+        {
+            f"{host}_down_until": stamp,
+            f"{host}_down_detail": detail[:200],
+            f"{host}_down_hits": str(hits),
+        }
+    )
     return stamp
 
 
@@ -364,10 +388,7 @@ def note_failure(settings: Settings, host: str, exc: Exception) -> None:
     # A write timeout means the transfer stalled, not that the hoster is gone:
     # a few gigabyte copy over a thin uplink does that every so often, and
     # closing the host for 15 minutes over it lost a whole night of uploads.
-    soft = any(
-        token in text
-        for token in ("write operation timed out", "read timed out", "timed out", "timeout")
-    )
+    soft = any(token in text for token in ("write operation timed out", "read timed out", "timed out", "timeout"))
     cause: BaseException | None = exc
     while cause is not None:
         if isinstance(cause, (requests.ConnectionError, ConnectionError)):
@@ -379,9 +400,17 @@ def note_failure(settings: Settings, host: str, exc: Exception) -> None:
         cause = cause.__cause__
     if soft:
         return
-    if any(token in text for token in ("max retries exceeded", "connection refused",
-                                       "name or service not known", "temporary failure in name resolution",
-                                       "connection reset", "no route to host")):
+    if any(
+        token in text
+        for token in (
+            "max retries exceeded",
+            "connection refused",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "connection reset",
+            "no route to host",
+        )
+    ):
         mark_down(settings, host, str(exc)[:200])
 
 
@@ -479,9 +508,7 @@ def queue_repairs(
     return queued
 
 
-def note_unfetchable(
-    db: Db, settings: Settings, host_clients: dict[str, HostClient] | None = None
-) -> int:
+def note_unfetchable(db: Db, settings: Settings, host_clients: dict[str, HostClient] | None = None) -> int:
     """Write off the rows whose only copy is behind Doodstream's captcha.
 
     Leaving them queued makes the dashboard show a repair that never happens;
@@ -501,6 +528,7 @@ def note_unfetchable(
             db.set_host(media_id, host, status="skipped", error="no source outside Doodstream")
             marked += 1
     return marked
+
 
 def release_unfetchable(db: Db, *, limit: int = 200) -> int:
     """Take the write-off back once a fetchable copy turns up.
@@ -530,6 +558,7 @@ def release_unfetchable(db: Db, *, limit: int = 200) -> int:
         )
         released += 1
     return released
+
 
 def verify_pending(
     db: Db,

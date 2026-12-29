@@ -422,3 +422,43 @@ def test_a_capped_site_takes_only_the_queue_slots_it_can_use(state):
     )
     assert state.db.queue_downloads(10) == 1, "the freed slot is refilled"
     assert queued(capped) == 1
+
+
+def test_concurrent_enqueue_adds_one_job(tmp_path):
+    """Two threads that ask at the same moment used to both see an empty queue.
+
+    The check and the insert are one statement now, so a row cannot get two
+    downloads (and two full uploads of the same film).
+    """
+    import threading
+
+    db = Db(tmp_path / "ov.db")
+    media_id = db.add_media("https://example.com/v/race")
+    ready = threading.Barrier(8)
+    added: list[int | None] = []
+    lock = threading.Lock()
+
+    def ask():
+        ready.wait()
+        job_id = db.enqueue("upload", media_id, {"host": "byse"})
+        with lock:
+            added.append(job_id)
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert len(added) == 8
+    assert [job_id for job_id in added if job_id] and len([j for j in added if j]) == 1
+    assert db.scalar("SELECT COUNT(*) FROM jobs WHERE media_id = ?", (media_id,)) == 1
+
+
+def test_enqueue_after_a_done_job_queues_again(tmp_path):
+    db = Db(tmp_path / "ov.db")
+    media_id = db.add_media("https://example.com/v/again")
+    first = db.enqueue("upload", media_id, {"host": "byse"})
+    db.job_done(first)
+    second = db.enqueue("upload", media_id, {"host": "byse"})
+    assert second and second != first

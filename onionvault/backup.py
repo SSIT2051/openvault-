@@ -13,6 +13,7 @@ repository does not grow by one snapshot per hour.
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import os
@@ -118,7 +119,7 @@ def build(db, settings, *, keep_local: int = 3) -> dict[str, Any]:
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
         (stage / "README.txt").write_text(
             "OnionVault backup\n"
-            "1. decrypt:  openssl enc -d -aes-256-cbc -pbkdf2 -in <bundle> -out ov.tar.gz -pass env:OV_BACKUP_PASSPHRASE\n"
+            "1. decrypt:  OV_BACKUP_KEY=<passphrase> openssl enc -d -aes-256-cbc -pbkdf2 -in <bundle> -out ov.tar.gz -pass env:OV_BACKUP_KEY\n"
             "2. unpack:   tar xzf ov.tar.gz   (ov.db, settings.json, manifest.json)\n"
             "3. restore:  start with OV_HOME pointing at a directory holding ov.db, then sync + repair.\n"
             "Media bytes are not in the bundle; manifest.json lists the hoster links for each row.\n",
@@ -127,18 +128,26 @@ def build(db, settings, *, keep_local: int = 3) -> dict[str, Any]:
         with tarfile.open(plain, "w:gz") as tar:
             for name in ("ov.db", "settings.json", "manifest.json", "README.txt"):
                 tar.add(stage / name, arcname=name)
-    subprocess.run(
-        [
-            "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
-            "-in", str(plain), "-out", str(encrypted),
-            "-pass", "env:OV_BACKUP_KEY",
-        ],
-        check=True,
-        env={**os.environ, "OV_BACKUP_KEY": passphrase(settings, db)},
-        capture_output=True,
-    )
-    digest = hashlib.sha256(encrypted.read_bytes()).hexdigest()
-    plain.unlink(missing_ok=True)
+    try:
+        subprocess.run(
+            [
+                "openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
+                "-in", str(plain), "-out", str(encrypted),
+                "-pass", "env:OV_BACKUP_KEY",
+            ],
+            check=True,
+            env={**os.environ, "OV_BACKUP_KEY": passphrase(settings, db)},
+            capture_output=True,
+            timeout=1800,
+        )
+    finally:
+        # The plain bundle holds settings.json, which holds every hoster key.
+        # Leaving it behind when openssl failed put the lot in the backups
+        # directory in the clear, where nothing ever deleted it.
+        plain.unlink(missing_ok=True)
+        if not encrypted.exists():
+            encrypted.unlink(missing_ok=True)
+    digest = _digest(encrypted)
     info = {
         "path": str(encrypted),
         "bytes": encrypted.stat().st_size,
@@ -155,13 +164,25 @@ def _prune(work: Path, keep: int) -> None:
     bundles = sorted(work.glob("onionvault-*.tar.gz.enc"), key=lambda p: p.stat().st_mtime, reverse=True)
     for stale in bundles[max(1, keep):]:
         stale.unlink(missing_ok=True)
+    # A plain bundle is only ever a leftover from a failed encryption.
+    for stray in work.glob("onionvault-*.tar.gz"):
+        stray.unlink(missing_ok=True)
+
+
+def _digest(path: Path) -> str:
+    """SHA-256 of a file, read in chunks: a bundle can be larger than memory."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def remote_url(repo: Path, token: str = "") -> str:
     """HTTPS URL of the repository's origin, with a token when one is given."""
     proc = subprocess.run(
         ["git", "-C", str(repo), "remote", "get-url", "origin"],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=60,
     )
     url = proc.stdout.strip()
     if not url:
@@ -174,7 +195,9 @@ def remote_url(repo: Path, token: str = "") -> str:
 
 
 def _git(repo: Path, *args: str) -> str:
-    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False, timeout=600
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()[:300]}")
     return proc.stdout
@@ -191,7 +214,7 @@ def push(repo: Path, bundle: Path, *, branch: str, token: str = "", message: str
                 {
                     "created_at": _now(),
                     "bytes": bundle.stat().st_size,
-                    "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest(),
+                    "sha256": _digest(bundle),
                 },
                 indent=2,
             ),
@@ -215,7 +238,9 @@ def due(settings) -> bool:
     if not last:
         return True
     try:
-        last_ts = time.mktime(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+        # The stamp is UTC; time.mktime reads local time, so on any box that is
+        # not on UTC the interval ran hours early or late.
+        last_ts = calendar.timegm(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ"))
     except ValueError:
         return True
     return (time.time() - last_ts) >= max(5, settings.int("backup_interval_minutes")) * 60

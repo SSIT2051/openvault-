@@ -42,6 +42,22 @@ class Crawler:
         depth: int | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> CrawlResult:
+        try:
+            return self._crawl_site(site, max_pages=max_pages, depth=depth, should_stop=should_stop)
+        finally:
+            # Stamped even when the crawl raises: the due list orders on this
+            # stamp, so a site that always failed sat at its head and no other
+            # site was ever reached -- the catalogue simply stopped growing.
+            self.db.update_site(int(site["id"]), last_crawl_at=_now())
+
+    def _crawl_site(
+        self,
+        site: dict,
+        *,
+        max_pages: int | None = None,
+        depth: int | None = None,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> CrawlResult:
         adapter = sites.get(site.get("adapter") or "generic")
         http = session(self.settings)
         result = CrawlResult(site_id=int(site["id"]))
@@ -136,7 +152,6 @@ class Crawler:
             for link in self.follow_urls(ctx, adapter, info, root_host, deny, same_host_only, visited):
                 frontier.append((link, level + 1))
 
-        self.db.update_site(int(site["id"]), last_crawl_at=_now())
         self.db.event(
             "crawl",
             f"Crawl finished: {result.pages} pages, {result.found} found, {result.new_media} new",

@@ -131,3 +131,59 @@ def test_a_visitor_upload_is_claimed_before_it_is_mirrored(wired, client, monkey
     response = post(client)
     assert response.status_code == 200, response.text
     assert seen == ["uploading", "uploading"]
+
+
+def test_a_copy_that_lands_after_its_job_was_reclaimed_is_dropped(wired, mock, monkeypatch):
+    """A pull that reports no progress runs past the lease, the pass hands the
+    job to another worker, and both uploads land: the slower copy was orphaned
+    on the hoster for ever, holding a slot nobody would ever use again."""
+    media_id = wired.db.add_media("https://site.example/v/slow", title="Slow")
+    path = wired.storage.path_for({"id": media_id, "title": "Slow"})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(MP4_BYTES)
+    wired.db.update_media(media_id, status="uploading", local_path=str(path), size=len(MP4_BYTES))
+    job_id = wired.db.enqueue("upload", media_id, {"host": "streamtape"})
+
+    claimed = wired.db.claim_job("upload", "sandbox")
+    assert int(claimed["id"]) == job_id
+    original_lease = claimed["lease_id"]
+
+    # The lease runs out and another worker takes the same job.
+    with wired.db.conn() as conn:
+        conn.execute(
+            "UPDATE jobs SET heartbeat_at = ? WHERE id = ?",
+            ("2020-01-01T00:00:00Z", job_id),
+        )
+    wired.db.reset_stale_jobs(60)
+    second = wired.db.claim_job("upload", "other")
+    assert second is not None and second["lease_id"] != original_lease
+
+    deleted: list[str] = []
+
+    class Client:
+        def configured(self):
+            return True
+
+        def max_upload_bytes(self):
+            return 0
+
+        def upload(self, *args, **kwargs):
+            from onionvault.hosts.base import UploadResult
+
+            return UploadResult(host="streamtape", remote_id="abc123", url="https://st.example/e/abc123", embed="")
+
+        def confirm(self, result):
+            return True
+
+        def delete(self, remote_id):
+            deleted.append(remote_id)
+            return True
+
+    monkeypatch.setattr(wired.pipeline, "clients", lambda: {"streamtape": Client()})
+
+    assert wired.pipeline.run_upload_job(claimed) == "stale"
+    assert deleted == ["abc123"], "the orphaned copy must be deleted from the hoster"
+    row = wired.db.hosts_for(media_id)["streamtape"]
+    assert row["status"] == "skipped", "the dropped copy is not a mirror"
+    assert row["remote_id"] == ""
+    assert wired.db.job(job_id)["status"] == "running", "the job still belongs to the live worker"

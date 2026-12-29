@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import errors, hosts, links, rebalance, thumbs
+from . import curate, errors, hosts, links, rebalance, thumbs
 from . import page as html_page
 from .advisor import Advisor
 from .config import Settings
@@ -100,9 +100,7 @@ class Pipeline:
                 "rebalance": self._rebalance_loop,
             }[kind]
             for index in range(count):
-                thread = threading.Thread(
-                    target=target, name=f"{kind}-{index + 1}", daemon=True
-                )
+                thread = threading.Thread(target=target, name=f"{kind}-{index + 1}", daemon=True)
                 thread.start()
                 self._threads.append(thread)
         self.db.event("pipeline", f"Pipeline started: {counts}", meta=counts)
@@ -220,9 +218,7 @@ class Pipeline:
 
     # ------------------------------------------------------------------ jobs
 
-    def run_download_job(
-        self, job: dict[str, Any], *, progress: Callable[[dict], None] | None = None
-    ) -> str:
+    def run_download_job(self, job: dict[str, Any], *, progress: Callable[[dict], None] | None = None) -> str:
         job_id = int(job["id"])
         media = self.db.media(int(job["media_id"])) if job.get("media_id") else None
         if not media:
@@ -247,7 +243,8 @@ class Pipeline:
             self.db.event(
                 "download",
                 f"#{media_id} skipped: {human(size_hint)} does not fit the budget",
-                level="warn", meta={"media_id": media_id, "bytes": size_hint},
+                level="warn",
+                meta={"media_id": media_id, "bytes": size_hint},
             )
             return "failed"
         # The reservation is held until the file is on disk: a download whose
@@ -261,20 +258,22 @@ class Pipeline:
         else:
             guess = min(self.db.size_estimate(media), self.storage.reservation_cap())
             hold = max(guess, self.storage.reservation_floor())
-        admitted, reason = self.storage.try_reserve(hold, pending=inflight)
+        # The hold is keyed on the job so a leak is findable: the maintenance
+        # pass drops the holds of jobs that are no longer running.
+        hold_key = f"download-{job_id}"
+        admitted, reason = self.storage.try_reserve(hold, pending=inflight, key=hold_key)
         if not admitted:
             self.storage.evict_to_fit(hold or max_file)
-            admitted, reason = self.storage.try_reserve(hold, pending=inflight)
+            admitted, reason = self.storage.try_reserve(hold, pending=inflight, key=hold_key)
         if not admitted:
             # Waiting for space is not a failure, and a wide row comes straight
             # back once the small downloads that own the disk are gone.
-            self.db.job_defer(
-                job_id, reason, backoff_seconds=self.settings.int("storage_defer_seconds")
-            )
+            self.db.job_defer(job_id, reason, backoff_seconds=self.settings.int("storage_defer_seconds"))
             self.db.set_status(media_id, "downloaded" if media.get("local_path") else "pending", reason)
             return "deferred"
 
         try:
+
             def on_progress(info: dict[str, Any]) -> None:
                 self.db.heartbeat(job_id, job.get("lease_id", ""), info.get("status", "download"))
                 if info.get("downloaded_bytes"):
@@ -305,31 +304,40 @@ class Pipeline:
                 # Without ffprobe the file is the only witness. A CDN that hangs up
                 # after the init segment leaves a container that looks intact, so the
                 # size the page promised is what catches it.
-                if not probe and size_hint > 20 * 1024 ** 2 and result.size < size_hint * 0.25:
+                if not probe and size_hint > 20 * 1024**2 and result.size < size_hint * 0.25:
                     Path(result.path).unlink(missing_ok=True)
-                    raise DownloadError(
-                        f"truncated download: {human(result.size)} of the {human(size_hint)} promised"
-                    )
+                    raise DownloadError(f"truncated download: {human(result.size)} of the {human(size_hint)} promised")
                 if probe.get("duration") and not result.duration:
                     result.duration = probe["duration"]
                 # A trailer passes ffprobe: it is a real video, just not the one
                 # the row is about. Uploading those is what filled the hosters
                 # with thirty-second clips.
                 minutes_floor = self.settings.float("min_upload_seconds")
-                bytes_floor = int(self.settings.float("min_upload_mb") * 1024 ** 2)
+                bytes_floor = int(self.settings.float("min_upload_mb") * 1024**2)
                 duration = float(result.duration or 0)
-                if (minutes_floor and duration and duration < minutes_floor) or (
-                    bytes_floor and result.size < bytes_floor
+                # Pornhub also publishes interviews, photoshoots and trailers.
+                # A short one is never the scene, so it is dropped before it
+                # costs an upload rather than taken down afterwards.
+                trailer = curate.is_pornhub(media) and duration > 0 and duration < curate.MIN_PORNHUB_SECONDS
+                if (
+                    (minutes_floor and duration and duration < minutes_floor)
+                    or trailer
+                    or (bytes_floor and result.size < bytes_floor)
                 ):
                     Path(result.path).unlink(missing_ok=True)
-                    reason = (
-                        f"a {duration:.0f}s clip is a preview, not the video"
-                        if duration
-                        else f"{human(result.size)} is a preview, not the video"
-                    )
+                    if trailer:
+                        reason = f"pornhub clip of {duration:.0f}s is a trailer, under {curate.MIN_PORNHUB_SECONDS}s"
+                    else:
+                        reason = (
+                            f"a {duration:.0f}s clip is a preview, not the video"
+                            if duration
+                            else f"{human(result.size)} is a preview, not the video"
+                        )
                     self.db.job_done(job_id)
                     self.db.event(
-                        "download", f"#{media_id} skipped, {reason}", level="warn",
+                        "download",
+                        f"#{media_id} skipped, {reason}",
+                        level="warn",
                         meta={"media_id": media_id, "seconds": duration, "bytes": result.size},
                     )
                     if repair:
@@ -347,8 +355,10 @@ class Pipeline:
                         return "duplicate"
                     self.db.set_status(media_id, "duplicate", reason)
                     self.db.event(
-                        "download", f"#{media_id} duplicate of #{twin['id']}, not uploaded again",
-                        level="info", meta={"media_id": media_id, "duplicate_of": twin["id"]},
+                        "download",
+                        f"#{media_id} duplicate of #{twin['id']}, not uploaded again",
+                        level="info",
+                        meta={"media_id": media_id, "duplicate_of": twin["id"]},
                     )
                     return "duplicate"
                 if probe.get("height") and not getattr(result, "height", 0):
@@ -455,9 +465,7 @@ class Pipeline:
             # the catalogue has to come from the file itself.
             if not thumbs.poster_path(self.home, media_id).exists():
                 try:
-                    thumbs.generate(
-                        self.home, media_id, result.path, duration=float(result.duration or 0)
-                    )
+                    thumbs.generate(self.home, media_id, result.path, duration=float(result.duration or 0))
                 except Exception as exc:  # a poster is never worth failing a download
                     self.db.event("thumb", f"#{media_id} poster failed: {exc}", level="debug")
             self.queue_uploads(media_id, only=[payload["host"]] if payload.get("host") else None)
@@ -465,15 +473,13 @@ class Pipeline:
             self._maybe_purge(media_id)
             return "done"
         finally:
-            self.storage.release(hold)
+            self.storage.release(key=hold_key)
 
-    def _repair_gave_up(
-        self, media_id: int, payload: dict[str, Any], media: dict[str, Any], reason: str
-    ) -> None:
+    def _repair_gave_up(self, media_id: int, payload: dict[str, Any], media: dict[str, Any], reason: str) -> None:
         """Restore the playable state a repair download took the row out of."""
         host = str(payload.get("host") or "")
         if host:
-            self.db.set_host(media_id, host, status="failed", error=reason[:400])
+            self.db.note_host(media_id, host, status="failed", error=reason[:400])
         # Spend one repair from the row's own budget. The job table cannot hold
         # this: prune_jobs deletes old failures, which made every dead source
         # look untried and cost another full download each time.
@@ -537,11 +543,11 @@ class Pipeline:
             self.db.job_fail(job_id, f"{host} not configured", retry=False)
             return "skipped"
         if hosts.is_paused(self.settings, host):
-            self.db.set_host(media_id, host, status="deferred", error=f"{host} paused")
+            self.db.note_host(media_id, host, status="deferred", error=f"{host} paused")
             self.db.job_defer(job_id, f"{host} paused", backoff_seconds=900)
             return "deferred"
         if hosts.is_down(self.settings, host):
-            self.db.set_host(media_id, host, status="deferred", error=f"{host} is down")
+            self.db.note_host(media_id, host, status="deferred", error=f"{host} is down")
             self.db.job_defer(job_id, f"{host} is down", backoff_seconds=900)
             return "deferred"
 
@@ -572,14 +578,13 @@ class Pipeline:
                     self._maybe_purge(media_id)
                     return "done"
             if sources and not self._rebuild_settled(media_id, host):
-                self.db.set_host(media_id, host, status="deferred", error="file purged, re-downloading")
+                self.db.note_host(media_id, host, status="deferred", error="file purged, re-downloading")
                 self.db.job_defer(job_id, "local file purged, repair queued", backoff_seconds=600)
                 # One fetch per row: the refill pass may already have queued a
                 # plain download, and a second job would download the same
                 # video twice into the same file.
                 busy = self.db.one(
-                    "SELECT id FROM jobs WHERE kind = 'download' AND media_id = ? "
-                    "AND status IN ('queued', 'running')",
+                    "SELECT id FROM jobs WHERE kind = 'download' AND media_id = ? AND status IN ('queued', 'running')",
                     (media_id,),
                 )
                 if not busy:
@@ -595,7 +600,7 @@ class Pipeline:
                 return "deferred"
             self.db.job_fail(job_id, "local file missing", retry=False)
             self.db.event("upload", f"#{media_id}: local file missing for {host}", level="warn")
-            self.db.set_host(media_id, host, status="failed", error="local file missing")
+            self.db.note_host(media_id, host, status="failed", error="local file missing")
             return "failed"
 
         ceiling = client.max_upload_bytes()
@@ -603,12 +608,15 @@ class Pipeline:
             size = Path(path).stat().st_size
             if size > ceiling:
                 self.db.set_host(
-                    media_id, host, status="skipped",
+                    media_id,
+                    host,
+                    status="skipped",
                     error=f"{human(size)} is over the {human(ceiling)} limit",
                 )
                 self.db.job_done(job_id)
                 self.db.event(
-                    "upload", f"#{media_id}: {host} skipped, {human(size)} over the limit",
+                    "upload",
+                    f"#{media_id}: {host} skipped, {human(size)} over the limit",
                     meta={"media_id": media_id, "host": host, "bytes": size},
                 )
                 self._maybe_purge(media_id)
@@ -622,9 +630,7 @@ class Pipeline:
             result = client.upload(
                 path,
                 title=_upload_title(media, path),
-                progress=lambda sent, total: self.db.heartbeat(
-                    job_id, job.get("lease_id", ""), "upload"
-                ),
+                progress=lambda sent, total: self.db.heartbeat(job_id, job.get("lease_id", ""), "upload"),
                 **extra,
             )
         except Exception as exc:
@@ -633,8 +639,10 @@ class Pipeline:
                 self.db.set_host(media_id, host, status="skipped", error=str(exc))
                 self.db.job_done(job_id)
                 self.db.event(
-                    "upload", f"#{media_id}: {host} refused the file as not a video",
-                    level="warn", meta={"media_id": media_id, "host": host},
+                    "upload",
+                    f"#{media_id}: {host} refused the file as not a video",
+                    level="warn",
+                    meta={"media_id": media_id, "host": host},
                 )
                 self._maybe_purge(media_id)
                 return "skipped"
@@ -642,14 +650,16 @@ class Pipeline:
             if _transport_flake(str(exc)):
                 # A reset part is the upload node's fault, not this file's: wait
                 # and try again instead of spending one of its three attempts.
-                self.db.set_host(media_id, host, status="deferred", error=str(exc)[:200])
+                self.db.note_host(media_id, host, status="deferred", error=str(exc)[:200])
                 self.db.job_defer(job_id, str(exc), backoff_seconds=180)
                 self.db.event(
-                    "upload", f"#{media_id} -> {host} connection hiccup, retrying: {exc}",
-                    level="info", meta={"media_id": media_id, "host": host},
+                    "upload",
+                    f"#{media_id} -> {host} connection hiccup, retrying: {exc}",
+                    level="info",
+                    meta={"media_id": media_id, "host": host},
                 )
                 return "deferred"
-            self.db.set_host(media_id, host, status="failed", error=str(exc))
+            self.db.note_host(media_id, host, status="failed", error=str(exc))
             status = self.db.job_fail(job_id, str(exc))
             self.db.event("upload", f"#{media_id} -> {host} failed: {exc}", level="warn", meta={"media_id": media_id})
             if status == "failed":
@@ -662,16 +672,34 @@ class Pipeline:
         if verdict is False:
             message = "upload could not be read back from the hoster"
             hosts.note_failure(self.settings, host, RuntimeError(message))
-            self.db.set_host(media_id, host, status="failed", error=message)
+            self.db.note_host(media_id, host, status="failed", error=message)
             status = self.db.job_fail(job_id, message)
             self.db.event(
-                "upload", f"#{media_id} -> {host} uploaded but unreadable: {message}",
-                level="warn", meta={"media_id": media_id, "host": host},
+                "upload",
+                f"#{media_id} -> {host} uploaded but unreadable: {message}",
+                level="warn",
+                meta={"media_id": media_id, "host": host},
             )
             if status == "failed":
                 self.db.set_status(media_id, "downloaded", message)
                 self._maybe_purge(media_id)
             return status
+
+        # A pull that reports no progress runs past the lease, and the pass that
+        # reclaims it hands the same job to another worker: both then upload the
+        # same film and the slower copy is orphaned on the hoster for ever.
+        current = self.db.job(job_id)
+        if current and (
+            current.get("status") != "running"
+            or (job.get("lease_id") and current.get("lease_id") != job.get("lease_id"))
+        ):
+            self.discard_mirror(
+                media_id,
+                host,
+                str(getattr(result, "remote_id", "") or ""),
+                reason="the upload finished after its job was reclaimed",
+            )
+            return "stale"
 
         hosts.note_success(self.settings, host)
         self._record_upload(media_id, host, result, unverified=unverified)
@@ -774,9 +802,7 @@ class Pipeline:
             if self.db.enqueue("upload", media_id, {"host": host}):
                 queued.append(host)
         if not targets:
-            self.db.update_media(
-                media_id, status="downloaded", error="no hoster configured"
-            )
+            self.db.update_media(media_id, status="downloaded", error="no hoster configured")
         else:
             self._queue_fallback(media_id, existing)
         return queued
@@ -824,7 +850,17 @@ class Pipeline:
         """Upload one local file now (used by the remote-worker completion path)."""
         out: dict[str, str] = {}
         media = self.db.media(media_id) or {"id": media_id}
+        # A node that timed out and retried the same completion must not pay for
+        # a second copy on every hoster: the old copies stay live and orphaned.
+        held = {
+            host
+            for host, row in self.db.hosts_for(media_id).items()
+            if (row or {}).get("status") in ("uploaded", "skipped")
+        }
         for host in self.targets(only=only):
+            if host in held:
+                out[host] = "already there"
+                continue
             client = self.clients()[host]
             if hosts.is_paused(self.settings, host):
                 out[host] = "paused"
@@ -836,7 +872,7 @@ class Pipeline:
                 result = client.upload(path, title=_upload_title(media, path), **extra)
             except Exception as exc:
                 hosts.note_failure(self.settings, host, exc)
-                self.db.set_host(media_id, host, status="failed", error=str(exc))
+                self.db.note_host(media_id, host, status="failed", error=str(exc))
                 out[host] = f"failed: {exc}"
                 continue
             hosts.note_success(self.settings, host)
@@ -845,7 +881,39 @@ class Pipeline:
         self._maybe_purge(media_id)
         return out
 
+    def discard_mirror(self, media_id: int, host: str, remote_id: str, *, reason: str = "") -> None:
+        """Delete a copy that finished uploading after the row was taken down.
+
+        Curation removes rows while uploads are in flight, and an upload that
+        lands afterwards would put the links back on the catalogue.
+        """
+        reason = reason or "curation removed it"
+        client = self.clients().get(host)
+        deleted = False
+        try:
+            if client is not None and remote_id:
+                deleted = bool(client.delete(remote_id))
+        except Exception as exc:
+            self.db.event(
+                "curation",
+                f"#{media_id}: {host} copy {remote_id} could not be deleted ({errors.scrub(exc)})",
+                level="warn",
+                meta={"media_id": media_id, "host": host},
+            )
+        self.db.note_host(media_id, host, status="skipped", error=reason)
+        self.db.event(
+            "curation",
+            f"#{media_id}: {host} copy dropped ({reason})"
+            if deleted
+            else f"#{media_id}: {host} copy {remote_id} may still be live",
+            level="info" if deleted else "warn",
+            meta={"media_id": media_id, "host": host, "remote_id": remote_id},
+        )
+
     def _record_upload(self, media_id: int, host: str, result, *, unverified: bool = False) -> None:
+        if (self.db.media(media_id) or {}).get("status") == "rejected":
+            self.discard_mirror(media_id, host, str(getattr(result, "remote_id", "") or ""))
+            return
         # An unconfirmed copy is recorded, not hidden: the hoster answered with
         # a code, and the sweep in hosts.verify_pending asks again later. The
         # note is what tells the dashboard the mirror is still on probation.
@@ -928,10 +996,7 @@ class Pipeline:
             "AND status IN ('queued', 'running', 'deferred')",
             (media_id,),
         )
-        wanted = {
-            str(json.loads(row["payload"] or "{}").get("host") or "")
-            for row in live
-        }
+        wanted = {str(json.loads(row["payload"] or "{}").get("host") or "") for row in live}
         # A paused or dead hoster will not finish its upload by waiting, so its
         # job must not hold the local file.
         wanted = {
@@ -939,14 +1004,12 @@ class Pipeline:
             for host in wanted
             if host and not hosts.is_paused(self.settings, host) and not hosts.is_down(self.settings, host)
         }
-        missing = {
-            host
-            for host, entry in rows.items()
-            if (entry or {}).get("status") not in ("uploaded", "skipped")
-        }
+        missing = {host for host, entry in rows.items() if (entry or {}).get("status") not in ("uploaded", "skipped")}
         return bool(wanted & missing)
 
     def _maybe_purge(self, media_id: int) -> None:
+        if (self.db.media(media_id) or {}).get("status") == "rejected":
+            return
         complete, rows = self.media_mirror_state(media_id)
         if complete and self._mirror_upload_pending(media_id, rows):
             self.db.mark_uploading(media_id)
@@ -987,8 +1050,7 @@ class Pipeline:
             media_id = int(row["id"])
             path = Path(row["local_path"])
             if not path.exists():
-                self.db.update_media(media_id, local_path="", filename="", status="pending",
-                                    error="local file lost")
+                self.db.update_media(media_id, local_path="", filename="", status="pending", error="local file lost")
                 dropped += 1
                 continue
             complete, _ = self.media_mirror_state(media_id)
@@ -1000,8 +1062,7 @@ class Pipeline:
         # still has mirrors, so it belongs in the catalogue rather than sitting
         # half finished for ever with nothing left to do.
         for row in self.db.query(
-            "SELECT id FROM media WHERE local_path = '' "
-            "AND status IN ('downloaded', 'uploading') ORDER BY id"
+            "SELECT id FROM media WHERE local_path = '' AND status IN ('downloaded', 'uploading') ORDER BY id"
         ):
             media_id = int(row["id"])
             complete, _ = self.media_mirror_state(media_id)

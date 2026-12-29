@@ -39,7 +39,16 @@ def _pipeline(state) -> Pipeline:
 def test_every_preset_is_listed_with_its_last_run(state):
     presets = state.maintenance.presets()
     ids = [preset["id"] for preset in presets]
-    assert ids == ["resume", "retry_failed", "refill", "backfill", "settle", "recheck"]
+    assert ids == [
+        "resume",
+        "retry_failed",
+        "refill",
+        "backfill",
+        "settle",
+        "curate",
+        "restore_rejected",
+        "recheck",
+    ]
     assert all(preset["last_run"] == "" for preset in presets)
 
     assert state.maintenance.run_preset("resume")["ok"] is True
@@ -93,6 +102,17 @@ def test_a_doodstream_rescue_job_is_not_cancelled_as_a_dead_hoster(wired):
     assert wired.db.job(job_id)["status"] == "queued"
 
 
+def test_a_paused_hoster_keeps_its_job_waiting(wired):
+    """A rate-limit backoff must not throw away work that is still wanted."""
+    media_id = wired.db.add_media("https://site/v/11")
+    job_id = wired.db.enqueue("upload", media_id, {"host": "upvid"})
+    assert job_id is not None
+    hosts.pause_host(wired.settings, "upvid", minutes=30)
+
+    assert wired.maintenance.cancel_jobs_for_dead_hosts() == 0
+    assert wired.db.job(job_id)["status"] == "queued"
+
+
 def test_a_retired_hosters_job_is_cancelled(wired):
     media_id = wired.db.add_media("https://site/v/10")
     job_id = wired.db.enqueue("upload", media_id, {"host": "anonmp4"})
@@ -123,8 +143,7 @@ def test_settle_purges_a_row_whose_mirrors_are_complete(wired):
     path.write_bytes(MP4_BYTES)
     wired.db.update_media(media_id, local_path=str(path), filename="clip.mp4", status="downloaded")
     for host in ("streamtape", "byse", "upvid", "doodstream"):
-        wired.db.set_host(media_id, host, remote_id=f"{host}1", url=f"https://{host}.example/1",
-                          status="uploaded")
+        wired.db.set_host(media_id, host, remote_id=f"{host}1", url=f"https://{host}.example/1", status="uploaded")
 
     result = wired.maintenance.run_preset("settle")
     assert result["settled"]["settled"] == 1
@@ -282,3 +301,15 @@ def test_a_row_parked_in_uploading_with_no_job_is_purged(wired):
     files, freed = wired.storage.purge_uploaded(limit=50)
     assert (files, freed) == (1, 1024)
     assert not path.exists()
+
+
+def test_a_failed_note_does_not_erase_a_live_mirror(wired):
+    """`local file missing` on a row whose copy is already up must keep the code."""
+    media_id = wired.db.add_media("https://site/v/12")
+    wired.db.set_host(media_id, "streamtape", remote_id="st9", url="https://st/e/st9", status="uploaded")
+
+    wired.db.note_host(media_id, "streamtape", status="failed", error="local file missing")
+
+    row = wired.db.hosts_for(media_id)["streamtape"]
+    assert row["status"] == "failed"
+    assert row["remote_id"] == "st9" and row["url"] == "https://st/e/st9"

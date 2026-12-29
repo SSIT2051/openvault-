@@ -412,7 +412,8 @@ def test_settle_purges_rows_left_behind_by_a_dead_host(state, tmp_path, monkeypa
 
     site_id = state.db.add_site("https://site.example/", adapter="generic", config={})
     media_id = state.db.add_media("https://site.example/v/1", site_id=site_id, title="clip")
-    path = tmp_path / "clip.mp4"
+    path = state.storage.media_dir / f"{media_id:06d}__clip.mp4"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"x" * 1024)
     state.db.update_media(media_id, local_path=str(path), status="downloaded")
     state.db.set_host(media_id, "doodstream", url="https://dood.example/e/1", status="uploaded")

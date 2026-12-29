@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -162,7 +163,6 @@ def test_a_restart_does_not_strand_a_downloading_row(state):
 def _stuck_upload(state, *, attempts: int, minutes_ago: int = 120) -> tuple[int, Path]:
     """A media row holding a local file that an upload stopped working on."""
     from datetime import datetime, timedelta
-    from pathlib import Path
 
     media_id = state.db.add_media("https://site/v/stuck", title="Stuck upload")
     path = Path(state.storage.path_for({"id": media_id, "title": "stuck"}))
@@ -406,3 +406,50 @@ def test_the_silence_alarm_can_be_turned_off(wired):
     )
     wired.settings.set("node_silent_minutes", "0")
     assert wired.maintenance.node_silence() == []
+
+
+def test_a_failing_step_does_not_take_the_pass_with_it(wired, monkeypatch):
+    """One broken step used to end the pass, so purge, repair, backup and sync
+    never ran again while a hoster kept answering badly."""
+    ran: list[str] = []
+
+    def boom():
+        raise RuntimeError("hoster answered nothing")
+
+    real_sync = wired.maintenance.sync
+    real_purge = wired.maintenance.purge_uploads
+
+    def spy_sync(**kwargs):
+        ran.append("sync")
+        return real_sync(**kwargs)
+
+    def spy_purge():
+        ran.append("purge")
+        return real_purge()
+
+    monkeypatch.setattr(wired.maintenance, "audit_mirrors", boom)
+    monkeypatch.setattr(wired.maintenance, "sync", spy_sync)
+    monkeypatch.setattr(wired.maintenance, "purge_uploads", spy_purge)
+
+    report = wired.maintenance.tick()
+
+    assert "mirrors_checked" in report["failed"]
+    assert "hoster answered nothing" in report["failed"]["mirrors_checked"]
+    assert report["mirrors_checked"] is None
+    assert ran == ["purge", "sync"], "the steps after the broken one still ran"
+    assert "report" in report, "the last step ran too"
+
+
+def test_every_step_is_named_and_ordered(wired):
+    names = [name for name, _step in wired.maintenance.steps()]
+    assert names[:3] == ["stale_jobs", "expired_jobs", "pruned_nodes"]
+    assert names[-1] == "report"
+    assert len(names) == len(set(names))
+    assert "reaped_holds" in names
+
+
+def test_the_pass_reaps_disk_holds_of_dead_jobs(wired):
+    wired.storage.try_reserve(64 * 1024 * 1024, key="download-999999")
+    assert wired.storage.reserved_bytes() > 0
+    wired.maintenance.reap_holds()
+    assert wired.storage.reserved_bytes() == 0

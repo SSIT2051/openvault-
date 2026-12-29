@@ -772,3 +772,92 @@ def test_a_heartbeat_without_a_job_still_reports_the_node(anon, state):
     assert answer.status_code == 200
     seen = [row["name"] for row in state.db.query("SELECT name FROM nodes")]
     assert "vps-idle-heartbeat" in seen
+
+
+def test_a_worker_upload_is_capped_and_never_leaves_a_half_file(anon, state, monkeypatch):
+    """A node's own size limit cannot be trusted, and a truncated file at the
+    final path read as a finished download and went to every hoster."""
+    media_id = state.db.add_media("https://site.example/v/big", title="Big")
+    job_id = state.db.enqueue("download", media_id, {"host": "byse"})
+    state.settings.set("max_file_gb", 1)
+    monkeypatch.setattr(state.settings, "max_file_bytes", lambda: 1024)
+
+    response = anon.post(
+        "/api/worker/complete",
+        data={"job_id": str(job_id), "lease_id": "", "node": "vps-test"},
+        files={"file": ("big.mp4", b"x" * 4096, "video/mp4")},
+        headers={"x-worker-token": state.worker_token},
+    )
+
+    assert response.status_code == 413, response.text
+    assert state.db.job(job_id)["status"] == "queued", "the job is still to be done"
+    assert state.db.media(media_id)["local_path"] in (None, ""), "nothing was recorded"
+    leftovers = [p.name for p in (state.home / "media").rglob("*") if p.is_file()]
+    assert leftovers == [], f"the partial upload was left behind: {leftovers}"
+
+
+def test_a_worker_upload_lands_only_when_it_is_whole(anon, state, monkeypatch):
+    media_id = state.db.add_media("https://site.example/v/ok", title="Whole")
+    job_id = state.db.enqueue("download", media_id, {"host": "byse"})
+    uploaded: list[str] = []
+    monkeypatch.setattr(state.pipeline, "upload_to_hosts", lambda mid, path: uploaded.append(str(path)) or {})
+
+    response = anon.post(
+        "/api/worker/complete",
+        data={"job_id": str(job_id), "lease_id": "", "node": "vps-test"},
+        files={"file": ("ok.mp4", b"x" * 2048, "video/mp4")},
+        headers={"x-worker-token": state.worker_token},
+    )
+
+    assert response.status_code == 200, response.text
+    media = state.db.media(media_id)
+    assert media["size"] == 2048
+    assert Path(media["local_path"]).exists()
+    assert uploaded == [media["local_path"]]
+    assert state.db.job(job_id)["status"] == "done"
+    assert not list(Path(media["local_path"]).parent.glob("*.temp.part"))
+
+
+def test_a_repeated_completion_does_not_upload_again(anon, state, monkeypatch):
+    """The node retries after a timeout; the bytes must not be sent twice."""
+    media_id = state.db.add_media("https://site.example/v/twice", title="Twice")
+    job_id = state.db.enqueue("download", media_id, {"host": "byse"})
+    calls: list[int] = []
+    monkeypatch.setattr(state.pipeline, "upload_to_hosts", lambda mid, path: calls.append(mid) or {})
+
+    def send():
+        return anon.post(
+            "/api/worker/complete",
+            data={"job_id": str(job_id), "lease_id": "", "node": "vps-test"},
+            files={"file": ("t.mp4", b"x" * 1024, "video/mp4")},
+            headers={"x-worker-token": state.worker_token},
+        )
+
+    assert send().status_code == 200
+    again = send()
+    assert again.status_code == 200
+    assert again.json().get("duplicate") is True
+    assert calls == [media_id], "the second attempt must not upload anything"
+
+
+def test_an_empty_worker_upload_is_refused(anon, state):
+    media_id = state.db.add_media("https://site.example/v/empty", title="Empty")
+    job_id = state.db.enqueue("download", media_id, {"host": "byse"})
+    response = anon.post(
+        "/api/worker/complete",
+        data={"job_id": str(job_id), "lease_id": "", "node": "vps-test"},
+        files={"file": ("e.mp4", b"", "video/mp4")},
+        headers={"x-worker-token": state.worker_token},
+    )
+    assert response.status_code == 400, response.text
+    assert state.db.job(job_id)["status"] == "queued"
+
+
+def test_the_catalogue_answers_a_zero_limit(anon, state):
+    """The page count was computed from the raw limit, so zero divided by zero."""
+    state.db.add_media("https://site.example/v/one", title="One")
+    response = anon.get("/api/public/catalog?limit=0")
+    assert response.status_code == 200, response.text
+    assert response.json()["limit"] == 1
+    assert response.json()["pages"] >= 1
+    assert anon.get("/api/public/catalog?limit=100000").json()["limit"] == 100
