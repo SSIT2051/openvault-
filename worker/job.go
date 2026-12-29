@@ -332,14 +332,25 @@ func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) err
 		}
 		hosts[host] = mirror
 	}
-	err = control.RemoteComplete(ctx, RemoteResult{
+	// The uploads are finished at this point. Losing the result to one slow
+	// answer means the same file is fetched and uploaded all over again, which
+	// is how duplicates get made, so the report is retried before giving up.
+	result := RemoteResult{
 		JobID:    job.ID,
 		Size:     probe.Size,
 		Duration: probe.Duration,
 		Hosts:    hosts,
-	})
-	if err != nil {
-		log.Printf("job %d: complete failed: %v", job.ID, err)
+	}
+	for attempt := 1; attempt <= 3; attempt++ {
+		if err = control.RemoteComplete(ctx, result); err == nil {
+			break
+		}
+		log.Printf("job %d: complete failed (attempt %d of 3): %v", job.ID, attempt, err)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(5 * time.Second):
+		}
 	}
 	return err
 }
