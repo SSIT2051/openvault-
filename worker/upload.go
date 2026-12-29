@@ -68,30 +68,40 @@ func getJSON(ctx context.Context, target string, query url.Values, out any) erro
 	return json.Unmarshal(body, out)
 }
 
-func multipartBody(path string, field string, values map[string]string) (*bytes.Buffer, string, error) {
-	buf := &bytes.Buffer{}
-	writer := multipart.NewWriter(buf)
-	for key, value := range values {
-		if err := writer.WriteField(key, value); err != nil {
-			return nil, "", err
+// multipartBody streams the body while it uploads instead of building it first.
+//
+// A 2.7 GB file used to be copied into a bytes.Buffer before the request went
+// out, so the node held the whole thing in memory and the kernel killed it at
+// the 4 GiB cgroup ceiling. Piping the parts keeps memory flat at any size.
+func multipartBody(path string, field string, values map[string]string) (io.ReadCloser, string, error) {
+	reader, pipe := io.Pipe()
+	writer := multipart.NewWriter(pipe)
+	contentType := writer.FormDataContentType()
+	go func() {
+		for key, value := range values {
+			if err := writer.WriteField(key, value); err != nil {
+				pipe.CloseWithError(err)
+				return
+			}
 		}
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, "", err
-	}
-	defer file.Close()
-	part, err := writer.CreateFormFile(field, filepath.Base(path))
-	if err != nil {
-		return nil, "", err
-	}
-	if _, err := io.Copy(part, file); err != nil {
-		return nil, "", err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, "", err
-	}
-	return buf, writer.FormDataContentType(), nil
+		file, err := os.Open(path)
+		if err != nil {
+			pipe.CloseWithError(err)
+			return
+		}
+		defer file.Close()
+		part, err := writer.CreateFormFile(field, filepath.Base(path))
+		if err != nil {
+			pipe.CloseWithError(err)
+			return
+		}
+		if _, err := io.Copy(part, file); err != nil {
+			pipe.CloseWithError(err)
+			return
+		}
+		pipe.CloseWithError(writer.Close())
+	}()
+	return reader, contentType, nil
 }
 
 func postFile(ctx context.Context, target string, path string, values map[string]string, out any) error {
@@ -99,6 +109,7 @@ func postFile(ctx context.Context, target string, path string, values map[string
 	if err != nil {
 		return err
 	}
+	defer body.Close()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, body)
 	if err != nil {
 		return err
