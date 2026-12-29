@@ -71,10 +71,38 @@ func getJSON(ctx context.Context, target string, query url.Values, out any) erro
 //
 // A 2.7 GB file used to be copied into a bytes.Buffer before the request went
 // out, so the node held the whole thing in memory and the kernel killed it at
-// the 4 GiB cgroup ceiling. Piping the parts keeps memory flat at any size.
-func multipartBody(path string, field string, values map[string]string) (io.ReadCloser, string, error) {
+// the 4 GiB cgroup ceiling. Piping the parts keeps memory flat at any size, and
+// the length is measured from the same envelope so the request can still say
+// how big it is: a bare pipe sends a chunked body, which Streamtape answers
+// with 500 and Dood's nginx with 400.
+func multipartBody(path string, field string, values map[string]string) (io.ReadCloser, string, int64, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	probe := multipart.NewWriter(io.Discard)
+	boundary := probe.Boundary()
+
+	counting := &countingWriter{}
+	measure := multipart.NewWriter(counting)
+	if err := measure.SetBoundary(boundary); err != nil {
+		return nil, "", 0, err
+	}
+	for key, value := range values {
+		if err := measure.WriteField(key, value); err != nil {
+			return nil, "", 0, err
+		}
+	}
+	if _, err := measure.CreateFormFile(field, filepath.Base(path)); err != nil {
+		return nil, "", 0, err
+	}
+	size := counting.n + info.Size() + int64(len("\r\n--"+boundary+"--\r\n"))
+
 	reader, pipe := io.Pipe()
 	writer := multipart.NewWriter(pipe)
+	if err := writer.SetBoundary(boundary); err != nil {
+		return nil, "", 0, err
+	}
 	contentType := writer.FormDataContentType()
 	go func() {
 		for key, value := range values {
@@ -100,11 +128,18 @@ func multipartBody(path string, field string, values map[string]string) (io.Read
 		}
 		pipe.CloseWithError(writer.Close())
 	}()
-	return reader, contentType, nil
+	return reader, contentType, size, nil
+}
+
+type countingWriter struct{ n int64 }
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	c.n += int64(len(p))
+	return len(p), nil
 }
 
 func postFile(ctx context.Context, target string, path string, values map[string]string, out any) error {
-	body, contentType, err := multipartBody(path, "file", values)
+	body, contentType, size, err := multipartBody(path, "file", values)
 	if err != nil {
 		return err
 	}
@@ -114,6 +149,7 @@ func postFile(ctx context.Context, target string, path string, values map[string
 		return err
 	}
 	req.Header.Set("Content-Type", contentType)
+	req.ContentLength = size
 	resp, err := uploadHTTP().Do(req)
 	if err != nil {
 		return err

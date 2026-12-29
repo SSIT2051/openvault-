@@ -316,3 +316,35 @@ func TestByseUploadsInPartsThenPollsForTheCode(t *testing.T) {
 		t.Fatalf("parts %d state calls %d", parts, stateCalls)
 	}
 }
+
+func TestUploadSendsAContentLengthNotAChunkedBody(t *testing.T) {
+	// A bare pipe sends a chunked body; Streamtape answers that with 500 and
+	// Dood's nginx with 400, which failed every remote upload for a while.
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var declared int64 = -1
+	var received int64 = -1
+	var chunked []string
+	mux.HandleFunc("/upload/server", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": srv.URL + "/up"})
+	})
+	mux.HandleFunc("/up", func(w http.ResponseWriter, r *http.Request) {
+		declared = r.ContentLength
+		chunked = r.TransferEncoding
+		blob, _ := io.ReadAll(r.Body)
+		received = int64(len(blob))
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"filecode": "c1"}})
+	})
+
+	if _, err := UploadTo(context.Background(), "doodstream", HostConfig{API: srv.URL, Key: "k"}, tempFile(t), "clip"); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+	if len(chunked) != 0 {
+		t.Fatalf("transfer encoding = %v", chunked)
+	}
+	if declared <= 0 || declared != received {
+		t.Fatalf("declared %d bytes, sent %d", declared, received)
+	}
+}
