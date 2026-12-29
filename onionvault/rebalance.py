@@ -371,7 +371,7 @@ class Rebalancer:
             result.refetched += 1
             self.db.event(
                 "rebalance",
-                f"#{media_id} has only a Doodstream copy, queued a fresh download",
+                f"#{media_id}: no copy could be read back, queued a fresh download",
                 meta={"media_id": media_id},
             )
             return True
