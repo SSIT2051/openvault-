@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC
+
 import pytest
 
 from onionvault import hosts
@@ -157,9 +159,9 @@ def test_a_restart_does_not_strand_a_downloading_row(state):
     assert state.db.media(working)["status"] == "downloading"
 
 
-def _stuck_upload(state, *, attempts: int, minutes_ago: int = 120) -> tuple[int, "Path"]:
+def _stuck_upload(state, *, attempts: int, minutes_ago: int = 120) -> tuple[int, Path]:
     """A media row holding a local file that an upload stopped working on."""
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
     from pathlib import Path
 
     media_id = state.db.add_media("https://site/v/stuck", title="Stuck upload")
@@ -173,7 +175,7 @@ def _stuck_upload(state, *, attempts: int, minutes_ago: int = 120) -> tuple[int,
             "UPDATE jobs SET attempts = ? WHERE kind = 'upload' AND media_id = ?",
             (attempts, media_id),
         )
-    stamp = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat(timespec="seconds")
+    stamp = (datetime.now(UTC) - timedelta(minutes=minutes_ago)).isoformat(timespec="seconds")
     with state.db.conn() as conn:
         conn.execute("UPDATE media SET updated_at = ? WHERE id = ?", (stamp, media_id))
     return media_id, path
@@ -212,7 +214,7 @@ def test_an_upload_that_is_still_moving_is_left_alone(wired):
 
 
 def test_a_deferred_download_does_not_hold_the_whole_queue(wired):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     _seed(wired, 10)
     wired.settings.set("max_download_queue", 2)
@@ -220,7 +222,7 @@ def test_a_deferred_download_does_not_hold_the_whole_queue(wired):
 
     def defer_everything() -> None:
         # What a storage or hoster deferral looks like: queued, not runnable yet.
-        later = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(timespec="seconds")
+        later = (datetime.now(UTC) + timedelta(hours=2)).isoformat(timespec="seconds")
         with wired.db.conn() as conn:
             conn.execute("UPDATE jobs SET run_after = ? WHERE kind = 'download'", (later,))
 

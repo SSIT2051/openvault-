@@ -42,6 +42,28 @@ SYSTEM = (
     "Answer with JSON only: action, reason (one short sentence, no URLs), confidence."
 )
 
+REPORT_SYSTEM = (
+    "You write a short status report for an automated video archiver. You get a "
+    "JSON snapshot: queues, hoster health, storage, worker nodes, the most common "
+    "errors of the last hour and the repair actions the operator can trigger. "
+    "The queue totals are cumulative, so judge what is broken now by "
+    "failed_last_hour, not by the all-time failed counts. "
+    "Write at most 120 words of plain English, in three labelled parts: "
+    "A) what is working, B) what is broken and why, C) what to do next. Name at "
+    "most two repair actions from the snapshot, using their exact ids. Never "
+    "invent numbers. Answer with JSON only: summary (the report text) and "
+    "actions (a list of at most three ids)."
+)
+
+_REPORT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {"type": "string"},
+        "actions": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["summary", "actions"],
+}
+
 _VERDICT_SCHEMA = {
     "type": "object",
     "properties": {
@@ -228,6 +250,53 @@ class Advisor:
             "source": "ai",
             "signature": sig,
         }
+
+    def summary(self, snapshot: dict, *, actions: list[str]) -> dict | None:
+        """One plain-language report over a snapshot of the pipeline.
+
+        Optional like every other call: no key, no budget or a broken answer
+        returns None and the caller shows the numbers alone.
+        """
+        if not self.configured() or not self._within_budget():
+            return None
+        prompt = json.dumps(
+            {"snapshot": snapshot, "repair_actions": actions},
+            ensure_ascii=False,
+            default=str,
+        )
+        body = {
+            "systemInstruction": {"parts": [{"text": REPORT_SYSTEM}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt[:12000]}]}],
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": 400,
+                "responseMimeType": "application/json",
+                "responseSchema": _REPORT_SCHEMA,
+            },
+        }
+        try:
+            reply = requests.post(
+                f"{self.base_url()}/models/{self.model()}:generateContent",
+                headers={
+                    "x-goog-api-key": self.settings.str("gemini_api_key"),
+                    "content-type": "application/json",
+                },
+                data=json.dumps(body),
+                timeout=max(5, self.settings.int("ai_timeout_seconds")),
+            )
+            if reply.status_code >= 400:
+                self.db.event("ai", f"report answered {reply.status_code}", level="warn")
+                return None
+            text = reply.json()["candidates"][0]["content"]["parts"][0]["text"]
+            data = json.loads(text)
+        except Exception as exc:
+            self.db.event("ai", f"report call failed: {errors.scrub(exc)}", level="warn")
+            return None
+        summary = errors.scrub(data.get("summary") or "", limit=1200)
+        if not summary:
+            return None
+        picked = [str(item) for item in (data.get("actions") or [])][:3]
+        return {"summary": summary, "actions": [a for a in picked if a in actions], "source": "ai"}
 
     # ------------------------------------------------------------- report
 

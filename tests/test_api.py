@@ -72,13 +72,6 @@ def _published(state, mock, count=2):
         )
         state.db.set_host(
             media_id,
-            "anonmp4",
-            remote_id=f"a{index}",
-            url=f"https://anonmp4.example/v/a{index}",
-            embed=f"https://anonmp4.example/embed/a{index}",
-        )
-        state.db.set_host(
-            media_id,
             "upvid",
             remote_id=f"uv{index}",
             url=f"https://upvid.example/media/uv{index}.mp4",
@@ -154,11 +147,31 @@ def test_status_reports_state(admin, state):
     body = admin.get("/api/status").json()
     assert body["user"] == "admin"
     assert body["pipeline"]["running"] is False
-    # AnonMP4 takes uploads without a key, so there is always a hoster to use.
-    assert body["pipeline"]["upload_blocked"] == ""
+    # Nothing is configured on a fresh state, so uploads wait for a key.
+    assert body["pipeline"]["upload_blocked"] == "no hoster configured"
     assert "storage" in body["pipeline"]
     assert body["media"]["total"] == 0
     assert body["cloud"]["turso"]["ok"] is False
+
+
+def test_repair_presets_are_listed_and_runnable(admin):
+    body = admin.get("/api/pipeline/presets").json()
+    assert [preset["id"] for preset in body["presets"]][:2] == ["resume", "retry_failed"]
+    assert body["report"] == {}
+
+    ran = admin.post("/api/pipeline/presets/resume")
+    assert ran.status_code == 200
+    assert ran.json()["ok"] is True
+
+    assert admin.post("/api/pipeline/presets/nope").status_code == 400
+
+
+def test_the_report_endpoint_writes_one_on_demand(admin, state):
+    response = admin.post("/api/pipeline/report")
+    assert response.status_code == 200
+    body = admin.get("/api/pipeline/presets").json()
+    assert body["report"]["summary"], "the report is readable right after it is written"
+    assert body["report"]["source"] == "numbers"
 
 
 def test_settings_roundtrip_masks_secrets(admin, state):
@@ -255,9 +268,9 @@ def test_hosts_endpoints(admin, state, mock):
     state.settings.set_many(hoster_settings(mock))
     body = admin.get("/api/hosts").json()
     # Priority order: the cleanest player first, Doodstream only as a fallback.
-    assert body["mirrors"] == ["byse", "streamtape", "anonmp4", "upvid"]
+    assert body["mirrors"] == ["byse", "streamtape", "upvid"]
     assert body["fallback"] == ["doodstream"]
-    assert {"doodstream", "streamtape", "byse", "anonmp4", "upvid"} <= set(body["configured"])
+    assert {"doodstream", "streamtape", "byse", "upvid"} <= set(body["configured"])
     assert body["hosts"]["doodstream"]["label"]
     assert body["paused"]["doodstream"] in {"", None}
 
@@ -310,16 +323,16 @@ def test_public_catalog_filters_and_item(anon, state, mock):
     assert len(body["items"]) == 1
     item = body["items"][0]
     assert item["id"] == ids[1]
-    for key in ("hd1_embed", "hd2_embed", "hd3_embed", "hd4_embed", "hd5_embed", "thumb"):
+    for key in ("hd1_embed", "hd2_embed", "hd3_embed", "hd4_embed", "thumb"):
         assert key in item
 
     item = anon.get(f"/api/public/catalog/{ids[0]}").json()["item"]
     assert item["title"] == "Video 1"
-    # HD1 is Byse, HD2 Streamtape, HD5 Doodstream; each slot is its own page.
+    # HD1 Byse, HD2 Streamtape, HD3 UpVid, HD4 Doodstream: one page per slot.
     assert item["hd1_open"] == f"/api/public/embed/{ids[0]}/1"
     assert item["hd1_type"] == "iframe"
-    assert item["hd5_open"] == f"/api/public/embed/{ids[0]}/5"
-    assert item["hd4_type"] == "video", "UpVid plays its CDN mp4 in a video element"
+    assert item["hd4_open"] == f"/api/public/embed/{ids[0]}/4"
+    assert item["hd3_type"] == "video", "UpVid plays its CDN mp4 in a video element"
 
     tagged = anon.get("/api/public/catalog", params={"tag": "action"}).json()
     assert tagged["total"] == 2
@@ -348,11 +361,13 @@ def test_public_embed_and_stream(anon, state, mock):
     assert redirect.headers["location"] == "https://streamtape.com/e/s1"
 
     assert anon.get(f"/api/public/embed/{media_id}/3", follow_redirects=False).headers["location"] == (
-        "https://anonmp4.example/embed/a1"
-    )
-    assert anon.get(f"/api/public/embed/{media_id}/4", follow_redirects=False).headers["location"] == (
         "https://upvid.example/media/uv1.mp4"
     )
+    assert anon.get(f"/api/public/embed/{media_id}/4", follow_redirects=False).headers["location"] == (
+        "https://doodstream.com/e/d1"
+    )
+    # Slot 5 was AnonMP4 before the retirement and now follows Doodstream: an
+    # old link must keep playing, and AnonMP4 rows can never play again.
     assert anon.get(f"/api/public/embed/{media_id}/5", follow_redirects=False).headers["location"] == (
         "https://doodstream.com/e/d1"
     )

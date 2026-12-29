@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import json
 import os
-import ssl
 import sqlite3
+import ssl
 import subprocess
 import tarfile
 import urllib.request
@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from onionvault import api, backup, hosts, offsite
-from onionvault.download import DownloadError, DownloadResult, Downloader
+from onionvault.download import Downloader, DownloadError, DownloadResult
 from onionvault.hosts.base import HostError
 
 from .helpers import MP4_BYTES, MockHTTP, hoster_settings
@@ -120,7 +120,7 @@ def test_audit_clears_down_state_when_the_host_returns(state, mock):
 
 
 def test_pause_and_down_both_block_uploads(state):
-    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "", "anonmp4_enabled": "0", "byse_key": ""})
+    state.settings.set_many({"doodstream_key": "k", "streamtape_key": "", "byse_key": ""})
     # AnonMP4 needs no key, so it is switched off here to leave one host alone.
     assert hosts.upload_order(state.settings) == []
     assert hosts.fallback_hosts(state.settings) == ["doodstream"]
@@ -349,7 +349,7 @@ def test_domain_live_flags_a_reused_domain(monkeypatch):
 def test_catalogue_hides_dead_host_links(state, monkeypatch):
     from onionvault import hosts as host_mod
 
-    state.settings.set_many({"byse_key": "k", "streamtape_key": "", "upvid_key": "k", "anonmp4_enabled": "0"})
+    state.settings.set_many({"byse_key": "k", "streamtape_key": "", "upvid_key": "k"})
     state.settings.set_many({"byse_domain": "byse.example", "upvid_domain": "dead.example"})
     monkeypatch.setattr(host_mod, "domain_live", lambda domain, **kw: domain == "byse.example")
 
@@ -391,10 +391,10 @@ def test_public_status_exposes_keepalive(state):
 
 
 def _pipeline(state):
+    from pathlib import Path
+
     from onionvault import pipeline as pipeline_mod
     from onionvault import storage as storage_mod
-
-    from pathlib import Path
 
     storage = storage_mod.Storage(state.db, state.settings, Path(state.db.path).parent / "media")
     return pipeline_mod.Pipeline(state.db, state.settings, storage, storage.media_dir)
@@ -402,7 +402,6 @@ def _pipeline(state):
 
 def test_settle_purges_rows_left_behind_by_a_dead_host(state, tmp_path, monkeypatch):
     """A row whose live mirrors are done must not keep its file forever."""
-    from onionvault import pipeline as pipeline_mod
 
     state.settings.set_many({
         "doodstream_key": "k", "streamtape_key": "k", "upvid_key": "k",
@@ -429,7 +428,6 @@ def test_settle_purges_rows_left_behind_by_a_dead_host(state, tmp_path, monkeypa
 
 
 def test_settle_requeues_media_whose_file_vanished(state, tmp_path):
-    from onionvault import pipeline as pipeline_mod
 
     state.settings.set_many({"doodstream_key": "k", "streamtape_key": "k"})
     site_id = state.db.add_site("https://site.example/", adapter="generic", config={})
@@ -471,7 +469,7 @@ def test_playback_ok_keeps_hosts_whose_domain_is_unset(state, monkeypatch):
 def test_catalogue_keeps_rows_for_hosts_without_credentials(state, monkeypatch):
     from onionvault import hosts as host_mod
 
-    state.settings.set_many({"doodstream_key": "", "upvid_key": "", "anonmp4_enabled": "0"})
+    state.settings.set_many({"doodstream_key": "", "upvid_key": ""})
     monkeypatch.setattr(
         host_mod, "_DOMAINS",
         {"dood.watch": (9e9, True), "upvid.io": (9e9, False)},

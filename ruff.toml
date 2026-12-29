@@ -1,0 +1,15 @@
+line-length = 120
+target-version = "py311"
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP", "C4", "SIM", "RUF"]
+ignore = [
+    "E501",   # long lines are allowed; the formatter decides
+    "B008",   # FastAPI's Depends() in defaults is the framework's idiom
+    "RUF001", # Cyrillic look-alikes appear in site titles on purpose
+    "RUF002",
+    "RUF003",
+]
+
+[lint.per-file-ignores]
+"tests/*" = ["B011", "SIM117"]

@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 from urllib.parse import urlparse
 
 import requests
@@ -44,11 +45,6 @@ HOST_COLUMNS = {
         "remote_id": "byse_id",
         "url": "byse_url",
         "embed": "byse_embed",
-    },
-    "anonmp4": {
-        "remote_id": "anonmp4_id",
-        "url": "anonmp4_url",
-        "embed": "anonmp4_embed",
     },
     "byse_backup": {
         "remote_id": "byse_backup_id",
@@ -483,7 +479,7 @@ def _upsert_statements(table: str, rows: list[dict[str, Any]]):
     sql = (
         f"insert into {table} ({','.join(columns)}) values ("
         + ",".join("?" for _ in columns)
-        + f") on conflict(id) do update set "
+        + ") on conflict(id) do update set "
         + ",".join(f"{col} = excluded.{col}" for col in columns if col != "id")
     )
     for row in rows:

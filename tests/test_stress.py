@@ -11,10 +11,8 @@ import threading
 
 import pytest
 
-from onionvault.download import Downloader
-from onionvault.maintenance import Maintenance
-
 from onionvault.config import GB
+from onionvault.maintenance import Maintenance
 
 from .helpers import MP4_BYTES, MockHTTP, install_site
 

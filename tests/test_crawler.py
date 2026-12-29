@@ -137,7 +137,8 @@ def test_a_mobile_listing_url_uses_the_configured_site(state, mock):
 
 def test_listing_urls_are_all_walked(state, mock):
     """A site whose home page lists nothing can still be covered from other entry points."""
-    from onionvault import http as http_mod, sites as sites_mod
+    from onionvault import http as http_mod
+    from onionvault import sites as sites_mod
 
     state.settings.set("crawl_delay_seconds", 0)
     listings = {
@@ -171,7 +172,8 @@ INITIALS_PAGE = """<html><head><title>xHamster</title></head><body>
 
 
 def test_initials_adapter_reads_the_player_json(state):
-    from onionvault import http as http_mod, sites as sites_mod
+    from onionvault import http as http_mod
+    from onionvault import sites as sites_mod
 
     site = {"id": 1, "url": "https://xhamster.com/", "adapter": "initials", "config": "{}"}
     ctx = sites_mod.SiteContext(settings=state.settings, http=http_mod.session(state.settings), site=site)

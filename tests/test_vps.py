@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import socket
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
@@ -74,8 +74,8 @@ def test_page_probe_reads_a_console_and_a_failure(console_server):
 
 
 def test_nodes_report_separates_fresh_from_stale(state):
-    fresh = datetime.now(timezone.utc) - timedelta(seconds=20)
-    stale = datetime.now(timezone.utc) - timedelta(hours=3)
+    fresh = datetime.now(UTC) - timedelta(seconds=20)
+    stale = datetime.now(UTC) - timedelta(hours=3)
     for name, seen in (("vps-eee", fresh), ("vps-ssit", stale)):
         state.db.execute(
             "INSERT INTO nodes(name, kind, last_seen, detail) VALUES(?, 'worker', ?, '{}') "

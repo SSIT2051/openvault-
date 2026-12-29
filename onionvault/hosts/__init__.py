@@ -1,17 +1,17 @@
 """Hoster registry: which hosts exist, which are configured, audit and repair.
 
 The public slots are ordered by how little advertising a viewer has to sit
-through: HD1 Byse, HD2 Streamtape, HD3 AnonMP4, HD4 UpVid. Doodstream is HD5 and
-only gets an upload when a row could not reach the four clean mirrors, because
-its player is the loudest of the five. Old rows keep whatever their columns say.
+through: HD1 Byse, HD2 Streamtape, HD3 UpVid, HD4 Doodstream. AnonMP4 was retired
+on 2026-12-29 after its API answered nothing but connect timeouts; its columns
+stay readable so links handed out earlier still resolve.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import inspect
 import time
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,6 @@ import requests
 
 from ..config import Settings
 from ..db import Db
-from .anonmp4 import AnonMp4Client
 from .base import HostClient, HostError, UploadResult
 from .byse import ByseBackupClient, ByseClient
 from .doodstream import DoodstreamClient
@@ -30,7 +29,6 @@ from .upvid import UpVidClient
 HOST_CLASSES: dict[str, type[HostClient]] = {
     "byse": ByseClient,
     "streamtape": StreamtapeClient,
-    "anonmp4": AnonMp4Client,
     "upvid": UpVidClient,
     "doodstream": DoodstreamClient,
     "hoster3": ThirdHostClient,
@@ -42,17 +40,15 @@ HOST_CLASSES: dict[str, type[HostClient]] = {
 PUBLIC_SLOTS = {
     "hd1": "byse",
     "hd2": "streamtape",
-    "hd3": "anonmp4",
-    "hd4": "upvid",
-    "hd5": "doodstream",
+    "hd3": "upvid",
+    "hd4": "doodstream",
 }
-MIRROR_HOSTS = tuple(PUBLIC_SLOTS[key] for key in ("hd1", "hd2", "hd3", "hd4"))
-FALLBACK_HOSTS = tuple(PUBLIC_SLOTS[key] for key in ("hd5",))
+MIRROR_HOSTS = tuple(PUBLIC_SLOTS[key] for key in ("hd1", "hd2", "hd3"))
+FALLBACK_HOSTS = tuple(PUBLIC_SLOTS[key] for key in ("hd4",))
 
 HOST_LABELS = {
     "byse": "Byse",
     "streamtape": "Streamtape",
-    "anonmp4": "AnonMP4",
     "upvid": "UpVid",
     "doodstream": "Doodstream",
     "hoster3": "Third host",
@@ -118,12 +114,16 @@ def active_hosts(settings: Settings, host_clients: dict[str, HostClient] | None 
 
 
 def mirror_hosts(settings: Settings) -> list[str]:
-    """The hosts the four public mirror slots point at, in slot order."""
-    return [PUBLIC_SLOTS[name] for name in ("hd1", "hd2", "hd3", "hd4") if name in PUBLIC_SLOTS]
+    """The clean mirrors in slot order: HD1 Byse, HD2 Streamtape, HD3 UpVid.
+
+    Doodstream owns HD4 but stays a fallback, so it is not in this list: it only
+    receives a copy when a row could not reach the three quiet mirrors.
+    """
+    return list(MIRROR_HOSTS)
 
 
 def upload_order(settings: Settings, host_clients: dict[str, HostClient] | None = None) -> list[str]:
-    """The clean mirrors, least advertising first: Byse, Streamtape, AnonMP4, UpVid."""
+    """The clean mirrors, least advertising first: Byse, Streamtape, UpVid."""
     configured = active_hosts(settings, host_clients)
     return [host for host in mirror_hosts(settings) if host in configured]
 
@@ -181,7 +181,7 @@ def domain_live(domain: str, *, ttl: int = 900, timeout: int = 6) -> bool | None
                 live = True
     except ssl.SSLCertVerificationError:
         live = False
-    except (socket.gaierror, socket.timeout, TimeoutError):
+    except (socket.gaierror, TimeoutError):
         live = None
     except OSError:
         live = None
@@ -222,7 +222,7 @@ def mirror_sources(
     db: Db,
     settings: Settings,
     media: dict[str, Any],
-    host_clients: dict[str, "HostClient"] | None = None,
+    host_clients: dict[str, HostClient] | None = None,
 ) -> list[str]:
     """Direct URLs this row already has on other hosters.
 
@@ -231,7 +231,7 @@ def mirror_sources(
     """
     host_clients = host_clients or clients(settings)
     rows = db.hosts_for(int(media["id"]))
-    order = ["byse", "streamtape", "anonmp4", "upvid", "doodstream", "byse_backup", "hoster3"]
+    order = ["byse", "streamtape", "upvid", "doodstream", "byse_backup", "hoster3"]
     urls: list[str] = []
     for key in sorted(rows, key=lambda h: order.index(h) if h in order else 99):
         client = host_clients.get(key)
@@ -253,7 +253,7 @@ def pull_sources(
     db: Db,
     settings: Settings,
     media: dict[str, Any],
-    host_clients: dict[str, "HostClient"] | None = None,
+    host_clients: dict[str, HostClient] | None = None,
 ) -> list[str]:
     """Mirror links a hoster may fetch on its own.
 
@@ -281,13 +281,13 @@ def is_paused(settings: Settings, host: str) -> bool:
     except ValueError:
         return False
     if until.tzinfo is None:
-        until = until.replace(tzinfo=timezone.utc)
-    return until > datetime.now(timezone.utc)
+        until = until.replace(tzinfo=UTC)
+    return until > datetime.now(UTC)
 
 
 def pause_host(settings: Settings, host: str, minutes: int | None = None) -> str:
     minutes = minutes if minutes is not None else settings.int("host_rate_limit_pause_minutes")
-    until = datetime.now(timezone.utc) + timedelta(minutes=max(1, minutes))
+    until = datetime.now(UTC) + timedelta(minutes=max(1, minutes))
     stamp = until.isoformat(timespec="seconds")
     settings.set(f"{host}_pause_until", stamp)
     return stamp
@@ -320,8 +320,8 @@ def is_down(settings: Settings, host: str) -> bool:
     except ValueError:
         return False
     if until.tzinfo is None:
-        until = until.replace(tzinfo=timezone.utc)
-    return until > datetime.now(timezone.utc)
+        until = until.replace(tzinfo=UTC)
+    return until > datetime.now(UTC)
 
 
 def mark_down(settings: Settings, host: str, detail: str = "") -> str:
@@ -329,7 +329,7 @@ def mark_down(settings: Settings, host: str, detail: str = "") -> str:
     hits = settings.int(f"{host}_down_hits") + 1
     ceiling = max(15, settings.int("host_down_minutes"))
     minutes = min(ceiling, 5 * 2 ** (hits - 1))
-    until = datetime.now(timezone.utc) + timedelta(minutes=minutes)
+    until = datetime.now(UTC) + timedelta(minutes=minutes)
     stamp = until.isoformat(timespec="seconds")
     settings.set_many({
         f"{host}_down_until": stamp,

@@ -12,8 +12,9 @@ from __future__ import annotations
 import mimetypes
 import os
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import requests
 
@@ -81,10 +82,7 @@ class UpVidClient(HostClient):
                     raise HostError(self.host, f"bad part {part}")
                 handle.seek((number - 1) * part_size)
                 chunk = handle.read(part_size)
-                try:
-                    resp = self.http.put(part["url"], data=chunk, timeout=floor)
-                except requests.RequestException as exc:
-                    raise HostError(self.host, f"part {number}: {str(exc)[:160]}") from exc
+                resp = self._put_part(number, part["url"], chunk, floor)
                 if resp.status_code >= 400:
                     raise HostError(self.host, f"part {number} HTTP {resp.status_code}", status=resp.status_code)
                 etag = resp.headers.get("ETag") or resp.headers.get("etag") or ""
@@ -95,6 +93,23 @@ class UpVidClient(HostClient):
                     progress(sent, total)
                 etags.append({"partNumber": number, "etag": etag})
         return etags
+
+    def _put_part(self, number: int, url: str, chunk: bytes, timeout: int):
+        """Send one part, retrying a dropped connection before giving up.
+
+        A 2.5 GiB upload is a thousand parts, so one reset part used to throw the
+        whole transfer away and send the row back to the download queue. A part
+        that fails three times still raises, and the pipeline defers the job.
+        """
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                return self.http.put(url, data=chunk, timeout=timeout)
+            except requests.RequestException as exc:
+                last = exc
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+        raise HostError(self.host, f"part {number}: {str(last)[:160]}") from last
 
     def _await_live(self, public_id: str) -> None:
         deadline = time.time() + max(60, self.settings.int("upvid_process_minutes") * 60)

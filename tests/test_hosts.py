@@ -67,24 +67,14 @@ def test_upvid_uploads_in_parts_and_returns_its_cdn_file(configured, mock, tmp_p
     assert client.copy_alive("nope") is False
 
 
-def test_anonmp4_takes_a_file_without_a_key(configured, mock, tmp_path):
-    client = hosts.clients(configured.settings)["anonmp4"]
-    result = client.upload(_video(tmp_path))
-    assert result.remote_id == "amp1"
-    assert result.url == "https://anonmp4.example/v/amp1"
-    assert result.embed == "https://anonmp4.example/embed/amp1"
-    assert client.copy_alive("amp1") is True
-    assert client.copy_alive("gone") is False
-
-
 def test_unconfigured_hosts_refuse_to_upload(state, tmp_path):
     client = hosts.clients(state.settings)["doodstream"]
     assert client.configured() is False
     assert client.probe() == {"configured": False, "ok": False, "detail": "no api key"}
     with pytest.raises(HostError):
         client.upload(_video(tmp_path))
-    # AnonMP4 hands out uploads to anyone, so it is the one hoster always ready.
-    assert hosts.configured_hosts(state.settings) == ["anonmp4"]
+    # Every live hoster needs a key, so a fresh state has nowhere to upload.
+    assert hosts.configured_hosts(state.settings) == []
 
 
 def test_rate_limit_pauses_the_host(configured, mock, tmp_path):
@@ -115,12 +105,12 @@ def test_a_refused_connection_closes_the_host(configured):
 
 
 def test_upload_order_starts_with_the_quietest_player(configured):
-    assert hosts.upload_order(configured.settings) == ["byse", "streamtape", "anonmp4", "upvid"]
+    assert hosts.upload_order(configured.settings) == ["byse", "streamtape", "upvid"]
     # Doodstream is a fallback: it is never part of the ordinary order.
     assert hosts.fallback_hosts(configured.settings) == ["doodstream"]
     # The ordinary run never lists Doodstream, but a rescue job that names it
     # still gets served.
-    assert hosts.upload_targets(configured.settings) == ["byse", "streamtape", "anonmp4", "upvid"]
+    assert hosts.upload_targets(configured.settings) == ["byse", "streamtape", "upvid"]
     assert hosts.upload_targets(configured.settings, only=["doodstream"]) == ["doodstream"]
 
 
@@ -142,17 +132,17 @@ def test_queue_repairs_queues_missing_mirrors(configured, tmp_path):
     configured.db.set_status(media_id, "uploaded")
 
     queued = hosts.queue_repairs(configured.db, configured.settings)
-    assert set(queued) == {"byse", "streamtape", "anonmp4", "upvid"}
+    assert set(queued) == {"byse", "streamtape", "upvid"}
     # streamtape already mirrors this row, the other mirrors need a re-download
     assert queued["streamtape"] == 0
     assert queued["byse"] == 1
-    assert queued["anonmp4"] == 1
+    assert queued["upvid"] == 1
     kinds = configured.db.job_counts()
     # Doodstream is not in the repair loop at all: its download page is a captcha.
     assert "doodstream" not in queued
-    # Byse can pull the link Streamtape handed out, so only AnonMP4 and UpVid
-    # need the bytes back on this disk.
-    assert kinds["download"]["queued"] == 2
+    # Byse can pull the link Streamtape handed out, so only UpVid needs the
+    # bytes back on this disk.
+    assert kinds["download"]["queued"] == 1
     assert kinds["upload"]["queued"] == 1
 
     # a local file turns repairs into upload jobs
@@ -162,7 +152,7 @@ def test_queue_repairs_queues_missing_mirrors(configured, tmp_path):
     configured.db.execute("DELETE FROM jobs")
     queued = hosts.queue_repairs(configured.db, configured.settings)
     assert queued["byse"] == 1
-    assert configured.db.job_counts()["upload"]["queued"] == 3
+    assert configured.db.job_counts()["upload"]["queued"] == 2
 
 
 def test_a_dood_only_row_is_not_queued_for_a_repair(configured):
@@ -175,7 +165,7 @@ def test_a_dood_only_row_is_not_queued_for_a_repair(configured):
     assert queued["streamtape"] == 0 and queued["byse"] == 0
     assert configured.db.job_counts()["download"]["queued"] == 0
 
-    assert hosts.note_unfetchable(configured.db, configured.settings) == 4
+    assert hosts.note_unfetchable(configured.db, configured.settings) == 3
     row = configured.db.hosts_for(media_id)["byse"]
     assert row["status"] == "skipped"
     assert "Doodstream" in row["error"]
@@ -188,18 +178,18 @@ def test_a_write_off_is_taken_back_when_a_mirror_appears(configured):
     media_id = configured.db.add_media("https://site/v/3")
     configured.db.set_host(media_id, "doodstream", remote_id="d3", url="https://dood.example/e/d3")
     configured.db.set_status(media_id, "uploaded")
-    assert hosts.note_unfetchable(configured.db, configured.settings) == 4
-    assert configured.db.hosts_for(media_id)["anonmp4"]["status"] == "skipped"
+    assert hosts.note_unfetchable(configured.db, configured.settings) == 3
+    assert configured.db.hosts_for(media_id)["upvid"]["status"] == "skipped"
     assert hosts.release_unfetchable(configured.db) == 0
 
     # Streamtape now holds a copy, so the bytes can be fetched after all.
     configured.db.set_host(media_id, "streamtape", remote_id="st3", url="https://s.example/3")
     assert hosts.release_unfetchable(configured.db) == 1
-    assert "anonmp4" not in configured.db.hosts_for(media_id)
+    assert "upvid" not in configured.db.hosts_for(media_id)
 
     # The audit offers the freed hosters, and the write-off is not repeated.
     queued = hosts.queue_repairs(configured.db, configured.settings)
-    assert queued["anonmp4"] == 1
+    assert queued["upvid"] == 1
     assert hosts.note_unfetchable(configured.db, configured.settings) == 0
 
 
@@ -212,7 +202,7 @@ def test_each_repair_pass_is_capped_per_host(configured):
         configured.db.set_status(media_id, "uploaded")
     queued = hosts.queue_repairs(configured.db, configured.settings)
     assert queued["byse"] == 1
-    assert queued["anonmp4"] == 1
+    assert queued["upvid"] == 1
 
 
 def test_paused_host_is_skipped_by_repairs(configured):

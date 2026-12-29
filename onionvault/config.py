@@ -133,10 +133,6 @@ DEFAULTS: dict[str, Any] = {
     "upvid_domain": "upvid.io",
     "upvid_poll_seconds": "5",
     "upvid_process_minutes": "20",
-    # AnonMP4: no key to keep, 20 GB a file
-    "anonmp4_enabled": True,
-    "anonmp4_api": "https://anonmp4api.xyz",
-    "anonmp4_domain": "anonmp4.to",
     # third upload slot: any XFileSharing clone, set in the dashboard
     "hoster3_name": "",
     "hoster3_key": "",

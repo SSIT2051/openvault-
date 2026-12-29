@@ -7,9 +7,10 @@ import json
 import sqlite3
 import threading
 import uuid
-from datetime import datetime, timedelta, timezone
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 
 from . import errors
 
@@ -147,7 +148,7 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 
 
 def utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _shift(stamp: str, seconds: int) -> str:
@@ -509,7 +510,7 @@ class Db:
 
     def media_counts(self) -> dict[str, int]:
         rows = self.query("SELECT status, COUNT(*) AS n FROM media GROUP BY status")
-        counts = {status: 0 for status in MEDIA_STATUSES}
+        counts = dict.fromkeys(MEDIA_STATUSES, 0)
         for row in rows:
             counts[row["status"]] = int(row["n"])
         return counts
@@ -911,7 +912,7 @@ class Db:
         status = "queued" if (retry and int(job["attempts"]) < max_attempts) else "failed"
         wait = min(3600, backoff_seconds * max(1, int(job["attempts"]))) if status == "queued" else 0
         run_after = (
-            (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat(timespec="seconds")
+            (datetime.now(UTC) + timedelta(seconds=wait)).isoformat(timespec="seconds")
             if wait
             else ""
         )
@@ -936,13 +937,34 @@ class Db:
         until = ""
         if backoff_seconds > 0:
             wait = max(30, min(3600, backoff_seconds))
-            until = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat(timespec="seconds")
+            until = (datetime.now(UTC) + timedelta(seconds=wait)).isoformat(timespec="seconds")
         self.execute(
             "UPDATE jobs SET status = 'queued', node = '', lease_id = '', heartbeat_at = '', "
             "attempts = MAX(0, attempts - 1), run_after = ?, error = ?, updated_at = ?, "
             "payload = json_set(COALESCE(NULLIF(payload, ''), '{}'), '$.local_only', 1) WHERE id = ?",
             (until, (reason or "")[:500], utcnow(), job_id),
         )
+
+    def requeue_failed(self, *, limit: int = 40, kinds: tuple[str, ...] = ("download", "upload")) -> int:
+        """Put failed jobs back in the queue, newest first, a bounded number.
+
+        A failure the operator has looked at should not need a click per row,
+        and a retry storm is worse than the failure: the cap keeps one press to
+        a single screenful.
+        """
+        marks = ", ".join("?" for _ in kinds)
+        rows = self.query(
+            f"SELECT id FROM jobs WHERE kind IN ({marks}) AND status = 'failed' "
+            "ORDER BY id DESC LIMIT ?",
+            (*kinds, max(1, int(limit))),
+        )
+        for row in rows:
+            self.execute(
+                "UPDATE jobs SET status = 'queued', error = '', node = '', lease_id = '', "
+                "heartbeat_at = '', run_after = '', attempts = 0, updated_at = ? WHERE id = ?",
+                (utcnow(), int(row["id"])),
+            )
+        return len(rows)
 
     def job_defer(self, job_id: int, reason: str, backoff_seconds: int = 300) -> None:
         """Put the job back to wait, without spending one of its attempts.
@@ -957,7 +979,7 @@ class Db:
         until = ""
         if backoff_seconds > 0:
             wait = max(30, min(3600, backoff_seconds))
-            until = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat(timespec="seconds")
+            until = (datetime.now(UTC) + timedelta(seconds=wait)).isoformat(timespec="seconds")
         self.execute(
             "UPDATE jobs SET status = 'queued', node = '', lease_id = '', heartbeat_at = '', "
             "attempts = MAX(0, attempts - 1), run_after = ?, error = ?, updated_at = ? WHERE id = ?",
@@ -982,7 +1004,7 @@ class Db:
 
     def reset_stale_jobs(self, lease_seconds: int) -> int:
         """Requeue running jobs whose heartbeat is older than the lease."""
-        cutoff = datetime.now(timezone.utc).timestamp() - max(30, lease_seconds)
+        cutoff = datetime.now(UTC).timestamp() - max(30, lease_seconds)
         stale: list[dict[str, Any]] = []
         for job in self.running_jobs():
             hb = job["heartbeat_at"] or job["updated_at"]
@@ -1007,7 +1029,7 @@ class Db:
         """
         if max_minutes <= 0:
             return 0
-        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=max_minutes)).isoformat(
+        cutoff = (datetime.now(UTC) - timedelta(minutes=max_minutes)).isoformat(
             timespec="seconds"
         )
         expired = 0
@@ -1144,7 +1166,7 @@ class Db:
             return False
         sig = errors.signature(text)
         since = (
-            datetime.now(timezone.utc) - timedelta(minutes=minutes)
+            datetime.now(UTC) - timedelta(minutes=minutes)
         ).isoformat(timespec="seconds")
         for row in self.query(
             "SELECT id, message, meta FROM events WHERE kind = ? AND level = ? AND ts > ? "
@@ -1300,14 +1322,13 @@ class Db:
         both = sum(1 for row in rows if int(row["hosts"]) >= 2)
         all_hosts = sum(1 for row in rows if int(row["hosts"]) >= 3)
         # One number per public slot, in slot order: HD1 Byse, HD2 Streamtape,
-        # HD3 AnonMP4, HD4 UpVid, HD5 Doodstream. Retired hosts are not counted.
+        # HD3 UpVid, HD4 Doodstream. Retired hosts are not counted.
         out = {
             "total": playable,
             "hd1": per_host.get("byse", 0),
             "hd2": per_host.get("streamtape", 0),
-            "hd3": per_host.get("anonmp4", 0),
-            "hd4": per_host.get("upvid", 0),
-            "hd5": per_host.get("doodstream", 0),
+            "hd3": per_host.get("upvid", 0),
+            "hd4": per_host.get("doodstream", 0),
             "backup": per_host.get("byse_backup", 0),
             "both": both,
             "all_hosts": all_hosts,

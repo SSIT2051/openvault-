@@ -1,0 +1,178 @@
+"""The repair buttons and the hourly report.
+
+Both are operator-facing: a button that deletes a row, or a report that blocks
+the maintenance loop, would be worse than no button and no report at all.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from onionvault import hosts
+from onionvault.pipeline import Pipeline
+
+from .helpers import MP4_BYTES, MockHTTP, hoster_settings, install_site
+
+
+@pytest.fixture()
+def mock():
+    server = MockHTTP()
+    server.site_root = install_site(server)  # type: ignore[attr-defined]
+    yield server
+    server.close()
+
+
+@pytest.fixture()
+def wired(state, mock):
+    state.settings.set_many(hoster_settings(mock))
+    state.settings.set("crawl_delay_seconds", 0)
+    state.settings.set("delete_after_upload", False)
+    return state
+
+
+def _pipeline(state) -> Pipeline:
+    return state.pipeline
+
+
+def test_every_preset_is_listed_with_its_last_run(state):
+    presets = state.maintenance.presets()
+    ids = [preset["id"] for preset in presets]
+    assert ids == ["resume", "retry_failed", "refill", "backfill", "settle", "recheck"]
+    assert all(preset["last_run"] == "" for preset in presets)
+
+    assert state.maintenance.run_preset("resume")["ok"] is True
+    again = {preset["id"]: preset["last_run"] for preset in state.maintenance.presets()}
+    assert again["resume"], "the button remembers when it last ran"
+
+
+def test_an_unknown_preset_is_refused_without_touching_anything(state):
+    before = state.db.job_counts()
+    result = state.maintenance.run_preset("drop_everything")
+    assert result["ok"] is False
+    assert "unknown preset" in result["error"]
+    assert state.db.job_counts() == before
+
+
+def test_resume_clears_pauses_on_hosters_and_pipeline(state):
+    hosts.pause_host(state.settings, "streamtape", minutes=30)
+    state.settings.set("pipeline_paused", "1")
+
+    result = state.maintenance.run_preset("resume")
+    assert result["unpaused_hosts"] == 1
+    assert result["pipeline_resumed"] is True
+    assert hosts.is_paused(state.settings, "streamtape") is False
+    assert state.settings.bool("pipeline_paused") is False
+
+
+def test_retry_failed_is_capped_and_keeps_done_jobs_alone(wired):
+    for index in range(5):
+        media_id = wired.db.add_media(f"https://site/v/{index}")
+        job_id = wired.db.enqueue("upload", media_id, {"host": "upvid"})
+        assert job_id is not None
+        wired.db.job_fail(job_id, "boom", retry=False)
+    done_id = wired.db.enqueue("download", 999, {})
+    wired.db.job_done(done_id)
+
+    result = wired.maintenance.run_preset("retry_failed")
+    assert result["requeued"] == 5
+    assert wired.db.job_counts()["upload"]["queued"] == 5
+    assert wired.db.job_counts()["download"]["done"] == 1
+
+    # A second press has nothing left to requeue.
+    assert wired.maintenance.run_preset("retry_failed")["requeued"] == 0
+
+
+def test_a_doodstream_rescue_job_is_not_cancelled_as_a_dead_hoster(wired):
+    media_id = wired.db.add_media("https://site/v/9")
+    job_id = wired.db.enqueue("upload", media_id, {"host": "doodstream"})
+    assert job_id is not None
+
+    assert wired.maintenance.cancel_jobs_for_dead_hosts() == 0
+    assert wired.db.job(job_id)["status"] == "queued"
+
+
+def test_a_retired_hosters_job_is_cancelled(wired):
+    media_id = wired.db.add_media("https://site/v/10")
+    job_id = wired.db.enqueue("upload", media_id, {"host": "anonmp4"})
+    assert job_id is not None
+
+    assert wired.maintenance.cancel_jobs_for_dead_hosts() == 1
+    assert wired.db.job(job_id)["status"] == "failed"
+
+
+def test_refill_queues_uploads_for_a_downloaded_row(wired, mock):
+    wired.db.add_site(mock.site_root, adapter="generic", depth=-1, max_pages=10)  # type: ignore[attr-defined]
+    wired.pipeline.crawl_once()
+    wired.maintenance.refill_downloads()
+    job = wired.db.claim_job("download", "sandbox", local_only=True)
+    wired.pipeline.run_download_job(job)
+
+    wired.db.execute("DELETE FROM jobs WHERE kind = 'upload'")
+    result = wired.maintenance.run_preset("refill")
+    assert result["uploads"] == 3
+    assert wired.db.job_counts()["upload"]["queued"] == 3
+
+
+def test_settle_purges_a_row_whose_mirrors_are_complete(wired):
+    wired.settings.set("delete_after_upload", True)
+    media_id = wired.db.add_media("https://site/v/1")
+    path = wired.home / "media" / "clip.mp4"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(MP4_BYTES)
+    wired.db.update_media(media_id, local_path=str(path), filename="clip.mp4", status="downloaded")
+    for host in ("byse", "streamtape", "upvid"):
+        wired.db.set_host(media_id, host, remote_id=f"{host}1", url=f"https://{host}.example/1",
+                          status="uploaded")
+
+    result = wired.maintenance.run_preset("settle")
+    assert result["settled"]["settled"] == 1
+    assert not path.exists(), "the file went once every mirror held it"
+    assert wired.db.media(media_id)["status"] == "uploaded"
+
+
+def test_the_hourly_report_is_written_once_and_reads_numbers(state):
+    first = state.maintenance.hourly_report()
+    assert first["ok"] is True and first["source"] == "numbers"
+    # The second call inside the hour is skipped: the loop runs every minute.
+    assert state.maintenance.hourly_report() == {"skipped": "recent"}
+
+    report = json.loads(state.settings.str("ai_report"))
+    assert "A)" in report["summary"] and "B)" in report["summary"] and "C)" in report["summary"]
+    assert report["actions"], "a report without a suggested action is not actionable"
+    assert set(report["actions"]) <= {preset["id"] for preset in state.maintenance.presets()}
+    assert report["snapshot"]["hosters"], "the report is grounded in the hoster states"
+
+
+def test_the_report_counts_failures_of_the_last_hour_not_a_month(state, wired):
+    media_id = wired.db.add_media("https://site/v/old")
+    old_job = wired.db.enqueue("download", media_id, {})
+    wired.db.job_fail(old_job, "ancient failure", retry=False)
+    wired.db.execute("UPDATE jobs SET updated_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (old_job,))
+    fresh_job = wired.db.enqueue("download", media_id + 1, {})
+    wired.db.job_fail(fresh_job, "current failure", retry=False)
+
+    snapshot = wired.maintenance.snapshot()
+    assert snapshot["failed_last_hour"] == {"download": 1}
+    wired.maintenance.hourly_report(force=True)
+    summary = json.loads(wired.settings.str("ai_report"))["summary"]
+    assert "1 failed in the last hour" in summary
+
+
+def test_the_report_names_a_paused_hoster_and_suggests_resume(state):
+    hosts.pause_host(state.settings, "upvid", minutes=60)
+    state.maintenance.hourly_report(force=True)
+    report = json.loads(state.settings.str("ai_report"))
+    assert "upvid" in report["summary"]
+    assert report["actions"][0] == "resume"
+
+
+def test_a_broken_report_call_never_breaks_the_loop(state, monkeypatch):
+    def explode(*args, **kwargs):
+        raise RuntimeError("model is down")
+
+    monkeypatch.setattr(state.pipeline.advisor, "summary", explode)
+    result = state.maintenance.hourly_report(force=True)
+    assert result["ok"] is True and result["source"] == "numbers"
+    assert json.loads(state.settings.str("ai_report"))["summary"]

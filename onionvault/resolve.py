@@ -17,7 +17,8 @@ from __future__ import annotations
 import base64
 import json
 import re
-from typing import Any, Iterable
+from collections.abc import Iterable
+from typing import Any
 from urllib.parse import urljoin
 
 MEDIA_RE = re.compile(

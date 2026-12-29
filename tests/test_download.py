@@ -4,8 +4,8 @@ import pytest
 
 from onionvault.download import (
     DownloadCancelled,
-    DownloadError,
     Downloader,
+    DownloadError,
     StallWatch,
     rank_candidates,
 )
@@ -113,8 +113,9 @@ def test_cookies_are_handed_to_ytdlp_from_settings(state, mock):
 
 def test_ytdlp_metadata_outranks_the_scraped_duration(state, mock):
     """A tube page carries related videos' durations, so the player's word wins."""
-    from onionvault.download import DownloadResult
     from pathlib import Path
+
+    from onionvault.download import DownloadResult
 
     downloader = Downloader(state.db, state.settings, state.home / "media")
     result = DownloadResult(
@@ -328,7 +329,7 @@ def test_a_transport_stream_is_remuxed_into_an_mp4_box(state, tmp_path):
     cannot play Matroska, so the file is copied into MP4 before it leaves."""
     import subprocess
 
-    from onionvault.download import DownloadResult, Downloader
+    from onionvault.download import Downloader, DownloadResult
     from onionvault.tools import which
 
     if not which("ffmpeg"):
@@ -351,7 +352,7 @@ def test_a_transport_stream_is_remuxed_into_an_mp4_box(state, tmp_path):
 
 
 def test_an_mp4_is_left_exactly_as_it_is(state, tmp_path):
-    from onionvault.download import DownloadResult, Downloader
+    from onionvault.download import Downloader, DownloadResult
 
     source = _clip(tmp_path)
     before = source.stat().st_size

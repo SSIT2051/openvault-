@@ -7,11 +7,10 @@ without any network traffic.
 
 from __future__ import annotations
 
-import threading
 import os
+import threading
 import time
-
-import pytest
+from datetime import UTC
 
 from onionvault import hosts
 from onionvault.hosts.base import HostClient, HostError, UploadResult
@@ -216,7 +215,7 @@ def test_reservations_stop_a_second_download_that_cannot_fit(state, monkeypatch)
     # A second download asks whether it fits; the remote node already promised
     # 4.5 GiB of the 10 GiB budget and holds no reservation here.
     admitted, reason = state.storage.can_admit(
-        int(1 * 1024 ** 3) + int(1.5 * 1024 ** 3),
+        (1 * 1024 ** 3) + int(1.5 * 1024 ** 3),
         pending=pipe._inflight_bytes(job["id"] + 1),
     )
     assert admitted is False and "capacity" in reason
@@ -343,7 +342,6 @@ def test_a_flaky_hoster_eventually_takes_the_file(state):
 
 def test_parallel_downloads_keep_the_disk_under_the_budget(state, monkeypatch):
     """Many rows in flight must never push the volume past the storage budget."""
-    from onionvault import storage as storage_mod
 
     budget = 3 * 1024 ** 3
     monkeypatch.setattr(type(state.storage), "used_bytes", lambda self: 0)
@@ -399,9 +397,9 @@ def test_a_hoster_outage_window_grows_but_stays_bounded(state):
         last = host_mod.mark_down(state.settings, "byse", "boom")
 
     def minutes(stamp: str) -> float:
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        return (datetime.fromisoformat(stamp) - datetime.now(timezone.utc)).total_seconds() / 60
+        return (datetime.fromisoformat(stamp) - datetime.now(UTC)).total_seconds() / 60
 
     assert minutes(first) <= 6, "the first hit must not lock the hoster for long"
     assert minutes(second) > 6

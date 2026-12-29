@@ -7,7 +7,6 @@ import base64
 from onionvault import download as download_module
 from onionvault import resolve
 
-
 PACKED = (
     "eval(function(p,a,c,k,e,d){e=function(c){return c};if(!''.replace(/^/,String))"
     "{while(c--){d[c]=k[c]||c}k=[function(e){return d[e]}];e=function(){return'\\\\w+'};c=1};"

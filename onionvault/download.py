@@ -6,26 +6,23 @@ import json
 import os
 import re
 import subprocess
-import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import requests
 
+from . import browser as browser_mod
+from . import clearance, sites, sniffer, tools
 from . import http as http_mod
 from . import page as html_page
-from . import sites
-from . import tools
+from . import resolve as stream_resolve
 from .config import Settings
 from .db import Db, utcnow
-from . import clearance
-from . import browser as browser_mod
-from . import resolve as stream_resolve
-from . import sniffer
 from .http import session
 from .storage import human
 
@@ -40,8 +37,8 @@ def _fresh(stamp: str, seconds: int) -> bool:
     except ValueError:
         return False
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - when).total_seconds() < seconds
+        when = when.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - when).total_seconds() < seconds
 
 
 class DownloadError(RuntimeError):

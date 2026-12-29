@@ -114,7 +114,7 @@ def test_a_repair_never_re_downloads_for_the_fallback_hoster(state, mock):
     state.db.set_host(media_id, "doodstream", remote_id="d1", status="uploaded")
     state.db.set_host(media_id, "byse", remote_id="b1", status="uploaded")
     state.db.set_host(media_id, "streamtape", remote_id="s1", status="uploaded")
-    state.db.set_host(media_id, "anonmp4", remote_id="a1", status="uploaded")
+    state.db.set_host(media_id, "upvid", remote_id="a1", status="uploaded")
     state.db.set_host(media_id, "upvid", remote_id="u1", status="uploaded")
     state.db.set_host(media_id, "doodstream", remote_id="d1", status="dead")
 
@@ -128,7 +128,7 @@ def test_a_repair_never_re_downloads_for_the_fallback_hoster(state, mock):
 def test_a_repair_waits_while_new_content_is_queued(state, mock):
     state.settings.set_many(hoster_settings(mock))
     media_id = state.db.add_media("https://site/v/1")
-    for host in ("byse", "streamtape", "anonmp4", "upvid"):
+    for host in ("byse", "streamtape", "upvid"):
         state.db.set_host(media_id, host, remote_id=f"{host}1", status="dead")
 
     fresh = state.db.add_media("https://site/v/2")

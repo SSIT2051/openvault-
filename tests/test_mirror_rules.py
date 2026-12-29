@@ -33,7 +33,7 @@ def test_oversized_file_skips_the_small_host_but_still_purges(state, mock):
     state.db.update_media(media_id, local_path=str(path), status="downloading")
 
     pipeline = _pipeline(state)
-    for host in ("streamtape", "anonmp4"):
+    for host in ("streamtape", "upvid"):
         state.db.set_host(media_id, host, status="uploaded", url="https://x/1")
 
     ceiling = ByseClient(state.settings).max_upload_bytes()
@@ -46,10 +46,10 @@ def test_oversized_file_skips_the_small_host_but_still_purges(state, mock):
     host = json.loads(job["payload"])["host"]
     assert host == "byse"
 
-    # The upload itself refuses and marks the slot skipped; the other mirrors
-    # already hold the film, so the row is purgeable without UpVid's copy.
+    # The upload itself refuses and marks the slot skipped; the other two
+    # mirrors hold the film, so the floor of two copies is met and the row can
+    # be purged without Byse's copy.
     state.db.set_host(media_id, "byse", status="skipped", error="too big")
-    state.db.set_host(media_id, "upvid", status="failed", error="no room")
     complete, rows = pipeline.media_mirror_state(media_id)
     assert complete is True, rows
 
@@ -65,7 +65,7 @@ def test_a_fallback_copy_counts_towards_the_floor(state, mock):
     state.db.set_host(media_id, "doodstream", status="uploaded", url="https://dood/x")
     state.db.set_host(media_id, "byse", status="failed", error="put refused")
     state.db.set_host(media_id, "upvid", status="failed", error="no room")
-    state.db.set_host(media_id, "anonmp4", status="failed", error="api down")
+    state.db.set_host(media_id, "upvid", status="failed", error="api down")
 
     pipeline = _pipeline(state)
     complete, rows = pipeline.media_mirror_state(media_id)
@@ -80,7 +80,7 @@ def test_a_dead_slot_does_not_hold_the_file_back(state, mock):
     state.db.set_host(media_id, "doodstream", status="uploaded", url="https://dood/y")
     state.db.set_host(media_id, "byse", status="skipped", error="too big")
     state.db.set_host(media_id, "upvid", status="dead")
-    state.db.set_host(media_id, "anonmp4", status="failed", error="api down")
+    state.db.set_host(media_id, "upvid", status="failed", error="api down")
 
     pipeline = _pipeline(state)
     complete, rows = pipeline.media_mirror_state(media_id)
@@ -107,7 +107,7 @@ def test_a_row_that_lost_its_file_still_settles(state, mock):
     state.db.set_host(media_id, "doodstream", status="uploaded", url="https://dood/f")
     state.db.set_host(media_id, "byse", status="failed", error="put refused")
     state.db.set_host(media_id, "upvid", status="failed", error="no room")
-    state.db.set_host(media_id, "anonmp4", status="failed", error="api down")
+    state.db.set_host(media_id, "upvid", status="failed", error="api down")
     state.db.set_status(media_id, "downloaded")
 
     pipeline = _pipeline(state)

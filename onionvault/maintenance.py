@@ -8,23 +8,22 @@ import re
 import signal
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import backup, hosts, sites, thumbs
+from . import backup, errors, hosts, sites, thumbs
 from . import page as html_page
 from .config import Settings
 from .db import Db, utcnow
 from .storage import human
 
-
 _DOWNLOAD_HELPERS = ("yt-dlp", "ffmpeg", "ffprobe")
 
 
 def _minutes_ago(minutes: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(minutes=max(1, minutes))).isoformat(timespec="seconds")
+    return (datetime.now(UTC) - timedelta(minutes=max(1, minutes))).isoformat(timespec="seconds")
 
 
 def _proc_age_seconds(pid: int) -> float:
@@ -101,6 +100,7 @@ class Maintenance:
         self._last_dedupe = 0.0
         self._last_job_prune = 0.0
         self._last_writeoff = 0.0
+        self._last_report = 0.0
         self.last_run: dict[str, Any] = {}
 
     # ------------------------------------------------------------- lifecycle
@@ -155,6 +155,7 @@ class Maintenance:
         out["backup"] = self.backup()
         out["sync"] = self.sync(force=force)
         out["pruned_jobs"] = self.prune_jobs()
+        out["report"] = self.hourly_report()
         self.db.prune_events(5000)
         return out
 
@@ -250,7 +251,12 @@ class Maintenance:
         UpVid stayed in the queue after it went down, so every pass spent a
         slot on a connection that could never succeed.
         """
-        targets = set(hosts.upload_targets(self.settings))
+        # Fallbacks are legitimately absent from upload_targets: a Doodstream
+        # rescue job is a target even though no automatic pass queues one, and
+        # cancelling it deleted every rescue the repair loop created.
+        targets = set(hosts.upload_targets(self.settings)) | set(
+            hosts.fallback_hosts(self.settings)
+        )
         cancelled = 0
         for job in self.db.query(
             "SELECT id, payload FROM jobs WHERE kind = 'upload' AND status IN ('queued', 'running')"
@@ -278,6 +284,226 @@ class Maintenance:
         if result.get("error"):
             self.db.event("backup", result["error"], level="warn")
         return result
+
+    # --------------------------------------------------------------- presets
+
+    PRESETS: tuple[dict[str, str], ...] = (
+        {
+            "id": "resume",
+            "title": "Clear pauses",
+            "detail": "Unpause every hoster and the pipeline. Nothing is deleted.",
+        },
+        {
+            "id": "retry_failed",
+            "title": "Retry failures",
+            "detail": "Put up to 40 failed download and upload jobs back in the queue.",
+        },
+        {
+            "id": "refill",
+            "title": "Refill queues",
+            "detail": "Top up downloads and uploads from the work the audit can see.",
+        },
+        {
+            "id": "backfill",
+            "title": "Backfill mirrors",
+            "detail": "Queue up to 25 smallest rows that miss a mirror.",
+        },
+        {
+            "id": "settle",
+            "title": "Settle and free disk",
+            "detail": "Finish rows whose mirrors are complete, then purge uploaded files.",
+        },
+        {
+            "id": "recheck",
+            "title": "Recheck playback",
+            "detail": "Probe the newest 20 published rows and mark dead copies.",
+        },
+    )
+
+    def presets(self) -> list[dict[str, Any]]:
+        """The repair buttons, with the last time each one ran."""
+        last = self._stored_json("preset_runs")
+        return [
+            {**preset, "last_run": str(last.get(preset["id"]) or "")}
+            for preset in self.PRESETS
+        ]
+
+    def run_preset(self, name: str) -> dict[str, Any]:
+        """One bounded, idempotent repair. Never raises, never deletes rows."""
+        if name not in {preset["id"] for preset in self.PRESETS}:
+            return {"ok": False, "error": f"unknown preset {name}"}
+        try:
+            result = self._preset(name)
+        except Exception as exc:  # a repair must not take the server down
+            self.db.event("maintenance", f"Preset {name} failed: {exc}", level="warn")
+            return {"ok": False, "error": str(exc)[:200]}
+        stamp = utcnow()
+        last = self._stored_json("preset_runs")
+        last[name] = stamp
+        self.settings.set("preset_runs", json.dumps(last))
+        self.db.event("maintenance", f"Repair preset {name} ran", meta={"preset": name, **result})
+        return {"ok": True, "preset": name, "at": stamp, **result}
+
+    def _preset(self, name: str) -> dict[str, Any]:
+        if name == "resume":
+            cleared = 0
+            for host in hosts.HOSTS:
+                key = f"{host}_pause_until"
+                if self.settings.str(key):
+                    self.settings.set(key, "")
+                    cleared += 1
+            paused = self.settings.bool("pipeline_paused")
+            if paused:
+                self.settings.set("pipeline_paused", "0")
+            return {"unpaused_hosts": cleared, "pipeline_resumed": paused}
+        if name == "retry_failed":
+            requeued = self.db.requeue_failed(limit=40)
+            return {"requeued": requeued}
+        if name == "refill":
+            downloads = self.refill_downloads()
+            uploads = self.refill_uploads()
+            return {"downloads": downloads, "uploads": uploads}
+        if name == "backfill":
+            queued = hosts.queue_repairs(self.db, self.settings, limit=25)
+            return {"queued": queued}
+        if name == "settle":
+            settled = self.settle_files()
+            purged = self.purge_uploads()
+            return {"settled": settled, "purged": purged}
+        if name == "recheck":
+            checked = self.audit_mirrors()
+            return {"checked": checked}
+        return {}
+
+    def hourly_report(self, *, force: bool = False) -> dict[str, Any]:
+        """An A-to-Z report of the whole pipeline, at most once an hour.
+
+        It reads numbers the app already has, asks the advisor for a short
+        explanation when a key is set, and stores both. Nothing it does can
+        change the pipeline: the report only recommends presets.
+        """
+        if not force and time.time() - self._last_report < 3600:
+            return {"skipped": "recent"}
+        self._last_report = time.time()
+        snapshot = self.snapshot()
+        advisor = getattr(self.pipeline, "advisor", None)
+        written = None
+        if advisor is not None:
+            try:
+                written = advisor.summary(snapshot, actions=[p["id"] for p in self.PRESETS])
+            except Exception as exc:  # the report is never worth an outage
+                self.db.event("ai", f"report failed: {exc}", level="warn")
+        report = {
+            "at": utcnow(),
+            "summary": (written or {}).get("summary") or self._plain_report(snapshot),
+            "actions": (written or {}).get("actions") or self._suggest(snapshot),
+            "source": (written or {}).get("source") or "numbers",
+            "snapshot": snapshot,
+        }
+        self.settings.set("ai_report", json.dumps(report, ensure_ascii=False))
+        self.db.event("maintenance", "Hourly report ready", meta={"source": report["source"]})
+        return {"ok": True, "source": report["source"]}
+
+    def _stored_json(self, key: str) -> dict[str, Any]:
+        try:
+            value = json.loads(self.settings.str(key) or "{}")
+        except ValueError:
+            return {}
+        return value if isinstance(value, dict) else {}
+
+    def snapshot(self) -> dict[str, Any]:
+        """The numbers the report is written from."""
+        jobs = self.db.job_counts()
+        storage = self.storage.overview()
+        nodes = self.db.nodes()
+        since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 3600))
+        seen: dict[str, int] = {}
+        for row in self.db.query(
+            "SELECT message FROM events WHERE level IN ('warn', 'error') AND ts >= ? "
+            "ORDER BY id DESC LIMIT 200",
+            (since,),
+        ):
+            key = errors.first_line(str(row.get("message") or ""))[:90]
+            if key:
+                seen[key] = seen.get(key, 0) + 1
+        top = sorted(seen.items(), key=lambda item: -item[1])[:6]
+        recent: dict[str, int] = {}
+        for row in self.db.query(
+            "SELECT kind, COUNT(*) AS n FROM jobs WHERE status = 'failed' "
+            "AND updated_at >= datetime('now', '-1 hour') GROUP BY kind"
+        ):
+            recent[str(row["kind"])] = int(row["n"] or 0)
+        return {
+            "queues": {kind: counts for kind, counts in jobs.items()},
+            # The queue totals are cumulative, so a month of old failures hides
+            # what broke this hour: this is the number the report must read.
+            "failed_last_hour": recent,
+            "storage": {
+                "used": storage["used_human"],
+                "budget": storage["budget_human"],
+                "used_pct": storage["used_pct"],
+            },
+            "hosters": {
+                host: {
+                    "configured": bool(hosts.clients(self.settings)[host].configured()),
+                    "paused": hosts.is_paused(self.settings, host),
+                    "down": hosts.is_down(self.settings, host),
+                }
+                for host in hosts.HOSTS
+            },
+            "nodes": [
+                {
+                    "name": node.get("name"),
+                    "kind": node.get("kind"),
+                    "last_seen": node.get("last_seen"),
+                }
+                for node in nodes
+            ][:6],
+            "errors": [{"what": what, "count": count} for what, count in top],
+            "media": self.db.media_counts(),
+        }
+
+    def _plain_report(self, snapshot: dict[str, Any]) -> str:
+        """The report without a model: the same numbers in plain sentences."""
+        queues = snapshot.get("queues") or {}
+        queued = sum(int((queues.get(kind) or {}).get("queued", 0)) for kind in ("download", "upload"))
+        running = sum(int((queues.get(kind) or {}).get("running", 0)) for kind in ("download", "upload"))
+        down = [name for name, state in (snapshot.get("hosters") or {}).items() if state.get("down")]
+        paused = [name for name, state in (snapshot.get("hosters") or {}).items() if state.get("paused")]
+        storage = snapshot.get("storage") or {}
+        broke = snapshot.get("failed_last_hour") or {}
+        broke_now = sum(int(count) for count in broke.values())
+        parts = [
+            f"A) {running} job(s) running and {queued} waiting; {broke_now} failed in the last hour. "
+            f"Storage is {storage.get('used')} of {storage.get('budget')} "
+            f"({storage.get('used_pct')}%)."
+        ]
+        broken = []
+        if down:
+            broken.append(f"down: {', '.join(down)}")
+        if paused:
+            broken.append(f"paused: {', '.join(paused)}")
+        if snapshot.get("errors"):
+            top = snapshot["errors"][0]
+            broken.append(f"most common error: {top['what']} ({top['count']}x)")
+        parts.append("B) " + ("; ".join(broken) if broken else "no hoster is down or paused."))
+        advice = "C) Nothing needs a repair right now." if not broken else "C) Run the suggested repair."
+        parts.append(advice)
+        return " ".join(parts)
+
+    def _suggest(self, snapshot: dict[str, Any]) -> list[str]:
+        """The presets that fit the snapshot, best first."""
+        picks: list[str] = []
+        hosters = snapshot.get("hosters") or {}
+        if any(state.get("down") or state.get("paused") for state in hosters.values()):
+            picks.append("resume")
+        if snapshot.get("errors"):
+            picks.append("retry_failed")
+        storage = snapshot.get("storage") or {}
+        if float(storage.get("used_pct") or 0) >= 80:
+            picks.append("settle")
+        picks.append("refill")
+        return picks[:3]
 
     # ---------------------------------------------------------------- refill
 

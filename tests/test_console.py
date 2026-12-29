@@ -37,7 +37,7 @@ class FakeVnc:
             except OSError:
                 pass
 
-    def __enter__(self) -> "FakeVnc":
+    def __enter__(self) -> FakeVnc:
         self.thread.start()
         return self
 

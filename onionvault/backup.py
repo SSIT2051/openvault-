@@ -13,7 +13,6 @@ repository does not grow by one snapshot per hour.
 
 from __future__ import annotations
 
-import gzip
 import hashlib
 import json
 import os

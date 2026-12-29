@@ -18,7 +18,8 @@ from typing import Any
 
 import requests
 
-from . import clearance, page as html_page, sites
+from . import clearance, sites
+from . import page as html_page
 from .http import session
 
 

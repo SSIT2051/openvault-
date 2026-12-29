@@ -5,8 +5,13 @@
   const MULTILINE = new Set(['ytdlp_cookies']);
   const el = (id) => document.getElementById(id);
 
+  // The panel can be served from the worker or from Pages. A relative call
+  // only works on the worker, so the API origin is explicit and overridable.
+  const API = window.ONIONVAULT_API || 'https://onionvault-api.pns2051gaimer.workers.dev';
+  const apiUrl = (path) => (/^https?:/i.test(path) ? path : API + path);
+
   async function api(path, options = {}) {
-    const response = await fetch(path, {
+    const response = await fetch(apiUrl(path), {
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       ...options,
     });
@@ -363,7 +368,7 @@
   const SETTINGS_UNITS = { _gb: ' GiB', _mb: ' MiB', _seconds: ' s', _minutes: ' min', _hours: ' h', _ms: ' ms' };
   const HIDDEN_SETTING = /(_down_|_pause_until$|down_until$|down_hits$|down_detail$|^keepalive|_last_at$|^sniff_empty_|_at$)/;
   const SETTING_GROUP_RULES = [
-    ['hosters', /^(doodstream|streamtape|byse|upvid|anonmp4|hoster3|buzzheavier)_|^primary_host$|^min_mirror_copies$|^upload_(max|timeout|stale)/],
+    ['hosters', /^(doodstream|streamtape|byse|upvid|hoster3|buzzheavier)_|^primary_host$|^min_mirror_copies$|^upload_(max|timeout|stale)/],
     ['sources', /^(crawl_|sniffer_|clearance_|impersonate$|user_agent$|proxy$|tor_socks$|clearnet_via_tor$|ytdlp_cookies$|chromium_path$|http_timeout$)/],
     ['cloud', /^(supabase_|turso_|sync_|backup_)/],
     ['site', /^(site_name$|public_base_url$|auth_|session_hours$|bot_|vps_)/],
@@ -525,18 +530,103 @@
     });
   }
 
+  // The repair buttons are presets the server owns: the page only names one,
+  // so a button can never do something the API does not already allow.
+  async function runPreset(name, label) {
+    const status = el('preset-status');
+    status.textContent = `${label || name} running…`;
+    try {
+      const result = await api(`/api/pipeline/presets/${encodeURIComponent(name)}`, { method: 'POST', body: '{}' });
+      const { ok, preset, at, ...rest } = result;
+      status.textContent = `${label || preset} done: ${JSON.stringify(rest)}`;
+      refresh();
+    } catch (error) {
+      status.textContent = `${label || name} failed: ${String(error).replace(/^Error:\s*/, '')}`;
+    }
+  }
+
+  function renderPresets(data) {
+    const box = el('preset-buttons');
+    const report = data.report || {};
+    const suggested = new Set(report.actions || []);
+    box.innerHTML = '';
+    for (const preset of data.presets || []) {
+      const button = document.createElement('button');
+      button.textContent = preset.title;
+      button.title = `${preset.detail}${preset.last_run ? ` (last run ${preset.last_run})` : ''}`;
+      if (!suggested.has(preset.id)) button.className = 'ghost';
+      button.addEventListener('click', () => runPreset(preset.id, preset.title));
+      box.appendChild(button);
+    }
+    el('report-text').textContent = report.summary || 'No report yet.';
+    el('report-at').textContent = report.at ? `written ${report.at} (${report.source})` : '';
+    const picks = el('report-presets');
+    picks.innerHTML = '';
+    for (const id of report.actions || []) {
+      const preset = (data.presets || []).find((item) => item.id === id);
+      const button = document.createElement('button');
+      button.textContent = preset ? `Run: ${preset.title}` : `Run: ${id}`;
+      button.addEventListener('click', () => runPreset(id, preset ? preset.title : id));
+      picks.appendChild(button);
+    }
+  }
+
+  async function loadPresets() {
+    try {
+      renderPresets(await api('/api/pipeline/presets'));
+    } catch (error) {
+      console.warn(error);
+    }
+  }
+
+  // An unreachable control plane used to look like a page that simply had no
+  // data: every fetch failed into console.warn and the cards kept old values.
+  function showTrouble(error) {
+    let banner = el('trouble');
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'trouble';
+      banner.className = 'trouble';
+      document.body.prepend(banner);
+    }
+    banner.textContent = `control plane unreachable: ${String(error).replace(/^Error:\s*/, '')}`;
+  }
+
+  function clearTrouble() {
+    const banner = el('trouble');
+    if (banner) banner.remove();
+  }
+
   async function refresh() {
     try {
       renderStatus(await api('/api/status'));
       await loadBackupStatus();
+      await loadPresets();
       await loadEvents();
+      clearTrouble();
     } catch (error) {
-      if (String(error) !== 'Error: unauthenticated') console.warn(error);
+      if (String(error) === 'Error: unauthenticated') return;
+      console.warn(error);
+      showTrouble(error);
     }
+  }
+
+  function bindReport() {
+    const run = el('report-run');
+    if (run) run.addEventListener('click', async () => {
+      el('report-text').textContent = 'Writing…';
+      try {
+        await api('/api/pipeline/report', { method: 'POST', body: '{}' });
+      } catch (error) {
+        el('report-text').textContent = `report failed: ${String(error).replace(/^Error:\s*/, '')}`;
+      }
+      loadPresets();
+    });
   }
 
   document.addEventListener('DOMContentLoaded', () => {
     bind();
+    bindReport();
     refresh();
     setInterval(refresh, 15000);
   });

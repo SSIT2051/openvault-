@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import os
-from pathlib import Path
-
 import pytest
 
 from onionvault.api import AppState, create_app
-from onionvault.auth import Auth
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +15,12 @@ def isolated_env(monkeypatch, tmp_path):
     monkeypatch.delenv("SUPABASE_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("TURSO_TOKEN", raising=False)
     monkeypatch.setenv("TURSO_TOKEN_FILE", str(tmp_path / "missing-token"))
+    # A backup push in a background thread once stopped the suite at a git
+    # password prompt. Tests never talk to a remote and never ask for a login.
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.setenv("GIT_ASKPASS", "/bin/false")
     return tmp_path
 
 
@@ -57,6 +59,7 @@ def state(tmp_path) -> AppState:
             "min_video_kb": 0,
             "min_upload_seconds": 0,
             "min_upload_mb": 0,
+            "backup_push": 0,
         }
     )
     ov_state.auth.set_password("secret123")

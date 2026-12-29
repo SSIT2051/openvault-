@@ -89,9 +89,9 @@ def test_catalogue_advertises_the_third_mirror(state):
     # Byse now leads the page and Doodstream is the last slot.
     assert item["hd1_embed"] == "/api/public/embed/7/1"
     assert item["hd1_type"] == "iframe"
-    assert item["hd5_embed"] == "/api/public/embed/7/5"
+    assert item["hd4_embed"] == "/api/public/embed/7/4"
     # A slot nobody filled stays empty rather than missing.
-    assert item["hd3_open"] == "" and item["hd3_embed"] == ""
+    assert item["hd2_open"] == "" and item["hd2_embed"] == "" and item["hd3_open"] == ""
     assert "hd1_open" in item and item["hd1_open"] == "/api/public/embed/7/1"
 
 

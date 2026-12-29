@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import os
 import time
 from pathlib import Path
@@ -23,7 +22,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 KEY_FILE = "bot_key.pem"
 DIRECTORY_PATH = "/.well-known/http-message-signatures-directory"
@@ -108,7 +107,7 @@ class Signer:
         self.kid = key_id(key)
 
     @classmethod
-    def from_settings(cls, settings) -> "Signer | None":
+    def from_settings(cls, settings) -> Signer | None:
         """A signer for this install, or None when Web Bot Auth is off.
 
         Without a public base URL there is nowhere to publish the key, so a host
@@ -202,7 +201,7 @@ class SignedSession:
     def close(self) -> None:
         self._inner.close()
 
-    def __enter__(self) -> "SignedSession":
+    def __enter__(self) -> SignedSession:
         return self
 
     def __exit__(self, *_exc) -> None:

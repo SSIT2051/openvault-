@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import threading
-from pathlib import Path
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
+
 
 def _make_mp4() -> bytes:
     """A real 42-second clip: the downloader runs ffprobe and rejects previews.
@@ -99,21 +101,21 @@ class MockHTTP:
                 if not head_only:
                     self.wfile.write(data)
 
-            def do_HEAD(self):  # noqa: N802
+            def do_HEAD(self):
                 # Upload verification reads back what it just sent; answer HEAD
                 # from the same route table so hosts look reachable.
                 self._handle("GET", head_only=True)
 
-            def do_PUT(self):  # noqa: N802
+            def do_PUT(self):
                 self._handle("PUT")
 
-            def do_GET(self):  # noqa: N802
+            def do_GET(self):
                 self._handle("GET")
 
-            def do_POST(self):  # noqa: N802
+            def do_POST(self):
                 self._handle("POST")
 
-            def do_DELETE(self):  # noqa: N802
+            def do_DELETE(self):
                 self._handle("DELETE")
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -310,27 +312,6 @@ def install_hosters(mock: MockHTTP, prefix: str = "") -> dict[str, str]:
     # UpVid hands back for any file it holds.
     mock.route("GET", f"{prefix}/media/*", lambda req: (200, MP4_BYTES, {"Content-Type": "video/mp4"}))
 
-    # --- AnonMP4 (one multipart POST, no key) -----------------------------
-    def amp_upload(req: dict[str, Any]):
-        code = f"amp{len(mock.state['files'].get('anonmp4', {})) + 1}"
-        mock.state["files"].setdefault("anonmp4", {})[code] = 4096
-        return 200, {
-            "success": True,
-            "video_id": code,
-            "url": f"https://anonmp4.example/v/{code}",
-            "embed": f"https://anonmp4.example/embed/{code}",
-            "delete_token": "tok",
-        }, {}
-
-    def amp_info(req: dict[str, Any]):
-        code = req["path"].rsplit("/", 1)[-1]
-        if code not in mock.state.get("files", {}).get("anonmp4", {}):
-            return 404, {"success": False, "error": "not_found"}, {}
-        return 200, {"success": True, "video_id": code}, {}
-
-    mock.route("POST", f"{prefix}/amp/upload", amp_upload)
-    mock.route("GET", f"{prefix}/amp/info/*", amp_info)
-
     # --- Byse (real REST API: parts, remote pulls, clones) ----------------
     def byse_file(code: str, size: int = 4096) -> dict[str, Any]:
         return {
@@ -417,7 +398,6 @@ def install_hosters(mock: MockHTTP, prefix: str = "") -> dict[str, str]:
         "doodstream_api": f"{base}{prefix}/dood",
         "streamtape_api": f"{base}{prefix}/st",
         "upvid_api": f"{base}{prefix}/uv",
-        "anonmp4_api": f"{base}{prefix}/amp",
         "byse_api": f"{base}{prefix}/byse",
         "base": base,
         "prefix": prefix,
@@ -442,9 +422,6 @@ def hoster_settings(mock: MockHTTP, prefix: str = "") -> dict[str, Any]:
         "upvid_key": "uv-key",
         "upvid_api": endpoints["upvid_api"],
         "upvid_domain": "https://upvid.example",
-        "anonmp4_enabled": "1",
-        "anonmp4_api": endpoints["anonmp4_api"],
-        "anonmp4_domain": "https://anonmp4.example",
         "primary_host": "doodstream",
     }
 

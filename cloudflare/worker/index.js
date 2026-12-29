@@ -109,7 +109,7 @@ async function tursoQuery(env, sql, args = []) {
   return (body.rows || []).map((row) => Object.fromEntries(row.map((cell, i) => [cols[i], tCell(cell)])));
 }
 __name(tursoQuery, "tursoQuery");
-var TURSO_FIELDS = "id,title,tags,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,anonmp4_id,anonmp4_url,anonmp4_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at";
+var TURSO_FIELDS = "id,title,tags,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at";
 var TURSO_MEDIA_FILTER = "(remote_code IS NOT NULL AND remote_code != '' OR streamtape_id IS NOT NULL AND streamtape_id != '' OR upvid_id IS NOT NULL AND upvid_id != '' OR vidmoly_id IS NOT NULL AND vidmoly_id != '' OR byse_id IS NOT NULL AND byse_id != '' OR byse_backup_id IS NOT NULL AND byse_backup_id != '')";
 // A ranked feed instead of "newest first": the home page drew its hero from
 // the eight latest rows, and most of those carry no picture yet, so the slider
@@ -189,15 +189,15 @@ async function tursoCatalogMeta(env) {
     tursoQuery(env, `SELECT COUNT(*) AS n FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER}`),
     tursoQuery(
       env,
-      `SELECT ${has("byse_id")} AS hd1, ${has("streamtape_id")} AS hd2, ${has("anonmp4_id")} AS hd3,
-        ${has("upvid_id")} AS hd4, ${has("remote_code")} AS hd5, ${has("byse_backup_id")} AS backup
+      `SELECT ${has("byse_id")} AS hd1, ${has("streamtape_id")} AS hd2, ${has("upvid_id")} AS hd3,
+        ${has("remote_code")} AS hd4, ${has("byse_backup_id")} AS backup
         FROM onionvault_media`
     ),
     tursoQuery(
       env,
       `SELECT COUNT(*) AS n FROM onionvault_media
         WHERE byse_id IS NOT NULL AND byse_id != '' AND streamtape_id IS NOT NULL AND streamtape_id != ''
-          AND anonmp4_id IS NOT NULL AND anonmp4_id != '' AND upvid_id IS NOT NULL AND upvid_id != ''`
+          AND upvid_id IS NOT NULL AND upvid_id != ''`
     ),
     tursoQuery(env, `SELECT tags FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER} ORDER BY id DESC LIMIT 800`)
   ]);
@@ -216,7 +216,6 @@ async function tursoCatalogMeta(env) {
     hd2: Number(row.hd2 || 0),
     hd3: Number(row.hd3 || 0),
     hd4: Number(row.hd4 || 0),
-    hd5: Number(row.hd5 || 0),
     backup: Number(row.backup || 0),
     both: Number(both[0]?.n || 0),
     all_hosts: Number(both[0]?.n || 0)
@@ -229,8 +228,8 @@ async function tursoPublicStatus(env) {
     tursoQuery(env, "SELECT status, COUNT(*) AS n FROM onionvault_media GROUP BY status"),
     tursoQuery(
       env,
-      `SELECT ${has("byse_id")} AS hd1, ${has("streamtape_id")} AS hd2, ${has("anonmp4_id")} AS hd3,
-        ${has("upvid_id")} AS hd4, ${has("remote_code")} AS hd5, ${has("byse_backup_id")} AS backup,
+      `SELECT ${has("byse_id")} AS hd1, ${has("streamtape_id")} AS hd2, ${has("upvid_id")} AS hd3,
+        ${has("remote_code")} AS hd4, ${has("byse_backup_id")} AS backup,
         COUNT(*) AS total FROM onionvault_media`
     ),
     tursoQuery(env, `SELECT COUNT(*) AS n FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER}`)
@@ -259,7 +258,6 @@ async function tursoPublicStatus(env) {
       hd2: Number(remote.hd2 || 0),
       hd3: Number(remote.hd3 || 0),
       hd4: Number(remote.hd4 || 0),
-      hd5: Number(remote.hd5 || 0),
       backup: Number(remote.backup || 0)
     },
     views: { zero: 0, views: 0 },
@@ -270,18 +268,18 @@ async function tursoPublicStatus(env) {
     },
     nodes: [],
     sites: { total: 0, running: 0, paused: 0 },
+    // Four hosts: HD1 Byse, HD2 Streamtape, HD3 UpVid, HD4 Doodstream. The old
+    // hd5 key is gone with AnonMP4, so a cached snapshot cannot revive it.
     targets: {
       hd1: { configured: Number(remote.hd1 || 0) > 0, enabled: true },
       hd2: { configured: Number(remote.hd2 || 0) > 0, enabled: true },
       hd3: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
       hd4: { configured: Number(remote.hd4 || 0) > 0, enabled: true },
-      hd5: { configured: Number(remote.hd5 || 0) > 0, enabled: true },
       catalog: { configured: true },
       byse: { configured: Number(remote.hd1 || 0) > 0, enabled: true },
       streamtape: { configured: Number(remote.hd2 || 0) > 0, enabled: true },
-      anonmp4: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
-      upvid: { configured: Number(remote.hd4 || 0) > 0, enabled: true },
-      doodstream: { configured: Number(remote.hd5 || 0) > 0, enabled: true },
+      upvid: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
+      doodstream: { configured: Number(remote.hd4 || 0) > 0, enabled: true },
       supabase: { configured: true }
     }
   });
@@ -334,7 +332,6 @@ function publicItem(row) {
       row.streamtape_id ? `https://streamtape.com/e/${row.streamtape_id}` : row.streamtape_url || "",
       "iframe"
     ],
-    ["anonmp4", row.anonmp4_embed || row.anonmp4_url || "", "iframe"],
     ["upvid", row.upvid_url || (row.upvid_id ? `https://upvid.io/f/${row.upvid_id}` : ""), "video"],
     [
       "doodstream",
@@ -354,7 +351,7 @@ __name(publicItem, "publicItem");
 async function rowById(env, id) {
   if (tursoReady(env)) return tursoRowById(env, id);
   const params = new URLSearchParams({
-    select: "id,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,anonmp4_id,anonmp4_url,anonmp4_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,page_url,title,tags,filename,size,duration,remote_views,created_at,source",
+    select: "id,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,page_url,title,tags,filename,size,duration,remote_views,created_at,source",
     id: `eq.${Number(id)}`,
     limit: "1"
   });
@@ -370,7 +367,7 @@ async function catalog(env, url) {
   const q = String(url.searchParams.get("q") || "").replace(/[(),*]/g, " ").trim().slice(0, 120);
   const tag = String(url.searchParams.get("tag") || "").replace(/[(),*]/g, " ").trim().slice(0, 60);
   const params = new URLSearchParams({
-    select: "id,title,tags,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,anonmp4_id,anonmp4_url,anonmp4_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at",
+    select: "id,title,tags,filename,source,page_url,size,duration,remote_views,remote_code,remote_url,streamtape_id,streamtape_url,upvid_id,upvid_url,upvid_page,upvid_thumb,vidmoly_id,vidmoly_url,vidmoly_embed,byse_id,byse_url,byse_embed,byse_backup_id,byse_backup_url,byse_backup_embed,url,thumb_url,thumb_splash,created_at",
     or: mediaFilter(),
     limit: String(limit),
     offset: String((page - 1) * limit)
@@ -412,19 +409,18 @@ async function catalogMeta(env) {
     order: "id.desc",
     limit: "800"
   });
-  const [total, hd1, hd2, hd3, hd4, hd5, backup, both, tagsResp] = await Promise.all([
+  const [total, hd1, hd2, hd3, hd4, backup, both, tagsResp] = await Promise.all([
     count({ or: mediaFilter() }),
     count({ byse_id: "not.is.null" }),
     count({ streamtape_id: "not.is.null" }),
-    count({ anonmp4_id: "not.is.null" }),
     count({ upvid_id: "not.is.null" }),
     count({ remote_code: "not.is.null" }),
     count({ byse_backup_id: "not.is.null" }),
     count({
       byse_id: "not.is.null",
       streamtape_id: "not.is.null",
-      anonmp4_id: "not.is.null",
-      upvid_id: "not.is.null"
+      upvid_id: "not.is.null",
+      remote_code: "not.is.null"
     }),
     sbRows(env, tagsParams)
   ]);
@@ -439,7 +435,7 @@ async function catalogMeta(env) {
   const tags = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24).map(([tag, count2]) => ({ tag, count: count2 }));
   return json({
     total,
-    coverage: { hd1, hd2, hd3, hd4, hd5, backup, both, all_hosts: both },
+    coverage: { hd1, hd2, hd3, hd4, backup, both, all_hosts: both },
     tags
   });
 }
@@ -454,7 +450,7 @@ async function publicStatus(env) {
   }));
   const media = Object.fromEntries(counts);
   const played = Object.values(media).reduce((a, b) => a + b, 0);
-  const slots = ["byse_id", "streamtape_id", "anonmp4_id", "upvid_id", "remote_code", "byse_backup_id"];
+  const slots = ["byse_id", "streamtape_id", "upvid_id", "remote_code", "byse_backup_id"];
   const remote = await Promise.all(slots.map(async (col) => {
     const p = new URLSearchParams({ select: "id", [col]: "not.is.null", limit: "1" });
     const { total: total2 } = await sbRows(env, p, { prefer: "count=exact" });
@@ -488,8 +484,7 @@ async function publicStatus(env) {
       hd2: remote[1],
       hd3: remote[2],
       hd4: remote[3],
-      hd5: remote[4],
-      backup: remote[5]
+      backup: remote[4]
     },
     views: { zero: 0, views: 0 },
     queues,
@@ -500,14 +495,12 @@ async function publicStatus(env) {
       hd2: { configured: remote[1] > 0, enabled: true },
       hd3: { configured: remote[2] > 0, enabled: true },
       hd4: { configured: remote[3] > 0, enabled: true },
-      hd5: { configured: remote[4] > 0, enabled: true },
-      backup: { configured: remote[5] > 0, enabled: true },
+      backup: { configured: remote[4] > 0, enabled: true },
       catalog: { configured: true },
       byse: { configured: remote[0] > 0, enabled: true },
       streamtape: { configured: remote[1] > 0, enabled: true },
-      anonmp4: { configured: remote[2] > 0, enabled: true },
-      upvid: { configured: remote[3] > 0, enabled: true },
-      doodstream: { configured: remote[4] > 0, enabled: true },
+      upvid: { configured: remote[2] > 0, enabled: true },
+      doodstream: { configured: remote[3] > 0, enabled: true },
       supabase: { configured: true }
     }
   });
@@ -645,19 +638,28 @@ var index_default = {
       }
       return json(await keeper(env), 200);
     }
-    const dashboardPath = url.pathname === "/dashboard" || url.pathname === "/dashboard/" || url.pathname === "/login" || url.pathname === "/static/style.css" || url.pathname === "/static/app.js";
+    // The panel's own files come from the worker, not the origin: a control
+    // plane that is down must still be able to say so, in its own stylesheet.
+    const dashboardAssets = new Set([
+      "/static/style.css",
+      "/static/styles.css",
+      "/static/dashboard.css",
+      "/static/app.js",
+      "/static/dashboard.js"
+    ]);
+    const dashboardPath = url.pathname === "/dashboard" || url.pathname === "/dashboard/" || url.pathname === "/login" || dashboardAssets.has(url.pathname);
     if (dashboardPath) {
       if (url.pathname === "/login") {
         return new Response(loginHtml, {
           headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex, nofollow" }
         });
       }
-      if (url.pathname === "/static/style.css") {
+      if (url.pathname.endsWith(".css")) {
         return new Response(dashboardCss, {
           headers: { "content-type": "text/css; charset=utf-8", "cache-control": "public, max-age=3600" }
         });
       }
-      if (url.pathname === "/static/app.js") {
+      if (url.pathname.endsWith(".js")) {
         return new Response(dashboardJs, {
           headers: { "content-type": "application/javascript; charset=utf-8", "cache-control": "public, max-age=3600" }
         });
@@ -777,15 +779,15 @@ var index_default = {
         const row = await rowById(env, embed[1]);
         if (!row) return json({ ok: false, error: "not found" }, 404);
         const source = embed[2];
-        // Slots 1-5 are the mirrors the library links to, in priority order;
-        // 6 and 7 only keep a Byse link handed out earlier alive.
+        // Slots 1-4 are the live chain (Byse, Streamtape, UpVid, Doodstream);
+        // 5-7 only keep a link handed out under the old numbering alive.
         const byseEmbed = row.byse_embed || row.byse_url || "";
         let target = "";
         if (source === "1" || source === "6") target = byseEmbed;
         else if (source === "2") target = row.streamtape_id ? `https://streamtape.com/e/${row.streamtape_id}` : row.streamtape_url || "";
-        else if (source === "3") target = row.anonmp4_embed || row.anonmp4_url || "";
-        else if (source === "4") target = row.upvid_url || (row.upvid_id ? `https://upvid.io/f/${row.upvid_id}` : "");
-        else if (source === "5") target = row.remote_code ? `https://doodstream.com/e/${row.remote_code}` : row.remote_url || "";
+        else if (source === "3") target = row.upvid_url || (row.upvid_id ? `https://upvid.io/f/${row.upvid_id}` : "");
+        else if (source === "4") target = row.remote_code ? `https://doodstream.com/e/${row.remote_code}` : row.remote_url || "";
+        else if (source === "5") target = row.anonmp4_embed || row.anonmp4_url || "";
         else if (source === "7") target = row.byse_backup_embed || row.byse_backup_url || byseEmbed;
         if (!target) return json({ ok: false, error: "mirror unavailable" }, 404);
         return new Response(null, {

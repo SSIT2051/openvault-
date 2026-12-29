@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from onionvault import page
 
-
 HTML = """
 <html><head>
 <title>Clip &amp; title</title>

@@ -183,16 +183,15 @@ def test_pull_route_answers_head(admin, state, tmp_path, monkeypatch):
 
 
 def test_plain_hosters_do_not_get_the_remote_source_argument(configured, tmp_path):
-    """UpVid and AnonMP4 take the bytes; only Byse takes a link."""
+    """UpVid takes the bytes; Byse takes the bytes and can also pull a link."""
     state = configured
     media_id = state.db.add_media("https://site.example/v/1", title="clip")
     state.db.set_status(media_id, "downloaded")
-    outcome = state.pipeline.upload_to_hosts(media_id, _video(tmp_path), only=["upvid", "anonmp4", "byse"])
+    outcome = state.pipeline.upload_to_hosts(media_id, _video(tmp_path), only=["upvid", "byse"])
 
-    assert outcome == {"upvid": "ok", "anonmp4": "ok", "byse": "ok"}
+    assert outcome == {"upvid": "ok", "byse": "ok"}
     rows = state.db.hosts_for(media_id)
     assert rows["upvid"]["status"] == "uploaded"
-    assert rows["anonmp4"]["status"] == "uploaded"
     assert rows["byse"]["status"] == "uploaded"
 
 

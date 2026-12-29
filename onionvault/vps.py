@@ -15,6 +15,7 @@ import os
 import socket
 import ssl
 import time
+from datetime import UTC
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -139,10 +140,10 @@ def websocket_probe(url: str, *, timeout: float = 8.0) -> dict[str, Any]:
 
 def nodes_report(db) -> dict[str, Any]:
     """Remote worker nodes and how long ago each one checked in."""
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     rows = db.query("SELECT name, kind, last_seen, detail FROM nodes ORDER BY last_seen DESC")
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     out = []
     for row in rows:
         age = None

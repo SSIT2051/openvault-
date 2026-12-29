@@ -14,7 +14,8 @@ caller says so instead of retrying a page that will never answer.
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 MEDIA_RE = re.compile(
     r"""https?://[^\s'"<>\\]+?\.(?:m3u8|mp4|m4v|webm)(?:\?[^\s'"<>\\]*)?""", re.IGNORECASE

@@ -31,10 +31,10 @@ def test_a_visitor_upload_is_published_on_the_two_public_mirrors(wired, client):
     body = response.json()
     item = body["item"]
     # A visitor's clip lands on Streamtape (HD2) and, as the fallback, Doodstream
-    # (HD5); the crawler-only mirrors stay empty for this row.
+    # (HD4); the crawler-only mirrors stay empty for this row.
     assert item["hd2_embed"].endswith("/2")
-    assert item["hd5_embed"].endswith("/5")
-    assert item["hd1_embed"] == "" and item["hd3_embed"] == "" and item["hd4_embed"] == ""
+    assert item["hd4_embed"].endswith("/4")
+    assert item["hd1_embed"] == "" and item["hd3_embed"] == ""
     assert sorted(body["uploads"]) == ["doodstream", "streamtape"]
     assert body["uploads"]["doodstream"] == "ok"
     assert body["uploads"]["streamtape"] == "ok"

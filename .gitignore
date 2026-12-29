@@ -20,3 +20,4 @@ worker/ovworker
 
 # wrangler build cache
 .wrangler/
+.coverage

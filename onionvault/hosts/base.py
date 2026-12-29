@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import requests
 
@@ -53,7 +54,7 @@ class ProgressReader:
     def close(self) -> None:
         self._handle.close()
 
-    def __enter__(self) -> "ProgressReader":
+    def __enter__(self) -> ProgressReader:
         return self
 
     def __exit__(self, *exc) -> None:

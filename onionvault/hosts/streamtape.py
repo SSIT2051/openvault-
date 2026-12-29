@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import requests
-from pathlib import Path
-from typing import Any, Callable
 
 from .base import HostClient, HostError, UploadResult, as_int, with_scheme
 

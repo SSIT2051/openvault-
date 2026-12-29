@@ -85,3 +85,4 @@ button.small { padding: 3px 8px; font-size: 12px; }
 
 #media-table td:last-child { white-space: nowrap; }
 #media-table td:nth-child(2) { max-width: 520px; }
+.trouble { position: sticky; top: 0; z-index: 10; padding: 10px 16px; background: var(--bad); color: #fff; font-size: 13px; }

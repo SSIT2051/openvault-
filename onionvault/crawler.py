@@ -5,14 +5,13 @@ from __future__ import annotations
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 import requests
 
-from . import clearance
+from . import clearance, sites
 from . import page as html_page
-from . import sites
 from .config import Settings
 from .db import Db
 from .http import session

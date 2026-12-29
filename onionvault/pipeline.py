@@ -6,20 +6,21 @@ import inspect
 import json
 import threading
 import time
-from datetime import datetime, timezone
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from . import errors, hosts, links, thumbs
-from .advisor import Advisor
 from . import page as html_page
+from .advisor import Advisor
 from .config import Settings
 from .crawler import Crawler, CrawlResult
 from .db import Db, utcnow
 from .download import (
     DownloadCancelled,
-    DownloadError,
     Downloader,
+    DownloadError,
     LoginRequired,
     OffsiteOnly,
     probe_video,
@@ -830,8 +831,44 @@ class Pipeline:
         floor = max(1, self.settings.int("min_mirror_copies"))
         return bool(excused and copies >= floor), rows
 
+    def _mirror_upload_pending(self, media_id: int, rows: dict[str, Any]) -> bool:
+        """Is a mirror that still needs a copy mid-upload right now?
+
+        Purging then sends the row straight back to the download queue for a
+        fresh copy of the whole film, which is what turned one slow UpVid upload
+        into a download every ten minutes. The wait is bounded: once the disk is
+        over its budget the file goes anyway and the repair pass takes over.
+        """
+        if self.storage.used_bytes() >= self.settings.budget_bytes():
+            return False
+        live = self.db.query(
+            "SELECT payload FROM jobs WHERE kind = 'upload' AND media_id = ? "
+            "AND status IN ('queued', 'running', 'deferred')",
+            (media_id,),
+        )
+        wanted = {
+            str(json.loads(row["payload"] or "{}").get("host") or "")
+            for row in live
+        }
+        # A paused or dead hoster will not finish its upload by waiting, so its
+        # job must not hold the local file.
+        wanted = {
+            host
+            for host in wanted
+            if host and not hosts.is_paused(self.settings, host) and not hosts.is_down(self.settings, host)
+        }
+        missing = {
+            host
+            for host, entry in rows.items()
+            if (entry or {}).get("status") not in ("uploaded", "skipped")
+        }
+        return bool(wanted & missing)
+
     def _maybe_purge(self, media_id: int) -> None:
         complete, rows = self.media_mirror_state(media_id)
+        if complete and self._mirror_upload_pending(media_id, rows):
+            self.db.mark_uploading(media_id)
+            return
         if complete:
             self.db.update_media(media_id, status="uploaded", error="")
             media = self.db.media(media_id)
@@ -1045,4 +1082,4 @@ def _payload(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def now_stamp() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")

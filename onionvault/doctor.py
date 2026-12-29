@@ -20,12 +20,12 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .db import Db
 from .config import Settings, home_dir
+from .db import Db
 
 LEVELS = {"ok": 0, "warn": 1, "bad": 2}
 
@@ -298,8 +298,8 @@ def _minutes_since(stamp: str) -> float | None:
     except ValueError:
         return None
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - when).total_seconds() / 60
+        when = when.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - when).total_seconds() / 60
 
 
 def main(argv: list[str] | None = None) -> int:

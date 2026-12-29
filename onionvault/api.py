@@ -4,31 +4,27 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 import shutil
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
 
-import requests
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import (
     FileResponse,
     JSONResponse,
     RedirectResponse,
     Response,
-    StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from . import (
     __version__,
-    auth as auth_mod,
     backup,
     botauth,
     cloud,
@@ -41,6 +37,10 @@ from . import (
     tools,
     vps,
 )
+from . import (
+    auth as auth_mod,
+)
+from .advisor import Advisor
 from .cloud import CloudSync
 from .config import (
     SECRET_KEYS,
@@ -51,7 +51,6 @@ from .config import (
     media_dir,
 )
 from .db import Db, utcnow
-from .advisor import Advisor
 from .maintenance import Maintenance
 from .pipeline import NODE_LOCAL, Pipeline
 from .storage import Storage, human
@@ -201,8 +200,8 @@ def create_app(state: AppState | None = None) -> FastAPI:
     app.state.console = console.mount_console(
         app,
         state.home,
-        authorize=lambda ws: ws.client is not None
-        and ws.client.host in {"127.0.0.1", "::1"}
+        authorize=lambda ws: (ws.client is not None
+        and ws.client.host in {"127.0.0.1", "::1"})
         or bool(state.auth.verify(ws.cookies.get(auth_mod.COOKIE))),
     )
 
@@ -582,13 +581,15 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/public/embed/{media_id}/{slot}")
     def public_embed(media_id: int, slot: int):
-        # Slots 1-5 are the mirrors the site links to, in priority order. The
-        # rest are kept so a link handed out before a redesign still resolves.
+        # Slots 1-4 are the live chain (HD1 Byse, HD2 Streamtape, HD3 UpVid,
+        # HD4 Doodstream). Slots 5-7 are links handed out before the renumbering
+        # and must still play, so each resolves to whatever live mirror holds
+        # the same film: the retired AnonMP4 slot now points at Doodstream.
         mapping = {
             1: "byse",
             2: "streamtape",
-            3: "anonmp4",
-            4: "upvid",
+            3: "upvid",
+            4: "doodstream",
             5: "doodstream",
             6: "byse",
             7: "byse_backup",
@@ -925,6 +926,29 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     # -------------------------------------------------------------- pipeline
 
+    @app.get("/api/pipeline/presets")
+    def pipeline_presets():
+        """The repair buttons and the last hourly report."""
+        report = {}
+        try:
+            report = json.loads(state.settings.str("ai_report") or "{}")
+        except ValueError:
+            report = {}
+        return {"presets": state.maintenance.presets(), "report": report}
+
+    @app.post("/api/pipeline/presets/{name}")
+    async def pipeline_preset(name: str):
+        result = await run_in_threadpool(state.maintenance.run_preset, name)
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("error") or "preset failed")
+        return result
+
+    @app.post("/api/pipeline/report")
+    async def pipeline_report():
+        result = await run_in_threadpool(lambda: state.maintenance.hourly_report(force=True))
+        return {"ok": True, **result}
+
+    # Last, so /api/pipeline/report and /presets are not read as actions.
     @app.post("/api/pipeline/{action}")
     def pipeline_action(action: str):
         if action == "start":
@@ -1316,8 +1340,8 @@ def _fresh(stamp: str, seconds: int) -> bool:
     except ValueError:
         return False
     if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - when).total_seconds() <= seconds
+        when = when.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - when).total_seconds() <= seconds
 
 
 def _tools() -> dict[str, str]:
@@ -1349,13 +1373,9 @@ def _status_payload(state: AppState, *, public: bool) -> dict[str, Any]:
         },
         "media": media,
         "remote": {
-            "total": coverage["total"],
-            "hd1": coverage["hd1"],
-            "hd2": coverage["hd2"],
-            "hd3": coverage["hd3"],
-            "hd4": coverage["hd4"],
-            "hd5": coverage["hd5"],
-            "backup": coverage["backup"],
+            key: value
+            for key, value in coverage.items()
+            if key in {"total", "backup"} or key.startswith("hd")
         },
         "keepalive_at": state.settings.str("keepalive_at"),
         "hosts": {
