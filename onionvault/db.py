@@ -1369,14 +1369,12 @@ class Db:
         playable = len(rows)
         both = sum(1 for row in rows if int(row["hosts"]) >= 2)
         all_hosts = sum(1 for row in rows if int(row["hosts"]) >= 3)
-        # One number per public slot, in slot order: HD1 Byse, HD2 Streamtape,
-        # HD3 UpVid, HD4 Doodstream. Retired hosts are not counted.
+        # One number per public slot, in the order hosts.PUBLIC_SLOTS fixes.
+        from .hosts import PUBLIC_SLOTS  # local: hosts imports this module
+
         out = {
             "total": playable,
-            "hd1": per_host.get("byse", 0),
-            "hd2": per_host.get("streamtape", 0),
-            "hd3": per_host.get("upvid", 0),
-            "hd4": per_host.get("doodstream", 0),
+            **{slot: per_host.get(host, 0) for slot, host in PUBLIC_SLOTS.items()},
             "backup": per_host.get("byse_backup", 0),
             "both": both,
             "all_hosts": all_hosts,

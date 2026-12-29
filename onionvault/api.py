@@ -581,13 +581,13 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     @app.get("/api/public/embed/{media_id}/{slot}")
     def public_embed(media_id: int, slot: int):
-        # Slots 1-4 are the live chain (HD1 Byse, HD2 Streamtape, HD3 UpVid,
+        # Slots 1-4 are the live chain (HD1 Streamtape, HD2 Byse, HD3 UpVid,
         # HD4 Doodstream). Slots 5-7 are links handed out before the renumbering
         # and must still play, so each resolves to whatever live mirror holds
         # the same film: the retired AnonMP4 slot now points at Doodstream.
         mapping = {
-            1: "byse",
-            2: "streamtape",
+            1: "streamtape",
+            2: "byse",
             3: "upvid",
             4: "doodstream",
             5: "doodstream",
@@ -1312,13 +1312,15 @@ def _worker_media(media: dict[str, Any]) -> dict[str, Any]:
 
 
 def _worker_upload_config(settings: Settings) -> dict[str, Any]:
-    """Keys a remote worker needs, for the mirror hosters only.
+    """Keys a remote worker needs, for every configured slot.
 
-    A retired hoster can still have a key in the settings file; sending it here
-    made nodes upload to a service the site no longer reads.
+    A node holds the file only while its job runs, so it fills all four slots in
+    one pass: asking for the fourth afterwards would mean fetching the video
+    again. A retired hoster can still have a key in the settings file, which is
+    why the list comes from the registry rather than from the settings.
     """
     out: dict[str, Any] = {}
-    for host in hosts.upload_order(settings):
+    for host in hosts.upload_targets(settings):
         if hosts.is_paused(settings, host):
             continue
         client = hosts.clients(settings)[host]

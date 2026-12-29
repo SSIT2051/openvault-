@@ -86,13 +86,13 @@ def test_catalogue_advertises_the_third_mirror(state):
         "doodstream": {"url": "https://dood.example/e/1", "status": "uploaded"},
     }
     item = api_mod._public_item(row, rows, live={"doodstream", "byse"})
-    # Byse now leads the page and Doodstream is the last slot.
-    assert item["hd1_embed"] == "/api/public/embed/7/1"
-    assert item["hd1_type"] == "iframe"
+    # Byse is HD2 and Doodstream is the last slot; Streamtape owns HD1.
+    assert item["hd2_embed"] == "/api/public/embed/7/2"
+    assert item["hd2_type"] == "iframe"
     assert item["hd4_embed"] == "/api/public/embed/7/4"
     # A slot nobody filled stays empty rather than missing.
-    assert item["hd2_open"] == "" and item["hd2_embed"] == "" and item["hd3_open"] == ""
-    assert "hd1_open" in item and item["hd1_open"] == "/api/public/embed/7/1"
+    assert item["hd1_open"] == "" and item["hd1_embed"] == "" and item["hd3_open"] == ""
+    assert "hd2_open" in item and item["hd2_open"] == "/api/public/embed/7/2"
 
 
 def test_rows_imported_without_a_site_get_the_site_that_owns_their_url(state):

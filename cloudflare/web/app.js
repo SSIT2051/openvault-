@@ -85,11 +85,10 @@
   // Slot order is the order a viewer should try them: the hoster with the
   // quietest player first, Doodstream last.
   const MIRROR_SLOTS = [
-    ['hd1', 'HD 1', 'Byse'],
-    ['hd2', 'HD 2', 'Streamtape'],
-    ['hd3', 'HD 3', 'AnonMP4'],
-    ['hd4', 'HD 4', 'UpVid'],
-    ['hd5', 'HD 5', 'Doodstream'],
+    ['hd1', 'HD 1', 'Streamtape'],
+    ['hd2', 'HD 2', 'Byse'],
+    ['hd3', 'HD 3', 'UpVid'],
+    ['hd4', 'HD 4', 'Doodstream'],
   ];
 
   function mirrors(item) {

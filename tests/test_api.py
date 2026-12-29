@@ -268,7 +268,7 @@ def test_hosts_endpoints(admin, state, mock):
     state.settings.set_many(hoster_settings(mock))
     body = admin.get("/api/hosts").json()
     # Priority order: the cleanest player first, Doodstream only as a fallback.
-    assert body["mirrors"] == ["byse", "streamtape", "upvid"]
+    assert body["mirrors"] == ["streamtape", "byse", "upvid"]
     assert body["fallback"] == ["doodstream"]
     assert {"doodstream", "streamtape", "byse", "upvid"} <= set(body["configured"])
     assert body["hosts"]["doodstream"]["label"]
@@ -328,7 +328,7 @@ def test_public_catalog_filters_and_item(anon, state, mock):
 
     item = anon.get(f"/api/public/catalog/{ids[0]}").json()["item"]
     assert item["title"] == "Video 1"
-    # HD1 Byse, HD2 Streamtape, HD3 UpVid, HD4 Doodstream: one page per slot.
+    # HD1 Streamtape, HD2 Byse, HD3 UpVid, HD4 Doodstream: one page per slot.
     assert item["hd1_open"] == f"/api/public/embed/{ids[0]}/1"
     assert item["hd1_type"] == "iframe"
     assert item["hd4_open"] == f"/api/public/embed/{ids[0]}/4"
@@ -355,10 +355,10 @@ def test_public_embed_and_stream(anon, state, mock):
 
     redirect = anon.get(f"/api/public/embed/{media_id}/1", follow_redirects=False)
     assert redirect.status_code == 302
-    assert redirect.headers["location"] == "https://byse.example/e/b1"
+    assert redirect.headers["location"] == "https://streamtape.com/e/s1"
 
     redirect = anon.get(f"/api/public/embed/{media_id}/2", follow_redirects=False)
-    assert redirect.headers["location"] == "https://streamtape.com/e/s1"
+    assert redirect.headers["location"] == "https://byse.example/e/b1"
 
     assert anon.get(f"/api/public/embed/{media_id}/3", follow_redirects=False).headers["location"] == (
         "https://upvid.example/media/uv1.mp4"
@@ -579,8 +579,8 @@ def test_the_viewer_keeps_the_hosters_own_player(state, anon, mock):
     )
     state.db.set_status(media_id, "uploaded")
 
-    assert anon.get(f"/api/public/play/{media_id}/2").status_code == 404
-    embed = anon.get(f"/api/public/embed/{media_id}/2", follow_redirects=False)
+    assert anon.get(f"/api/public/play/{media_id}/1").status_code == 404
+    embed = anon.get(f"/api/public/embed/{media_id}/1", follow_redirects=False)
     assert embed.status_code == 302
     assert embed.headers["location"].endswith("/streamtape/e/stplain")
 

@@ -134,13 +134,16 @@ def test_an_inconclusive_verification_is_not_a_failure(state):
     path = _media_with_file(state, media_id)
 
     pipe.queue_uploads(media_id)
-    job = state.db.claim_job("upload", "sandbox")
     clients["byse"].reachable = False  # the check cannot see the hoster
-    pipe.run_upload_job(job)
+    while True:
+        job = state.db.claim_job("upload", "sandbox")
+        if not job:
+            break
+        pipe.run_upload_job(job)
 
     rows = state.db.hosts_for(media_id)
     assert rows["byse"]["status"] == "uploaded"
-    assert path.exists(), "the other hoster has not taken the file yet"
+    assert all(row["status"] == "uploaded" for row in rows.values())
     warnings = state.db.query("SELECT message FROM events WHERE level = 'warn' AND kind = 'upload'")
     assert any("inconclusive" in row["message"] for row in warnings)
 

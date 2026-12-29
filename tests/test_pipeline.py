@@ -92,7 +92,7 @@ def test_full_pipeline_download_upload_purge(wired, mock):
     for row in wired.db.media_list(limit=10):
         media_id = int(row["id"])
         host_rows = wired.db.hosts_for(media_id)
-        assert set(host_rows) == {"byse", "streamtape", "upvid"}
+        assert set(host_rows) == {"streamtape", "byse", "upvid", "doodstream"}
         assert all(entry["status"] == "uploaded" for entry in host_rows.values())
         assert host_rows["byse"]["embed"].startswith("https://byse.example/e/")
         assert host_rows["streamtape"]["url"].startswith("https://streamtape.example/v/")
@@ -101,10 +101,11 @@ def test_full_pipeline_download_upload_purge(wired, mock):
         assert row["local_path"] == ""
         assert not (wired.home / "media" / row["filename"]).exists() if row["filename"] else True
 
-    # Four mirrors take each film, so Doodstream is never needed as a fallback.
-    assert not mock.state["files"].get("doodstream")
+    # One download feeds all four slots, Doodstream included, so nothing has to
+    # be fetched a second time to fill the last one.
+    assert len(mock.state["files"].get("doodstream") or {}) == 2
     assert wired.db.job_counts()["download"]["done"] == 2
-    assert wired.db.job_counts()["upload"]["done"] == 6
+    assert wired.db.job_counts()["upload"]["done"] == 8
 
     kinds = {event["kind"] for event in wired.db.events(limit=50)}
     assert {"crawl", "download", "upload", "purge"} <= kinds
@@ -210,9 +211,9 @@ def test_upload_failure_marks_media_downloaded(wired, mock):
     assert rows["upvid"]["status"] == "failed"
     assert rows["upvid"]["error"]
     assert rows["byse"]["status"] == "uploaded"
-    # One stubborn mirror does not hold the row hostage: the other two already
-    # hold the film, and the retry keeps its place in the queue.
-    assert sum(1 for entry in rows.values() if entry["status"] == "uploaded") == 2
+    # One stubborn mirror does not hold the row hostage: the other slots
+    # already hold the film, and the retry keeps its place in the queue.
+    assert sum(1 for entry in rows.values() if entry["status"] == "uploaded") == 3
     assert wired.db.media(media_id)["status"] in {"uploading", "uploaded", "purged"}
 
 
@@ -237,7 +238,8 @@ def test_remote_worker_claims_and_completes_over_http(wired, mock):
         payload = claimed.json()
         job = payload["job"]
         assert payload["media"]["page_url"].endswith("/site/v/1")
-        assert set(payload["upload"]) == {"byse", "streamtape", "upvid"}
+        # One job fills all four slots, so the node never needs the file again.
+        assert set(payload["upload"]) == {"streamtape", "byse", "upvid", "doodstream"}
 
         completed = client.post(
             "/api/worker/complete",
@@ -248,13 +250,14 @@ def test_remote_worker_claims_and_completes_over_http(wired, mock):
         assert completed.status_code == 200, completed.text
         body = completed.json()
         assert body["uploads"] == {
-            "byse": "ok",
             "streamtape": "ok",
+            "byse": "ok",
             "upvid": "ok",
+            "doodstream": "ok",
         }
         media_id = body["media_id"]
         rows = wired.db.hosts_for(media_id)
-        assert len(rows) == 3
+        assert len(rows) == 4
         assert wired.db.job(int(job["id"]))["status"] == "done"
 
 
@@ -318,8 +321,8 @@ def test_maintenance_refills_lost_upload_jobs(wired, mock):
 
     wired.db.execute("DELETE FROM jobs WHERE kind = 'upload'")
     queued = wired.maintenance.refill_uploads()
-    assert queued == 3
-    assert wired.db.job_counts()["upload"]["queued"] == 3
+    assert queued == 4
+    assert wired.db.job_counts()["upload"]["queued"] == 4
     assert wired.db.media(media_id)["status"] == "uploading"
 
 

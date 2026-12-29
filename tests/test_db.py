@@ -168,8 +168,8 @@ def test_catalogue_coverage_counts_hosts(tmp_path):
 
     coverage = db.catalogue_coverage()
     assert coverage["total"] == 2
-    # HD1 is Byse and HD2 Streamtape; a slot nobody holds reads zero.
-    assert coverage["hd1"] == 2 and coverage["hd2"] == 1
+    # HD1 is Streamtape and HD2 Byse; a slot nobody holds reads zero.
+    assert coverage["hd1"] == 1 and coverage["hd2"] == 2
     assert coverage["hd3"] == 0 and coverage["hd4"] == 0
     assert coverage["both"] == 1
     assert db.tag_counts(5) == []

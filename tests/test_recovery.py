@@ -362,7 +362,8 @@ def test_catalogue_hides_dead_host_links(state, monkeypatch):
         "upvid": {"host": "upvid", "url": "https://upvidcdn.example/m/x.mp4", "status": "uploaded"},
     }
     item = api._public_item(media, rows, set(host_mod.playback_hosts(state.settings)))
-    assert item["hd1_embed"], "live host still advertised"
+    assert item["hd2_embed"], "live host still advertised as HD2"
+    assert item["hd1_embed"] == "", "streamtape is not configured here"
     assert item["hd4_embed"] == "" and item["hd4_open"] == "", "dead host must not be advertised"
 
 

@@ -111,8 +111,8 @@ def test_refill_queues_uploads_for_a_downloaded_row(wired, mock):
 
     wired.db.execute("DELETE FROM jobs WHERE kind = 'upload'")
     result = wired.maintenance.run_preset("refill")
-    assert result["uploads"] == 3
-    assert wired.db.job_counts()["upload"]["queued"] == 3
+    assert result["uploads"] == 4
+    assert wired.db.job_counts()["upload"]["queued"] == 4
 
 
 def test_settle_purges_a_row_whose_mirrors_are_complete(wired):
@@ -122,7 +122,7 @@ def test_settle_purges_a_row_whose_mirrors_are_complete(wired):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(MP4_BYTES)
     wired.db.update_media(media_id, local_path=str(path), filename="clip.mp4", status="downloaded")
-    for host in ("byse", "streamtape", "upvid"):
+    for host in ("streamtape", "byse", "upvid", "doodstream"):
         wired.db.set_host(media_id, host, remote_id=f"{host}1", url=f"https://{host}.example/1",
                           status="uploaded")
 

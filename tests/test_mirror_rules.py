@@ -46,10 +46,15 @@ def test_oversized_file_skips_the_small_host_but_still_purges(state, mock):
     host = json.loads(job["payload"])["host"]
     assert host == "byse"
 
-    # The upload itself refuses and marks the slot skipped; the other two
-    # mirrors hold the film, so the floor of two copies is met and the row can
-    # be purged without Byse's copy.
+    # The fourth slot still has a job in flight, so the file has one more
+    # hoster waiting for it and must stay.
+    complete, rows = pipeline.media_mirror_state(media_id)
+    assert complete is False, "a queued slot still needs this file"
+
+    # The upload itself refuses and marks the slot skipped; the other three
+    # slots hold the film, so the row can be purged without Byse's copy.
     state.db.set_host(media_id, "byse", status="skipped", error="too big")
+    state.db.set_host(media_id, "doodstream", status="uploaded", url="https://dood/1")
     complete, rows = pipeline.media_mirror_state(media_id)
     assert complete is True, rows
 

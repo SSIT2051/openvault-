@@ -105,12 +105,18 @@ def test_a_refused_connection_closes_the_host(configured):
 
 
 def test_upload_order_starts_with_the_quietest_player(configured):
-    assert hosts.upload_order(configured.settings) == ["byse", "streamtape", "upvid"]
+    assert hosts.upload_order(configured.settings) == ["streamtape", "byse", "upvid"]
     # Doodstream is a fallback: it is never part of the ordinary order.
     assert hosts.fallback_hosts(configured.settings) == ["doodstream"]
     # The ordinary run never lists Doodstream, but a rescue job that names it
     # still gets served.
-    assert hosts.upload_targets(configured.settings) == ["byse", "streamtape", "upvid"]
+    # All four slots are filled from the one file: HD1 Streamtape to HD4 Doodstream.
+    assert hosts.upload_targets(configured.settings) == [
+        "streamtape",
+        "byse",
+        "upvid",
+        "doodstream",
+    ]
     assert hosts.upload_targets(configured.settings, only=["doodstream"]) == ["doodstream"]
 
 

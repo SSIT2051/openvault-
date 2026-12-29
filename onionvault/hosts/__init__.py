@@ -1,7 +1,7 @@
 """Hoster registry: which hosts exist, which are configured, audit and repair.
 
 The public slots are ordered by how little advertising a viewer has to sit
-through: HD1 Byse, HD2 Streamtape, HD3 UpVid, HD4 Doodstream. AnonMP4 was retired
+through: HD1 Streamtape, HD2 Byse, HD3 UpVid, HD4 Doodstream. AnonMP4 was retired
 on 2026-12-29 after its API answered nothing but connect timeouts; its columns
 stay readable so links handed out earlier still resolve.
 """
@@ -38,8 +38,8 @@ HOST_CLASSES: dict[str, type[HostClient]] = {
 # Slot order is priority order: the first four are the clean mirrors, the fifth
 # is the last resort.
 PUBLIC_SLOTS = {
-    "hd1": "byse",
-    "hd2": "streamtape",
+    "hd1": "streamtape",
+    "hd2": "byse",
     "hd3": "upvid",
     "hd4": "doodstream",
 }
@@ -114,7 +114,7 @@ def active_hosts(settings: Settings, host_clients: dict[str, HostClient] | None 
 
 
 def mirror_hosts(settings: Settings) -> list[str]:
-    """The clean mirrors in slot order: HD1 Byse, HD2 Streamtape, HD3 UpVid.
+    """The clean mirrors in slot order: HD1 Streamtape, HD2 Byse, HD3 UpVid.
 
     Doodstream owns HD4 but stays a fallback, so it is not in this list: it only
     receives a copy when a row could not reach the three quiet mirrors.
@@ -123,7 +123,7 @@ def mirror_hosts(settings: Settings) -> list[str]:
 
 
 def upload_order(settings: Settings, host_clients: dict[str, HostClient] | None = None) -> list[str]:
-    """The clean mirrors, least advertising first: Byse, Streamtape, UpVid."""
+    """The clean mirrors in slot order: Streamtape, Byse, UpVid."""
     configured = active_hosts(settings, host_clients)
     return [host for host in mirror_hosts(settings) if host in configured]
 
@@ -140,14 +140,15 @@ def upload_targets(
     *,
     only: list[str] | None = None,
 ) -> list[str]:
-    # A fallback hoster is never part of the ordinary run, but a job that names
-    # it outright (Doodstream rescue) must still be served.
+    # Every configured slot is part of the ordinary run, HD1 first. Stopping at
+    # the three mirrors meant the fourth was filled later, from a file that had
+    # already been purged, which cost a second download of the whole video.
     if only:
         wanted = set(only)
         return [host for host in upload_order(settings, host_clients) if host in wanted] + [
             host for host in fallback_hosts(settings, host_clients) if host in wanted
         ]
-    return upload_order(settings, host_clients)
+    return upload_order(settings, host_clients) + fallback_hosts(settings, host_clients)
 
 
 _DOMAINS: dict[str, tuple[float, bool | None]] = {}

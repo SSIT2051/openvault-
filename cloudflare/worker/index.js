@@ -189,7 +189,7 @@ async function tursoCatalogMeta(env) {
     tursoQuery(env, `SELECT COUNT(*) AS n FROM onionvault_media WHERE ${TURSO_MEDIA_FILTER}`),
     tursoQuery(
       env,
-      `SELECT ${has("byse_id")} AS hd1, ${has("streamtape_id")} AS hd2, ${has("upvid_id")} AS hd3,
+      `SELECT ${has("streamtape_id")} AS hd1, ${has("byse_id")} AS hd2, ${has("upvid_id")} AS hd3,
         ${has("remote_code")} AS hd4, ${has("byse_backup_id")} AS backup
         FROM onionvault_media`
     ),
@@ -228,7 +228,7 @@ async function tursoPublicStatus(env) {
     tursoQuery(env, "SELECT status, COUNT(*) AS n FROM onionvault_media GROUP BY status"),
     tursoQuery(
       env,
-      `SELECT ${has("byse_id")} AS hd1, ${has("streamtape_id")} AS hd2, ${has("upvid_id")} AS hd3,
+      `SELECT ${has("streamtape_id")} AS hd1, ${has("byse_id")} AS hd2, ${has("upvid_id")} AS hd3,
         ${has("remote_code")} AS hd4, ${has("byse_backup_id")} AS backup,
         COUNT(*) AS total FROM onionvault_media`
     ),
@@ -276,8 +276,8 @@ async function tursoPublicStatus(env) {
       hd3: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
       hd4: { configured: Number(remote.hd4 || 0) > 0, enabled: true },
       catalog: { configured: true },
-      byse: { configured: Number(remote.hd1 || 0) > 0, enabled: true },
-      streamtape: { configured: Number(remote.hd2 || 0) > 0, enabled: true },
+      streamtape: { configured: Number(remote.hd1 || 0) > 0, enabled: true },
+      byse: { configured: Number(remote.hd2 || 0) > 0, enabled: true },
       upvid: { configured: Number(remote.hd3 || 0) > 0, enabled: true },
       doodstream: { configured: Number(remote.hd4 || 0) > 0, enabled: true },
       supabase: { configured: true }
@@ -323,15 +323,16 @@ function publicItem(row) {
     thumb: `/api/public/thumb/${id}`,
     thumb_splash: Boolean(row.thumb_splash) || String(row.thumb_url || "").includes("/splash/")
   };
-  // Slot order is priority order: the quietest player first. UpVid's copy is a
-  // plain CDN mp4, so it is played in a video element rather than a frame.
+  // Slot order is priority order: the quietest player first, so HD1 is
+  // Streamtape and HD2 is Byse. UpVid's copy is a plain CDN mp4, so it is
+  // played in a video element rather than a frame.
   const slots = [
-    ["byse", row.byse_embed || row.byse_url || "", "iframe"],
     [
       "streamtape",
       row.streamtape_id ? `https://streamtape.com/e/${row.streamtape_id}` : row.streamtape_url || "",
       "iframe"
     ],
+    ["byse", row.byse_embed || row.byse_url || "", "iframe"],
     ["upvid", row.upvid_url || (row.upvid_id ? `https://upvid.io/f/${row.upvid_id}` : ""), "video"],
     [
       "doodstream",
@@ -779,12 +780,15 @@ var index_default = {
         const row = await rowById(env, embed[1]);
         if (!row) return json({ ok: false, error: "not found" }, 404);
         const source = embed[2];
-        // Slots 1-4 are the live chain (Byse, Streamtape, UpVid, Doodstream);
+        // Slots 1-4 are the live chain (Streamtape, Byse, UpVid, Doodstream);
         // 5-7 only keep a link handed out under the old numbering alive.
         const byseEmbed = row.byse_embed || row.byse_url || "";
+        const streamtapeEmbed = row.streamtape_id
+          ? `https://streamtape.com/e/${row.streamtape_id}`
+          : row.streamtape_url || "";
         let target = "";
-        if (source === "1" || source === "6") target = byseEmbed;
-        else if (source === "2") target = row.streamtape_id ? `https://streamtape.com/e/${row.streamtape_id}` : row.streamtape_url || "";
+        if (source === "1") target = streamtapeEmbed;
+        else if (source === "2" || source === "6") target = byseEmbed;
         else if (source === "3") target = row.upvid_url || (row.upvid_id ? `https://upvid.io/f/${row.upvid_id}` : "");
         else if (source === "4") target = row.remote_code ? `https://doodstream.com/e/${row.remote_code}` : row.remote_url || "";
         else if (source === "5") target = row.anonmp4_embed || row.anonmp4_url || "";

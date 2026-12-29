@@ -27,16 +27,14 @@
 <main>
   <section id="tab-overview" class="tab">
     <div class="cards" id="status-cards"></div>
+    <p class="muted" id="maintenance-note">maintenance runs on its own</p>
     <div class="panel">
       <h2>Queues</h2>
       <table id="queue-table"><thead><tr><th>Kind</th><th>Queued</th><th>Running</th><th>Done</th><th>Failed</th></tr></thead><tbody></tbody></table>
     </div>
     <div class="panel">
       <h2>Backup</h2>
-      <div class="row">
-        <button id="backup-run">Back up now</button>
-        <span id="backup-status" class="muted"></span>
-      </div>
+      <p class="muted" id="backup-status">runs hourly with maintenance</p>
     </div>
     <div class="panel">
       <h2>Events</h2>
@@ -48,10 +46,7 @@
     <div class="panel">
       <h2>Running jobs</h2>
       <table id="running-table"><thead><tr><th>#</th><th>Kind</th><th>Media</th><th>Node</th><th>Phase</th><th>Attempts</th></tr></thead><tbody></tbody></table>
-      <div class="row">
-        <button id="clear-queue">Clear queued downloads</button>
-        <button id="refill" class="ghost">Refill queue now</button>
-      </div>
+      <p class="muted">Maintenance refills and trims this queue every pass; nothing to press.</p>
     </div>
   </section>
 
@@ -91,11 +86,8 @@
 
   <section id="tab-hosts" class="tab" hidden>
     <div class="panel">
-      <div class="row">
-        <button id="host-audit">Run audit</button>
-        <button id="host-repair" class="ghost">Queue repairs</button>
-      </div>
       <p class="muted" id="hosts-summary"></p>
+      <p class="muted">Every pass checks a slice of the mirrors, rebuilds a dead copy and re-queues what is missing.</p>
       <table id="hosts-table">
         <thead><tr><th>Host</th><th>Slot</th><th>Role</th><th>State</th><th>Files</th><th>DB rows</th><th>Missing</th><th></th></tr></thead>
         <tbody></tbody>
@@ -113,7 +105,6 @@
       </table>
       <div class="row">
         <a id="novnc-link" class="button ghost" target="_blank" rel="noopener" hidden>Open VPS console</a>
-        <button id="nodes-refresh" class="ghost">Refresh</button>
       </div>
     </div>
     <div class="panel">
@@ -123,7 +114,7 @@
         <thead><tr><th>Check</th><th>Result</th><th>Detail</th></tr></thead>
         <tbody></tbody>
       </table>
-      <div class="row"><button id="vps-refresh" class="ghost">Probe now</button></div>
+
     </div>
   </section>
 
@@ -136,15 +127,15 @@
     </div>
     <div class="panel">
       <h2>Cloud mirrors</h2>
+      <p class="muted">Local changes are pushed with every maintenance pass.</p>
       <div class="row">
-        <button id="cloud-bootstrap-supabase">Bootstrap from Supabase</button>
-        <button id="cloud-bootstrap-turso" class="ghost">Bootstrap from Turso</button>
-        <button id="cloud-sync" class="ghost">Push local changes</button>
+        <button id="cloud-bootstrap-supabase">Import from Supabase</button>
+        <button id="cloud-bootstrap-turso" class="ghost">Import from Turso</button>
       </div>
       <pre id="cloud-status" class="code"></pre>
     </div>
   </section>
 </main>
-<script src="/static/app.js?v=202612261840"></script>
+<script src="/static/app.js?v=202612292030"></script>
 </body>
 </html>

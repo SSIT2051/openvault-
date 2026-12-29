@@ -70,6 +70,20 @@
       .map(([kind, row]) => `<tr><td>${kind}</td><td>${row.queued}</td><td>${row.running}</td><td>${row.done}</td><td>${row.failed}</td></tr>`)
       .join('');
     el('pipeline-toggle').textContent = pipeline.running ? 'stop pipeline' : 'start pipeline';
+
+    // Nothing here needs pressing: say what the loop did on its last pass.
+    const pass = status.maintenance || {};
+    const counts = [
+      pass.queued_downloads ? `${pass.queued_downloads} downloads queued` : '',
+      pass.queued_uploads ? `${pass.queued_uploads} uploads queued` : '',
+      pass.mirrors_checked ? `${pass.mirrors_checked} mirrors checked` : '',
+      pass.repair ? `${pass.repair} repaired` : '',
+      pass.backfill ? `${pass.backfill} backfilled` : '',
+      pass.purged ? `${pass.purged} files purged` : '',
+    ].filter(Boolean);
+    el('maintenance-note').textContent = pass.at
+      ? `last pass ${when(pass.at)} · ${counts.join(' · ') || 'nothing to do'}`
+      : 'waiting for the first pass';
   }
 
   async function loadEvents() {
@@ -86,9 +100,10 @@
       <td>${job.node || ''}</td><td>${job.phase || ''}</td><td>${job.attempts}</td></tr>`).join('');
   }
 
+  // Same order as hosts.PUBLIC_SLOTS: Streamtape, Byse, UpVid, Doodstream.
   const MIRRORS = {
-    doodstream: 'HD1', streamtape: 'HD2', upvid: 'HD3', hoster3: 'HD3',
-    byse: 'HD4', byse_backup: 'HD5',
+    streamtape: 'HD1', byse: 'HD2', upvid: 'HD3', doodstream: 'HD4',
+    byse_backup: 'backup',
   };
   const STATUS_BADGE = {
     uploaded: 'ok', downloaded: 'warn', uploading: 'warn', downloading: 'warn',
@@ -296,15 +311,6 @@
     el('backup-status').textContent = `last ${last} · ${when} · branch ${data.branch}`;
   }
 
-  async function runBackup() {
-    el('backup-status').textContent = 'building backup…';
-    const data = await api('/api/backup/run', { method: 'POST', body: '{}' });
-    const info = data.result || {};
-    el('backup-status').textContent = info.error
-      ? `failed: ${info.error}`
-      : `${Math.round((info.bytes || 0) / 1024)} KiB, ${info.media_count || 0} rows${info.pushed ? ' pushed' : ''}`;
-  }
-
   // Settings are grouped and labelled: a flat list of a hundred raw keys is not
   // something anyone can read, and the runtime bookkeeping does not belong in a form.
   const SETTINGS_GROUPS = [
@@ -440,10 +446,6 @@
       if (button.dataset.tab === 'settings') loadSettings();
     }));
 
-    el('backup-run').addEventListener('click', runBackup);
-    el('nodes-refresh').addEventListener('click', () => { loadNodes(); loadVps(); });
-    el('vps-refresh').addEventListener('click', loadVps);
-
     el('logout').addEventListener('click', async () => {
       await api('/api/logout', { method: 'POST', body: '{}' });
       location.href = '/login';
@@ -453,16 +455,6 @@
       const action = state.status?.pipeline?.running ? 'stop' : 'start';
       await api('/api/pipeline/' + action, { method: 'POST', body: '{}' });
       refresh();
-    });
-
-    el('clear-queue').addEventListener('click', async () => {
-      await api('/api/queue/clear', { method: 'POST', body: JSON.stringify({ kind: 'download' }) });
-      loadRunning();
-    });
-
-    el('refill').addEventListener('click', async () => {
-      await api('/api/pipeline/restart', { method: 'POST', body: '{}' });
-      loadEvents();
     });
 
     el('media-load').addEventListener('click', loadMedia);
@@ -484,16 +476,6 @@
       loadSites();
     });
 
-    el('host-audit').addEventListener('click', async () => {
-      el('hosts-table').querySelector('tbody').innerHTML = '<tr><td colspan="8" class="muted">probing hosters…</td></tr>';
-      loadHosts(await api('/api/hosts/audit', { method: 'POST', body: '{}' }));
-    });
-    el('host-repair').addEventListener('click', async () => {
-      const result = await api('/api/hosts/repair', { method: 'POST', body: '{}' });
-      alert(JSON.stringify(result.queued));
-      loadHosts();
-    });
-
     el('settings-save').addEventListener('click', saveSettings);
 
     el('cloud-bootstrap-supabase').addEventListener('click', async () => {
@@ -511,12 +493,6 @@
         el('cloud-status').textContent = JSON.stringify(result, null, 2);
       } catch (error) { el('cloud-status').textContent = String(error); }
       refresh();
-    });
-    el('cloud-sync').addEventListener('click', async () => {
-      try {
-        const result = await api('/api/cloud/sync', { method: 'POST', body: '{}' });
-        el('cloud-status').textContent = JSON.stringify(result, null, 2);
-      } catch (error) { el('cloud-status').textContent = String(error); }
     });
   }
 
