@@ -281,6 +281,32 @@ func needsSiteResolver(err error) bool {
 	return false
 }
 
+// keepAlive reports the job is still running until the returned stop is called.
+//
+// A heartbeat used to go out only when a job changed phase, so a long download
+// left the node silent for as long as the transfer took: the dashboard showed a
+// working box as lost, and its lease could expire under it.
+func keepAlive(ctx context.Context, control *Control, job *Job, lease string) context.CancelFunc {
+	beat, cancel := context.WithCancel(ctx)
+	go func() {
+		ticker := time.NewTicker(45 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-beat.Done():
+				return
+			case <-ticker.C:
+				beatCtx, done := context.WithTimeout(beat, 20*time.Second)
+				if err := control.Heartbeat(beatCtx, job.ID, lease, "download"); err != nil {
+					log.Printf("job %d: heartbeat: %v", job.ID, err)
+				}
+				done()
+			}
+		}
+	}()
+	return cancel
+}
+
 // RunJob handles one claimed download job from end to end.
 func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) error {
 	media, job := claim.Media, claim.Job
@@ -290,6 +316,8 @@ func RunJob(ctx context.Context, control *Control, claim *Claim, dir string) err
 	if err := control.Heartbeat(ctx, job.ID, job.LeaseID, "download"); err != nil {
 		return err
 	}
+	stop := keepAlive(ctx, control, job, job.LeaseID)
+	defer stop()
 	log.Printf("job %d: fetching %s", job.ID, media.PageURL)
 	path, err := Download(ctx, control, media, dir, claim.Limits.MaxFileBytes)
 	if err != nil {

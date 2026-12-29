@@ -252,3 +252,38 @@ def test_a_failed_mirror_is_not_requeued_by_repairs(configured):
 
     assert configured.db.missing_host_media("byse", 5) == []
     assert hosts.queue_repairs(configured.db, configured.settings)["byse"] == 0
+
+
+def _minutes_until(stamp: str) -> float:
+    from datetime import datetime
+
+    from onionvault.hosts import UTC
+
+    return (datetime.fromisoformat(stamp) - datetime.now(UTC)).total_seconds() / 60
+
+
+def test_one_rate_limit_is_a_short_pause_and_repeats_back_off(configured):
+    """A single 429 used to silence a hoster for half an hour."""
+    first = _minutes_until(hosts.pause_host(configured.settings, "upvid"))
+    second = _minutes_until(hosts.pause_host(configured.settings, "upvid"))
+    third = _minutes_until(hosts.pause_host(configured.settings, "upvid"))
+
+    assert 4 <= first <= 6
+    assert 9 <= second <= 11
+    assert 19 <= third <= 21
+
+
+def test_a_successful_upload_starts_the_rate_limit_ladder_again(configured):
+    hosts.pause_host(configured.settings, "upvid")
+    hosts.pause_host(configured.settings, "upvid")
+    assert configured.settings.int("upvid_rate_hits") == 2
+
+    hosts.note_success(configured.settings, "upvid")
+
+    assert configured.settings.int("upvid_rate_hits") == 0
+    assert 4 <= _minutes_until(hosts.pause_host(configured.settings, "upvid")) <= 6
+
+
+def test_an_explicit_pause_length_is_honoured(configured):
+    stamp = hosts.pause_host(configured.settings, "upvid", minutes=30)
+    assert 29 <= _minutes_until(stamp) <= 31

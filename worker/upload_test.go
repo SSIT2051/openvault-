@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -125,24 +126,126 @@ func TestGofileUploadAsksForAServerFirst(t *testing.T) {
 	}
 }
 
-func TestUnknownHostWithApiFallsBackToDoodProtocol(t *testing.T) {
+func TestUnknownHostIsRefusedInsteadOfSentDoodProtocol(t *testing.T) {
+	// Guessing a hoster's protocol from the presence of an API URL is how every
+	// remote job sent UpVid a Dood-style /upload/server call and got its 404 page.
+	if _, err := UploadTo(context.Background(), "newhost", HostConfig{API: "https://example.test", Key: "k"}, tempFile(t), "clip"); err == nil {
+		t.Fatal("an unknown host should be refused")
+	} else if !strings.Contains(err.Error(), "no upload protocol") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestUpvidUploadsPresignedPartsAndWaitsForLive(t *testing.T) {
 	mux := http.NewServeMux()
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	mux.HandleFunc("/upload/server", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"result": server.URL + "/up"})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	parts, completes, polls := 0, 0, 0
+	mux.HandleFunc("/api/uploads", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("start method = %s", r.Method)
+		}
+		if r.Header.Get("Authorization") != "Bearer upk-test" {
+			t.Errorf("authorization = %q", r.Header.Get("Authorization"))
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["name"] == nil || body["size"] == nil || body["mime"] != "video/mp4" {
+			t.Errorf("start body = %v", body)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"uploadId": "up_1",
+			"publicId": "pub_1",
+			"partSize": 5,
+			"parts": []any{
+				map[string]any{"partNumber": 1, "url": srv.URL + "/s3/1"},
+				map[string]any{"partNumber": 2, "url": srv.URL + "/s3/2"},
+			},
+		})
 	})
-	mux.HandleFunc("/up", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"filecode": "gen1"}})
+	mux.HandleFunc("/s3/", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Errorf("part method = %s", r.Method)
+		}
+		blob, _ := io.ReadAll(r.Body)
+		if len(blob) == 0 {
+			t.Errorf("empty part %s", r.URL.Path)
+		}
+		parts++
+		w.Header().Set("ETag", `"tag-`+r.URL.Path[len(r.URL.Path)-1:]+`"`)
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/api/uploads/up_1/complete", func(w http.ResponseWriter, r *http.Request) {
+		completes++
+		var body struct {
+			Parts []map[string]any `json:"parts"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Parts) != 2 || body.Parts[0]["etag"] == "" || body.Parts[1]["partNumber"] == nil {
+			t.Errorf("complete body = %+v", body)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/api/files/pub_1/status", func(w http.ResponseWriter, r *http.Request) {
+		polls++
+		if polls < 2 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "processing", "progress": 40})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "live"})
+	})
+	mux.HandleFunc("/api/files/pub_1", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"publicId":     "pub_1",
+			"url":          "https://cdn.upvid.io/pub_1.mp4",
+			"pageUrl":      "https://upvid.io/f/pub_1",
+			"thumbnailUrl": "https://cdn.upvid.io/pub_1.jpg",
+		})
 	})
 
-	mirror, err := UploadTo(context.Background(), "newhost", HostConfig{API: server.URL, Key: "k"}, tempFile(t), "clip")
+	mirror, err := UploadTo(context.Background(), "upvid", HostConfig{
+		API: srv.URL + "/api", Domain: "upvid.io", Key: "upk-test",
+	}, tempFile(t), "clip")
 	if err != nil {
 		t.Fatalf("upload: %v", err)
 	}
-	if mirror.RemoteID != "gen1" {
+	if parts != 2 || completes != 1 || polls != 2 {
+		t.Fatalf("parts=%d completes=%d polls=%d", parts, completes, polls)
+	}
+	if mirror.RemoteID != "pub_1" || mirror.URL != "https://cdn.upvid.io/pub_1.mp4" {
 		t.Fatalf("mirror = %+v", mirror)
+	}
+	if mirror.Embed != "https://cdn.upvid.io/pub_1.mp4" || mirror.Thumb != "https://cdn.upvid.io/pub_1.jpg" {
+		t.Fatalf("mirror = %+v", mirror)
+	}
+}
+
+func TestUpvidRejectedFileIsAnError(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("/api/uploads", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"uploadId": "up_2", "publicId": "pub_2", "partSize": 1024,
+			"parts": []any{map[string]any{"partNumber": 1, "url": srv.URL + "/s3/1"}},
+		})
+	})
+	mux.HandleFunc("/s3/1", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", `"a"`)
+	})
+	mux.HandleFunc("/api/uploads/up_2/complete", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/api/files/pub_2/status", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "rejected", "reason": "This file type isn't allowed"})
+	})
+
+	_, err := UploadTo(context.Background(), "upvid", HostConfig{
+		API: srv.URL + "/api", Domain: "upvid.io", Key: "upk-test",
+	}, tempFile(t), "clip")
+	if err == nil || !strings.Contains(err.Error(), "file type isn't allowed") {
+		t.Fatalf("error = %v", err)
 	}
 }
 

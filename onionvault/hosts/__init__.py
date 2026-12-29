@@ -287,8 +287,18 @@ def is_paused(settings: Settings, host: str) -> bool:
 
 
 def pause_host(settings: Settings, host: str, minutes: int | None = None) -> str:
-    minutes = minutes if minutes is not None else settings.int("host_rate_limit_pause_minutes")
-    until = datetime.now(UTC) + timedelta(minutes=max(1, minutes))
+    """Close a hoster for a while; a repeat rate limit backs off further.
+
+    A flat thirty minutes per 429 meant one refused request in a hundred files
+    still silenced the hoster for half an hour, so 5, 10, 20, then the ceiling
+    is what a burst deserves. `note_success` clears the count.
+    """
+    ceiling = max(1, minutes if minutes is not None else settings.int("host_rate_limit_pause_minutes"))
+    if minutes is None:
+        hits = settings.int(f"{host}_rate_hits") + 1
+        settings.set(f"{host}_rate_hits", str(hits))
+        ceiling = min(ceiling, 5 * 2 ** (hits - 1))
+    until = datetime.now(UTC) + timedelta(minutes=max(1, ceiling))
     stamp = until.isoformat(timespec="seconds")
     settings.set(f"{host}_pause_until", stamp)
     return stamp
@@ -305,6 +315,7 @@ def clear_down(settings: Settings, host: str) -> None:
 def resume_host(settings: Settings, host: str) -> None:
     """The operator says "use it now", so the back-off goes too."""
     settings.set(f"{host}_pause_until", "")
+    settings.set(f"{host}_rate_hits", "0")
     clear_down(settings, host)
 
 
@@ -377,6 +388,8 @@ def note_failure(settings: Settings, host: str, exc: Exception) -> None:
 def note_success(settings: Settings, host: str) -> None:
     if down_until(settings, host):
         clear_down(settings, host)
+    if settings.int(f"{host}_rate_hits"):
+        settings.set(f"{host}_rate_hits", "0")
 
 
 # --------------------------------------------------------------------- audit

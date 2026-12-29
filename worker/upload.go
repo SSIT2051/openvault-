@@ -34,9 +34,8 @@ func UploadTo(ctx context.Context, host string, cfg HostConfig, path, title stri
 		return uploadGofile(ctx, cfg, path)
 	case "byse", "byse_backup":
 		return uploadByse(ctx, cfg, path, title)
-	}
-	if cfg.API != "" {
-		return uploadDood(ctx, cfg, path)
+	case "upvid":
+		return uploadUpvid(ctx, cfg, path)
 	}
 	return Uploaded{}, fmt.Errorf("%s: no upload protocol", host)
 }
@@ -152,6 +151,195 @@ func doodResult(result any) (code, embed string) {
 		}
 	}
 	return code, embed
+}
+
+// upvidCall sends one JSON request to the UpVid API the site documents at
+// /developers: a Bearer key, a JSON body, and a JSON answer.
+func upvidCall(ctx context.Context, cfg HostConfig, method, target string, body any) (map[string]any, error) {
+	var reader io.Reader
+	if body != nil {
+		blob, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		reader = bytes.NewReader(blob)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+cfg.Key)
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := uploadHTTP().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, fmt.Errorf("upvid: rate limited")
+	}
+	if resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("upvid %s %s: HTTP %d: %s", method, target, resp.StatusCode, excerpt(payload))
+	}
+	out := map[string]any{}
+	if len(bytes.TrimSpace(payload)) == 0 {
+		return out, nil
+	}
+	if err := json.Unmarshal(payload, &out); err != nil {
+		return nil, fmt.Errorf("upvid %s: non-JSON answer: %s", target, excerpt(payload))
+	}
+	return out, nil
+}
+
+// uploadUpvid starts a multipart upload, PUTs the parts UpVid presigned (keeping
+// every ETag), completes it, and waits for the file to go live.
+//
+// Until this existed every remote job sent UpVid a Dood-style
+// /upload/server?key= call, which UpVid answers with its 404 page, so HD3 never
+// filled from a node.
+func uploadUpvid(ctx context.Context, cfg HostConfig, path string) (Uploaded, error) {
+	if cfg.Key == "" {
+		return Uploaded{}, fmt.Errorf("upvid: missing api key")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return Uploaded{}, err
+	}
+	api := strings.TrimRight(orString(cfg.API, "https://upvid.io/api"), "/")
+	started, err := upvidCall(ctx, cfg, http.MethodPost, api+"/uploads", map[string]any{
+		"name": filepath.Base(path),
+		"size": info.Size(),
+		"mime": orString(mimeOf(path), "video/mp4"),
+	})
+	if err != nil {
+		return Uploaded{}, err
+	}
+	uploadID := fmt.Sprint(started["uploadId"])
+	publicID := fmt.Sprint(started["publicId"])
+	partSize := int64(asFloat(started["partSize"]))
+	parts := asList(started["parts"])
+	if uploadID == "" || uploadID == "<nil>" || publicID == "" || publicID == "<nil>" || partSize <= 0 || len(parts) == 0 {
+		return Uploaded{}, fmt.Errorf("upvid: bad upload ticket: %s", excerpt([]byte(fmt.Sprint(started))))
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return Uploaded{}, err
+	}
+	defer file.Close()
+	etags := make([]map[string]any, 0, len(parts))
+	for _, raw := range parts {
+		part, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		number := int(asFloat(part["partNumber"]))
+		target := fmt.Sprint(part["url"])
+		if number < 1 || !strings.HasPrefix(target, "http") {
+			return Uploaded{}, fmt.Errorf("upvid: bad part %v", part)
+		}
+		if _, err := file.Seek(int64(number-1)*partSize, io.SeekStart); err != nil {
+			return Uploaded{}, err
+		}
+		chunk := make([]byte, partSize)
+		read, err := io.ReadFull(file, chunk)
+		if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+			return Uploaded{}, err
+		}
+		if read == 0 {
+			break
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, target, bytes.NewReader(chunk[:read]))
+		if err != nil {
+			return Uploaded{}, err
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, err := uploadHTTP().Do(req)
+		if err != nil {
+			return Uploaded{}, fmt.Errorf("upvid part %d: %w", number, err)
+		}
+		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return Uploaded{}, fmt.Errorf("upvid part %d: HTTP %d: %s", number, resp.StatusCode, excerpt(payload))
+		}
+		etag := resp.Header.Get("ETag")
+		if etag == "" {
+			return Uploaded{}, fmt.Errorf("upvid part %d: no ETag", number)
+		}
+		etags = append(etags, map[string]any{"partNumber": number, "etag": etag})
+	}
+	if _, err := upvidCall(ctx, cfg, http.MethodPost, api+"/uploads/"+uploadID+"/complete",
+		map[string]any{"parts": etags}); err != nil {
+		return Uploaded{}, err
+	}
+
+	// UpVid processes the file after the last part and only a live file plays.
+	deadline := time.Now().Add(20 * time.Minute)
+	for {
+		state, err := upvidCall(ctx, cfg, http.MethodGet, api+"/files/"+publicID+"/status", nil)
+		if err != nil {
+			return Uploaded{}, err
+		}
+		switch fmt.Sprint(state["status"]) {
+		case "live":
+			goto ready
+		case "rejected":
+			return Uploaded{}, fmt.Errorf("upvid rejected the file: %v", orString(fmt.Sprint(state["reason"]), "no reason given"))
+		}
+		if time.Now().After(deadline) {
+			return Uploaded{}, fmt.Errorf("upvid: still processing after 20 minutes")
+		}
+		select {
+		case <-ctx.Done():
+			return Uploaded{}, ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+ready:
+	meta, err := upvidCall(ctx, cfg, http.MethodGet, api+"/files/"+publicID, nil)
+	if err != nil {
+		return Uploaded{}, err
+	}
+	media := fmt.Sprint(meta["url"])
+	if media == "<nil>" {
+		media = ""
+	}
+	page := fmt.Sprint(meta["pageUrl"])
+	if page == "<nil>" || page == "" {
+		page = strings.TrimRight(orString(cfg.Domain, "https://upvid.io"), "/") + "/f/" + publicID
+	}
+	embed := fmt.Sprint(meta["embedUrl"])
+	if embed == "<nil>" || embed == "" {
+		embed = orString(media, page)
+	}
+	thumb := fmt.Sprint(meta["thumbnailUrl"])
+	if thumb == "<nil>" {
+		thumb = ""
+	}
+	return Uploaded{RemoteID: publicID, URL: orString(media, page), Embed: embed, Page: page, Thumb: thumb}, nil
+}
+
+// mimeOf names the file's type for the upload ticket.
+func mimeOf(path string) string {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".mp4", ".m4v":
+		return "video/mp4"
+	case ".webm":
+		return "video/webm"
+	case ".mkv":
+		return "video/x-matroska"
+	case ".mov":
+		return "video/quicktime"
+	}
+	return ""
 }
 
 func asList(value any) []any {
