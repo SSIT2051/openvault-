@@ -76,10 +76,24 @@ stop() {
 }
 
 status() {
-  local url="$OV_CONTROL/api/worker/nodes"
+  local url="$OV_CONTROL/api/worker/nodes" body
   echo "node $OV_NODE -> $OV_CONTROL"
-  curl -s -m 10 -H "x-worker-token: $(token)" "$url"
-  echo
+  body=$(curl -s -m 10 -H "x-worker-token: $(token)" "$url")
+  echo "$body"
+  # Saying "up" whatever came back left the watchdog blind: the node could be
+  # gone for hours and every check still looked like a success.
+  printf '%s' "$body" | "$ROOT/.venv/bin/python" - "$OV_NODE" <<'EOF'
+import json, sys
+node = sys.argv[1]
+try:
+    rows = json.load(sys.stdin).get("nodes", [])
+except Exception:
+    sys.exit(1)
+for row in rows:
+    if row.get("name") == node:
+        sys.exit(0 if row.get("alive") else 1)
+sys.exit(1)
+EOF
 }
 
 case "${1:-status}" in

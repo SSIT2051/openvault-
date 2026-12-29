@@ -71,8 +71,13 @@ if ! health; then
   health && say "control plane is back" || say "control plane did not come back"
 fi
 
-if ! "$HERE/remote-worker.sh" status >/dev/null 2>&1; then
-  say "worker is down, starting it"
+# The compiled Go worker belongs to a box that does nothing else: it downloads
+# into /tmp/ov-worker, which on the sandbox is the same 25 GiB disk the storage
+# budget is meant to protect, and the Python pipeline already crawls, downloads
+# and uploads here. Restarting it as "sandbox-self" only put a second claimer on
+# the queue with no cap of its own, so it stays off unless asked for.
+if [[ "${OV_SELF_WORKER:-0}" == "1" ]] && ! "$HERE/remote-worker.sh" status >/dev/null 2>&1; then
+  say "self worker is down, starting it"
   "$HERE/remote-worker.sh" start >>"$LOG" 2>&1
 fi
 

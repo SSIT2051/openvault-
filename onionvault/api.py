@@ -116,9 +116,20 @@ class AppState:
 
 
 def _needs_the_local_worker(error: str) -> bool:
-    """Whether a node failed only because its yt-dlp cannot impersonate a browser."""
+    """Whether a node failed for a reason only this machine can get past.
+
+    A small node runs out of memory on a multi-gigabyte file: the kernel kills
+    yt-dlp, and handing the same row back to it just kills it again until the
+    attempts are gone and the row is lost. The control plane has the disk and
+    the memory, so the row is pinned there instead.
+    """
     lowered = error.lower()
-    return "impersonate target" in lowered
+    if "impersonate target" in lowered:
+        return True
+    return any(
+        needle in lowered
+        for needle in ("signal: killed", "out of memory", "cannot allocate memory", "oom")
+    )
 
 
 def _transport_flake(error: str) -> bool:

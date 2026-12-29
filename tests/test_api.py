@@ -545,6 +545,25 @@ def test_node_impersonation_failure_pins_the_job_to_the_sandbox(anon, state):
     assert state.db.claim_job("download", "vps-eeee") is None
 
 
+def test_a_node_that_ran_out_of_memory_pins_the_job_to_the_sandbox(anon, state):
+    site = state.db.add_site("https://big.example/", adapter="html-list", depth=1, max_pages=2)
+    state.db.add_media("https://big.example/v/1", site_id=site, title="a 2.7 GB file")
+    state.db.queue_downloads(2)
+    job = state.db.claim_job("download", "vps-eeee")
+    assert job is not None
+
+    answer = anon.post(
+        "/api/worker/fail",
+        json={"job_id": job["id"], "error": "download failed: yt-dlp: signal: killed"},
+        headers={"x-worker-token": state.worker_token},
+    )
+    assert answer.json()["status"] == "queued"
+    row = state.db.job(int(job["id"]))
+    assert row["attempts"] == 0
+    assert '"local_only"' in row["payload"]
+    assert state.db.claim_job("download", "vps-eeee") is None
+
+
 def test_node_connection_reset_does_not_spend_an_attempt(anon, state):
     site = state.db.add_site("https://soft.example/", adapter="html-list", depth=1, max_pages=2)
     state.db.add_media("https://soft.example/v/1", site_id=site, title="flaky host")
