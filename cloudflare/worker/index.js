@@ -778,7 +778,11 @@ var index_default = {
         .catch(() => {});
       let stored = true;
       try {
-        await env.ONIONVAULT_ORIGIN.put("origin", origin);
+        // Only a real change is worth a write: the free tier's 1,000 puts a day
+        // are shared with everything else on the account, and a script that
+        // republishes the same address every minute is what exhausted them.
+        const known = await env.ONIONVAULT_ORIGIN.get("origin");
+        if (known !== origin) await env.ONIONVAULT_ORIGIN.put("origin", origin);
       } catch (error) {
         stored = false;
       }

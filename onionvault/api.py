@@ -100,6 +100,9 @@ class AppState:
         # the app so a test never inherits another test's hits.
         self.upload_hits: dict[str, list[float]] = {}
         self.upload_lock = threading.Lock()
+        # Last hostname this process republished, so a setting that will not
+        # persist cannot make every request spend a KV write.
+        self._learned_host = ""
         self.db.event("app", f"OnionVault {__version__} started")
 
     def start_workers(self) -> None:
@@ -149,13 +152,23 @@ def _learn_public_host(state, request: Request) -> None:
     Cloudflare proxy then points at a name nobody answers on. The keeper's ping
     arrives through that proxy, so the Host header is the live address; taking it
     from there keeps the pointer correct without anyone having to notice.
+
+    The pointer write costs a Cloudflare KV put, and the free tier's 1,000 a day
+    are shared, so a host is published once. A setting that will not persist
+    used to make every single request republish the same address, which is one
+    way to spend a day's budget in half an hour.
     """
     host = (request.headers.get("host") or "").split(":")[0].strip().lower()
     if not host.endswith(RUNTIME_HOST_SUFFIX):
         return
+    seen = getattr(state, "_learned_host", "")
+    if host == seen:
+        return
     current = urlparse(state.settings.str("public_base_url")).netloc.lower()
     if host == current:
+        state._learned_host = host
         return
+    state._learned_host = host
     base = f"https://{host}"
     state.settings.set_many({"public_base_url": base})
     threading.Thread(target=cloud.publish_origin, args=(state.settings,), daemon=True).start()

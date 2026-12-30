@@ -12,6 +12,9 @@ def isolated_env(monkeypatch, tmp_path):
     monkeypatch.delenv("OV_ADMIN_PASSWORD", raising=False)
     monkeypatch.delenv("OV_WORKER_TOKEN", raising=False)
     monkeypatch.delenv("OV_WORKER_TOKEN_FILE", raising=False)
+    # The keeper check talks to the live Worker when a key is present, and the
+    # machine running the tests has one.
+    monkeypatch.delenv("OPENHANDS_API_KEY", raising=False)
     monkeypatch.delenv("SUPABASE_ACCESS_TOKEN", raising=False)
     monkeypatch.delenv("TURSO_TOKEN", raising=False)
     monkeypatch.setenv("TURSO_TOKEN_FILE", str(tmp_path / "missing-token"))

@@ -236,6 +236,12 @@ DEFAULTS: dict[str, Any] = {
     "vps_worker_url": "",
     "vps_token": "",
     "vps_check_seconds": 300,
+    # The cron keeper is what wakes a paused sandbox. Its copy of this box's key
+    # goes stale whenever the sandbox is replaced, so the key is re-pushed when
+    # the keeper stops recognising it.
+    "keeper_url": "https://onionvault-api.pns2051gaimer.workers.dev",
+    "keeper_script": "onionvault-api",
+    "keeper_check_minutes": 5,
     # Cloudflare clearance earned by a real browser
     "clearance_minutes": 25,
     "chromium_path": "",

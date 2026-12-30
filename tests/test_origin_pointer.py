@@ -72,6 +72,21 @@ def test_a_port_in_the_host_header_is_dropped(state, monkeypatch):
     assert state.settings.str("public_base_url") == f"https://{LIVE_HOST}"
 
 
+def test_a_host_that_will_not_persist_is_published_once(state, monkeypatch):
+    """The write costs a KV put, and a request per put exhausts the day's budget."""
+    published = []
+    monkeypatch.setattr(cloud, "publish_origin", lambda settings: published.append(True))
+    monkeypatch.setattr(state.settings, "set_many", lambda values: None)
+    state.settings.set_many({"public_base_url": OLD})
+
+    for _ in range(5):
+        _learn_public_host(state, FakeRequest(LIVE_HOST))
+
+    _wait_for(published)
+    assert published == [True]
+    assert len(_moved(state)) == 1
+
+
 def test_publishing_without_credentials_explains_itself(state):
     state.settings.set_many({"public_base_url": OLD, "cloudflare_api_token": ""})
 

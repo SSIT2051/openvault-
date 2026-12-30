@@ -40,6 +40,13 @@ server_pid() {
 
 start() {
   mkdir -p "$OV_HOME"
+  # The cron keeper authenticates with a copy of this box's key. It is written
+  # here, from a shell that has it, so a process the keeper starts can re-push a
+  # rotated key on its own instead of waiting for someone to notice.
+  if [[ -n "${OPENHANDS_API_KEY:-}" ]]; then
+    printf '%s' "$OPENHANDS_API_KEY" >"$OV_HOME/openhhands_key"
+    chmod 600 "$OV_HOME/openhhands_key" 2>/dev/null || true
+  fi
   if ! running && port_open; then
     echo "port $OV_PORT is held by another process; stop it first" >&2
     return 1

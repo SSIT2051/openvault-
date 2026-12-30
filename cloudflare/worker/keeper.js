@@ -29,6 +29,7 @@ const CACHE = caches.default;
 const LOCK_URL = "https://onionvault.internal/keeper/lock";
 const TOUCH_URL = "https://onionvault.internal/keeper/touch";
 const ORIGIN_URL = "https://onionvault.internal/keeper/origin";
+const WRITE_URL = "https://onionvault.internal/keeper/origin-written";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -55,11 +56,18 @@ async function rememberedOrigin(env) {
 
 async function rememberOrigin(env, origin) {
   await cacheWrite(ORIGIN_URL, origin, 3600);
-  // Cold datacentres and a restarted Worker still read the pointer from KV, so
-  // it is written when the address actually changes: a few writes a day, inside
-  // the free tier. Per-minute bookkeeping is what broke it.
+  // The free tier allows 1,000 puts a day for the whole account, and the
+  // catalogue and this pointer share that budget: an exhausted namespace
+  // refuses writes with 429, including the pointer itself. So a write happens
+  // only when the stored value is actually different, and never twice within
+  // ten minutes. A cold datacentre that misses the cached pointer therefore
+  // costs a read, not a write.
+  const stored = await env.ONIONVAULT_ORIGIN?.get?.("origin").catch(() => null);
+  if (stored === origin) return;
+  if (await cacheText(WRITE_URL)) return;
   try {
     await env.ONIONVAULT_ORIGIN?.put?.("origin", origin);
+    await cacheWrite(WRITE_URL, String(Date.now()), 600);
   } catch {
   }
 }

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import backup, curate, errors, hosts, posters, sites, thumbs, vps
+from . import backup, curate, errors, hosts, keeper, posters, sites, thumbs, vps
 from . import page as html_page
 from .config import Settings
 from .db import Db, utcnow
@@ -103,6 +103,9 @@ class Maintenance:
         self._last_report = 0.0
         self._publishing = False
         self._last_curation = 0.0
+        self._last_keeper = 0.0
+        self._keeper_checked = False
+        self.keeper_state: dict[str, Any] = {}
         self.last_run: dict[str, Any] = {}
 
     # ------------------------------------------------------------- lifecycle
@@ -171,6 +174,7 @@ class Maintenance:
             ("storage", self.storage_pressure),
             ("repair", lambda: self.repair(force=force)),
             ("backup", self.backup),
+            ("keeper", self.check_keeper),
             ("sync", lambda: self.sync(force=force)),
             ("pruned_jobs", self.prune_jobs),
             ("report", self.hourly_report),
@@ -381,6 +385,42 @@ class Maintenance:
             self.db.event("maintenance", f"Cancelled {cancelled} jobs for dead hosters", meta={"cancelled": cancelled})
         return cancelled
 
+    def check_keeper(self) -> dict[str, Any]:
+        """Make sure the cron keeper still recognises this box.
+
+        The keeper is outside the sandbox on purpose, which also means it cannot
+        report its own refusal to the sandbox: it is the thing that is supposed
+        to wake us. So the check runs from here instead, and a refusal is
+        repaired rather than only logged. A failure is recorded once per change
+        of state, not once per pass, or five thousand events would bury it.
+        """
+        interval = max(60, self.settings.int("keeper_check_minutes") * 60)
+        # While the keeper is refusing us every minute matters, so a failure is
+        # retried sooner than the healthy interval.
+        if self._keeper_checked and not (self.keeper_state or {}).get("ok"):
+            interval = min(interval, 120)
+        if self._last_keeper and (time.time() - self._last_keeper) < interval:
+            return {"skipped": "recent"}
+        self._last_keeper = time.time()
+        keeper.remember(self.home)
+        before = bool((self.keeper_state or {}).get("ok"))
+        known = self._keeper_checked
+        result = keeper.ensure(self.settings, self.home)
+        self.keeper_state = result
+        self._keeper_checked = True
+        after = bool(result.get("ok"))
+        # Always say where the first check of this process landed: a keeper that
+        # was already refusing us when the box came up is exactly the case this
+        # exists for, and it is not a change of state.
+        if after != before or not known:
+            if after:
+                how = "Re-pushed this box's key to the edge keeper"
+                self.db.event("keepalive", how if result.get("rekeyed") else "Edge keeper is answering", meta=result.get("body"))
+            else:
+                reason = result.get("error") or result.get("rekey_error") or str(result.get("body"))[:200]
+                self.db.event("keepalive", f"Edge keeper cannot wake this box: {reason}"[:300], level="error")
+        return result
+
     def backup(self) -> dict[str, Any]:
         """Hourly encrypted snapshot; the interval is enforced by backup.due()."""
         if self._last_backup and (time.time() - self._last_backup) < 300:
@@ -585,6 +625,14 @@ class Maintenance:
             ][:6],
             "errors": [{"what": what, "count": count} for what, count in top],
             "media": self.db.media_counts(),
+            # Whether anything outside this box can still wake it. The snapshot
+            # is what the dashboard and the hourly report read, so this is where
+            # a keeper that has stopped recognising us becomes visible.
+            "keeper": {
+                "ok": bool((self.keeper_state or {}).get("ok")),
+                "checked": bool(self._keeper_checked),
+                "at": (self.keeper_state or {}).get("at") or "",
+            },
         }
 
     def _plain_report(self, snapshot: dict[str, Any]) -> str:
