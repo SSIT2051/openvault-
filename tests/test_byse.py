@@ -231,3 +231,21 @@ def test_byse_finds_the_code_in_the_listing_when_the_state_never_gives_one(
     code = client._await_parts({"state_url": "https://upload.example/up/state?u=1"}, size, path.name)
 
     assert code == "byselate"
+
+
+def test_a_copy_that_is_still_transcoding_is_not_called_gone(configured, monkeypatch):
+    """The mirror audit drops and re-fetches whatever copy_alive calls gone.
+
+    A fresh upload sits at "processing" for minutes, so answering False there
+    wiped a perfectly good copy and paid for a second download of the film.
+    """
+    client = hosts.clients(configured.settings)["byse"]
+    for status, answer in (
+        ("processing", None),
+        ("queued", None),
+        ("ready", True),
+        ("deleted", False),
+        ("failed", False),
+    ):
+        monkeypatch.setattr(client, "_file", lambda code, status=status: {"status": status})
+        assert client.copy_alive("bz1") is answer, status

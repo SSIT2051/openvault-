@@ -424,10 +424,17 @@ class ByseClient(HostClient):
             return False if "not_found" in str(exc) or "404" in str(exc) else None
         if not data:
             return False
-        # Only "ready" plays. A file stuck at "processing" has an embed URL that
-        # answers "The player didn't load", so linking it costs the viewer the
-        # first mirror; it is as dead as a deleted one until the transcode lands.
-        return str(data.get("status") or "") == "ready"
+        # Only "ready" plays, and a transcode can take a quarter of an hour. The
+        # callers of this answer drop a mirror and fetch the file again when it
+        # says False, which for a file that is merely still processing threw
+        # away good copies and paid for a second download. A status that means
+        # "here, not finished" is a "cannot tell", never a "gone".
+        status = str(data.get("status") or "")
+        if status == "ready":
+            return True
+        if status in ("failed", "deleted", "banned", "removed"):
+            return False
+        return None
 
     def stream_url(self, remote_id: str, *, viewer_ip: str = "127.0.0.1") -> str:
         """A signed playback link. Short-lived, so it never enters the catalogue."""
